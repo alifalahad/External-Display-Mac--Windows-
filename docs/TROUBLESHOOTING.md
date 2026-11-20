@@ -33,11 +33,22 @@ code was 0.)
   and UDP 9877.
 - Or skip discovery: `ExternalDisplayReceiver.exe <Mac IP>`.
 
+**A Mac is missing from the list, or one that quit is still in it.** The PC asks every 3 s. A
+Mac that quits the app says goodbye and leaves at once; one that just stops answering (crash,
+sleep, other network) leaves after 10 s. `receiver.log` says when each one was found, moved to
+another address and left ("Found …", "… moved to …", "… is gone"). A Mac that never appears:
+see the entry above.
+
+**The PC connected to the wrong Mac.** Press **F6**: the list comes back, choose the right one.
+The Mac used last is chosen by itself after 3 s; any key stops that countdown.
+
 **"That code does not match the Mac's."** A digit was mistyped, or someone is between the two
 machines. A new code appears on the Mac automatically; type the new one. If it keeps failing on
 a trusted network, check whether another PC is also trying to connect.
 
-**"Pairing was rejected on the Mac."** Someone clicked Reject. Restart the receiver to try again.
+**"Pairing was rejected on the Mac."** Someone clicked Reject. The list of Macs comes back:
+choose the Mac again to send a new request, or another Mac. Cancelling the code on the PC also
+leads back to the list ("Pairing with … was cancelled.").
 
 **"The Mac app and this receiver are different versions."** Update both from the same commit.
 Protocol 2 does not talk to protocol 1.

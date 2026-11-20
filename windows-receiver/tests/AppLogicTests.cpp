@@ -1,11 +1,12 @@
 // =============================================================================
-// AppLogicTests.cpp — Options, status texts, Mac choice, logging, replay window,
-//                     keyframe gate
+// AppLogicTests.cpp — Options, status texts, the list of Macs, logging, replay
+//                     window, keyframe gate
 // =============================================================================
 // Portable (no Windows headers): builds with MSVC and with clang/gcc anywhere.
 // =============================================================================
 
 #include "App/Log.h"
+#include "App/MacChooser.h"
 #include "App/Options.h"
 #include "App/StatusText.h"
 #include "Security/ReplayWindow.h"
@@ -86,17 +87,157 @@ static void TestOptions() {
     CHECK(o.warnings.size() == 4);   // bench, log, unknown option, extra argument
 }
 
-static void TestMacChoice() {
-    std::printf("Mac choice: remembered Mac, single Mac after settling, else ask\n");
-    std::vector<FoundMac> none;
-    std::vector<FoundMac> one{ {"ExternalDisplay-Air", "10.0.0.2"} };
-    std::vector<FoundMac> two{ {"ExternalDisplay-Air", "10.0.0.2"}, {"ExternalDisplay-Pro", "10.0.0.3"} };
-    CHECK(AutoChooseMac(none, "", 5.0) == -1);
-    CHECK(AutoChooseMac(one, "", 0.5) == -1);            // others may still answer
-    CHECK(AutoChooseMac(one, "", 2.5) == 0);
-    CHECK(AutoChooseMac(two, "", 10.0) == -1);           // user picks
-    CHECK(AutoChooseMac(two, "ExternalDisplay-Pro", 0.0) == 1);   // remembered: immediately
-    CHECK(AutoChooseMac(two, "ExternalDisplay-Gone", 10.0) == -1);
+static void TestMacChooser() {
+    std::printf("Mac list: order, highlight, choosing by itself, keys, mouse (DEVICES.md D1)\n");
+    const FoundMac air{ "ExternalDisplay-Air", "10.0.0.2" };
+    const FoundMac pro{ "ExternalDisplay-Pro", "10.0.0.3" };
+    const FoundMac studio{ "ExternalDisplay-studio", "10.0.0.4" };   // sorted ignoring case
+    FoundMac mac;
+
+    // Nobody answers yet
+    MacChooser none;
+    none.update({}, 0.0);
+    CHECK(none.rows().empty() && none.highlighted() == -1 && !none.takeChoice(mac));
+
+    // One Mac: chosen once others had a second to answer, and only once
+    MacChooser one;
+    one.update({ air }, 10.0);
+    CHECK(one.settling() && !one.takeChoice(mac));
+    one.update({ air }, 10.9);
+    CHECK(!one.takeChoice(mac));
+    one.update({ air }, 11.0);
+    CHECK(one.takeChoice(mac) && mac.name == air.name && !one.takeChoice(mac));
+    one.update({ air }, 20.0);
+    CHECK(!one.takeChoice(mac));
+
+    // A second Mac answers within that second, none used before: the user chooses
+    MacChooser late;
+    late.update({ pro }, 0.0);
+    late.update({ pro, air }, 0.5);
+    late.update({ pro, air }, 60.0);
+    CHECK(!late.takeChoice(mac) && !late.settling() && late.countdownLeft(60.0) == 0);
+    CHECK(late.rows().size() == 2 && late.rows()[0].mac.name == air.name && late.highlighted() == 0);
+
+    // Several with the last used: it comes first, highlighted, and is chosen after 3 s
+    MacChooser countdown(pro.name);
+    countdown.update({ air, studio, pro }, 100.0);
+    CHECK(countdown.rows()[0].mac.name == pro.name && countdown.rows()[0].lastUsed);
+    CHECK(countdown.rows()[1].mac.name == air.name && countdown.rows()[2].mac.name == studio.name);
+    CHECK(countdown.highlighted() == 0 && countdown.countdownLeft(100.0) == 3.0);
+    countdown.update({ air, studio, pro }, 102.0);
+    CHECK(!countdown.takeChoice(mac) && countdown.countdownLeft(102.0) == 1.0);
+    countdown.update({ air, studio, pro }, 103.0);
+    CHECK(countdown.takeChoice(mac) && mac.name == pro.name);
+
+    // Any key stops the countdown; down and Enter choose another Mac
+    MacChooser cancelled(pro.name);
+    cancelled.update({ air, pro }, 0.0);
+    cancelled.key(MacChooser::Key::Down);
+    CHECK(!cancelled.automatic() && cancelled.countdownLeft(1.0) == 0 && cancelled.highlighted() == 1);
+    cancelled.update({ air, pro }, 30.0);
+    CHECK(!cancelled.takeChoice(mac));
+    cancelled.key(MacChooser::Key::Enter);
+    CHECK(cancelled.takeChoice(mac) && mac.name == air.name);
+    MacChooser other(pro.name);
+    other.update({ air, pro }, 0.0);
+    other.key(MacChooser::Key::Other);
+    other.update({ air, pro }, 10.0);
+    CHECK(!other.takeChoice(mac) && other.highlighted() == 0);
+
+    // The last used Mac leaves during its countdown: no countdown, no choice
+    MacChooser gone(pro.name);
+    gone.update({ air, studio, pro }, 0.0);
+    gone.update({ air, studio }, 1.0);
+    CHECK(gone.countdownLeft(1.0) == 0);
+    gone.update({ air, studio }, 10.0);
+    CHECK(!gone.takeChoice(mac));
+
+    // The mouse passing over a row does not stop a countdown; a click
+    // beside the rows does nothing; a click on a row chooses it
+    MacChooser mouse(pro.name);
+    mouse.update({ air, pro }, 0.0);
+    mouse.pointAt(1);
+    CHECK(mouse.highlighted() == 0 && mouse.countdownLeft(0.5) > 0);
+    mouse.click(-1);
+    CHECK(mouse.countdownLeft(0.5) > 0 && !mouse.takeChoice(mac));
+    mouse.click(1);
+    CHECK(mouse.takeChoice(mac) && mac.name == air.name);
+    // Without a countdown the mouse highlights
+    MacChooser hover;
+    hover.update({ air, pro }, 0.0);
+    hover.pointAt(1);
+    CHECK(hover.highlighted() == 1 && !hover.automatic());
+    hover.pointAt(7);
+    CHECK(hover.highlighted() == 1);
+
+    // Macs come and go: the highlight stays on the same Mac
+    MacChooser steady;
+    steady.update({ pro, studio }, 0.0);
+    steady.key(MacChooser::Key::Down);
+    CHECK(steady.highlighted() == 1);
+    steady.update({ pro, studio, air }, 1.0);   // Air comes first now
+    CHECK(steady.highlighted() == 2 && steady.rows()[2].mac.name == studio.name);
+    steady.update({ pro, air }, 2.0);           // the highlighted Mac leaves: the row in its place
+    CHECK(steady.highlighted() == 1 && steady.rows()[1].mac.name == pro.name);
+    steady.update({}, 3.0);
+    CHECK(steady.highlighted() == -1);
+    steady.update({ air }, 4.0);                // touched: one Mac is not chosen by itself
+    CHECK(steady.highlighted() == 0 && !steady.settling() && !steady.takeChoice(mac));
+
+    // After F6 or a session that ended: even one Mac waits for the user
+    MacChooser manual(air.name, false);
+    manual.update({ air }, 0.0);
+    manual.update({ air }, 30.0);
+    CHECK(!manual.takeChoice(mac) && !manual.settling() && manual.rows()[0].lastUsed);
+    manual.key(MacChooser::Key::Enter);
+    CHECK(manual.takeChoice(mac) && mac.name == air.name);
+    MacChooser manualTwo(air.name, false);
+    manualTwo.update({ air, pro }, 0.0);
+    CHECK(manualTwo.countdownLeft(0.0) == 0);
+
+    // Numbers choose at once. One pressed before its Mac appears is not kept:
+    // it does not choose that Mac later
+    MacChooser numbers;
+    numbers.update({ air, pro }, 0.0);
+    numbers.digit(3);
+    numbers.update({ air, pro, studio }, 1.0);
+    CHECK(!numbers.takeChoice(mac));
+    numbers.digit(2);
+    CHECK(numbers.takeChoice(mac) && mac.name == pro.name);
+    numbers.digit(1);
+    CHECK(!numbers.takeChoice(mac));   // it chose once
+
+    // More than nine: the list scrolls with the highlight
+    std::vector<FoundMac> many;
+    for (int i = 1; i <= 12; i++) {
+        char name[48], address[16];
+        std::snprintf(name, sizeof(name), "ExternalDisplay-Mac %02d", i);
+        std::snprintf(address, sizeof(address), "10.0.1.%d", i);
+        many.push_back({ name, address });
+    }
+    MacChooser scroll;
+    scroll.update(many, 0.0);
+    CHECK(scroll.rows().size() == 12 && scroll.firstVisible() == 0 && !scroll.settling());
+    for (int i = 0; i < 9; i++) scroll.key(MacChooser::Key::Down);
+    CHECK(scroll.highlighted() == 9 && scroll.firstVisible() == 1);
+    scroll.key(MacChooser::Key::End);
+    CHECK(scroll.highlighted() == 11 && scroll.firstVisible() == 3);
+    scroll.key(MacChooser::Key::PageUp);
+    CHECK(scroll.highlighted() == 2 && scroll.firstVisible() == 2);
+    scroll.key(MacChooser::Key::Home);
+    CHECK(scroll.highlighted() == 0 && scroll.firstVisible() == 0);
+    scroll.key(MacChooser::Key::PageDown);
+    CHECK(scroll.highlighted() == 9 && scroll.firstVisible() == 1);
+    scroll.key(MacChooser::Key::Up);
+    CHECK(scroll.highlighted() == 8 && scroll.firstVisible() == 1);
+    scroll.update(std::vector<FoundMac>(many.begin(), many.begin() + 5), 1.0);   // seven leave
+    CHECK(scroll.highlighted() == 4 && scroll.firstVisible() == 0);
+    scroll.digit(9);                             // no ninth Mac now
+    CHECK(!scroll.takeChoice(mac));
+    scroll.update(many, 2.0);
+    scroll.digit(9);
+    CHECK(scroll.takeChoice(mac) && mac.name == "ExternalDisplay-Mac 09");
+
     CHECK(FriendlyMacName("ExternalDisplay-Alif's MacBook Air") == "Alif's MacBook Air");
     CHECK(FriendlyMacName("Other") == "Other");
 }
@@ -109,33 +250,73 @@ static void TestStatusTexts() {
 
     in.phase = AppPhase::Searching;
     StatusStrings s = BuildStatus(in);
-    CHECK(Contains(s.title, "Looking"));
+    CHECK(Contains(s.title, "Looking") && !Contains(s.footer, "F6"));
     CHECK(!Contains(s.body, "firewall"));
     in.secondsInPhase = 12;
     CHECK(Contains(BuildStatus(in).body, "firewall"));   // help after a while
+    in.secondsInPhase = 0;
 
+    // The list (DEVICES.md D1): number, name, address, "last used", highlight
     in.phase = AppPhase::Choosing;
-    in.choices = { {"ExternalDisplay-Air", "10.0.0.2"}, {"ExternalDisplay-Pro", "10.0.0.3"} };
+    in.rows = { { { "ExternalDisplay-Pro", "10.0.0.3" }, true }, { { "ExternalDisplay-Air", "10.0.0.2" }, false } };
+    in.highlighted = 1;
     s = BuildStatus(in);
-    CHECK(Contains(s.body, "1    Air") && Contains(s.body, "2    Pro") && Contains(s.body, "10.0.0.3"));
+    CHECK(s.title == "Choose a Mac" && Contains(s.body, "Enter") && s.rows.size() == 2 && s.firstRow == 0);
+    CHECK(s.rows[0].key == "1" && s.rows[0].label == "Pro" && Contains(s.rows[0].detail, "10.0.0.3") &&
+          Contains(s.rows[0].detail, "last used") && !s.rows[0].highlighted);
+    CHECK(s.rows[1].key == "2" && s.rows[1].label == "Air" && !Contains(s.rows[1].detail, "last used") &&
+          s.rows[1].highlighted);
+    CHECK(Contains(s.footer, "Enter") && !Contains(s.footer, "F6"));
+    in.countdownLeft = 2.2;
+    s = BuildStatus(in);
+    CHECK(s.title == "Connecting to Pro in 3 s" && Contains(s.body, "any key"));
+    in.countdownLeft = 0.1;
+    CHECK(BuildStatus(in).title == "Connecting to Pro in 1 s");
+    in.countdownLeft = 0;
+    in.note = "Pairing was rejected on the Mac.";
+    CHECK(Contains(BuildStatus(in).body, "rejected"));   // why the list is back
+    in.note.clear();
+    // More than nine: the rows shown; numbers for the first nine only
+    in.rows.clear();
+    for (int i = 1; i <= 12; i++) {
+        in.rows.push_back({ { "ExternalDisplay-Mac " + std::to_string(i), "10.0.1." + std::to_string(i) }, false });
+    }
+    in.firstVisible = 3;
+    in.highlighted = 11;
+    s = BuildStatus(in);
+    CHECK(s.rows.size() == 9 && s.firstRow == 3 && s.rows[0].label == "Mac 4");
+    CHECK(s.rows[5].key == "9" && s.rows[6].key.empty() && s.rows[8].highlighted);
+    CHECK(Contains(s.body, "Showing 4–12 of 12"));
+    in.firstVisible = 50;                                 // past the end: the last rows
+    CHECK(BuildStatus(in).firstRow == 3);
+    in.rows.clear();
+    in.highlighted = -1;
+    in.firstVisible = 0;
+    CHECK(BuildStatus(in).rows.empty());
 
     in.phase = AppPhase::Pairing;
     in.note = "That code does not match";
     s = BuildStatus(in);
     CHECK(Contains(s.title, "Pair with Air") && Contains(s.body, "6-digit") && Contains(s.body, "does not match"));
+    CHECK(Contains(s.footer, "F6") && s.rows.empty());   // back to the list from every phase
 
     in.note.clear();
     in.phase = AppPhase::WaitingForApproval;
-    CHECK(Contains(BuildStatus(in).body, "Click Pair"));
+    CHECK(Contains(BuildStatus(in).body, "Click Pair") && Contains(BuildStatus(in).footer, "F6"));
     in.phase = AppPhase::WaitingForPicture;
-    CHECK(Contains(BuildStatus(in).body, "Start Capture"));
+    CHECK(Contains(BuildStatus(in).body, "Start Capture") && Contains(BuildStatus(in).footer, "F6"));
     in.phase = AppPhase::Disconnected;
-    CHECK(Contains(BuildStatus(in).body, "Esc"));
+    CHECK(Contains(BuildStatus(in).body, "Esc") && Contains(BuildStatus(in).body, "F6"));
     in.phase = AppPhase::Streaming;
     s = BuildStatus(in);
     CHECK(s.title.empty() && s.footer.empty());
 
+    // A Mac that does not answer: after 10 s the card offers another
     in.phase = AppPhase::Connecting;
+    in.secondsInPhase = 4;
+    CHECK(!Contains(BuildStatus(in).body, "F6") && Contains(BuildStatus(in).footer, "F6"));
+    in.secondsInPhase = 11;
+    CHECK(Contains(BuildStatus(in).body, "press F6 to choose another Mac"));
     in.rendererNote = "Graphics: compatible mode";
     CHECK(Contains(BuildStatus(in).body, "compatible mode"));
 }
@@ -275,7 +456,7 @@ static void TestKeyframeGate() {
 int main() {
     TestVideoViewport();
     TestOptions();
-    TestMacChoice();
+    TestMacChooser();
     TestStatusTexts();
     TestWiden();
     TestLogging();

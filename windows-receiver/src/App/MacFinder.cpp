@@ -6,6 +6,7 @@
 #include "App/Log.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <fstream>
 
 namespace {
@@ -21,20 +22,30 @@ std::string SettingsPath() {
 
 } // namespace
 
-MacFinder::MacFinder() : started_(std::chrono::steady_clock::now()) {
+MacFinder::MacFinder() {
     WSAStartup(MAKEWORD(2, 2), &wsa_);
     discovery_.setDiscoveryCallback([this](const DiscoveredService& svc) {
         if (svc.ipAddress.empty()) return;
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& mac : found_) {
             if (mac.name == svc.name) {
-                mac.address = svc.ipAddress;   // moved to another address
+                if (mac.address != svc.ipAddress) {
+                    LOG_INFO("Discovery") << FriendlyMacName(svc.name) << " moved to " << svc.ipAddress;
+                }
+                mac.address = svc.ipAddress;
                 return;
             }
         }
-        if (found_.empty()) firstFound_ = std::chrono::steady_clock::now();
         found_.push_back({ svc.name, svc.ipAddress });
         LOG_INFO("Discovery") << "Found " << FriendlyMacName(svc.name) << " at " << svc.ipAddress;
+    });
+    // DEVICES.md D1: a Mac that quits (goodbye) or stops answering leaves the list
+    discovery_.setServiceRemovedCallback([this](const std::string& name) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = std::find_if(found_.begin(), found_.end(), [&name](const FoundMac& mac) { return mac.name == name; });
+        if (it == found_.end()) return;
+        found_.erase(it);
+        LOG_INFO("Discovery") << FriendlyMacName(name) << " is gone (the app quit, the Mac sleeps or left the network)";
     });
     discovery_.startBrowsing();
 }
@@ -47,16 +58,6 @@ MacFinder::~MacFinder() {
 std::vector<FoundMac> MacFinder::found() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return found_;
-}
-
-double MacFinder::secondsSearching() const {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
-}
-
-double MacFinder::secondsSinceFirstFound() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (found_.empty()) return 0;
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - firstFound_).count();
 }
 
 std::string MacFinder::RememberedMac() {
@@ -73,9 +74,10 @@ void MacFinder::RememberMac(const std::string& serviceName) {
     file << "last_mac=" << serviceName << "\n";
 }
 
-std::string FindMacAddress(const std::string& serviceName, int timeoutMs) {
+std::string FindMacAddress(const std::string& serviceName, int timeoutMs, const std::function<bool()>& keepGoing) {
     MacFinder finder;
     for (int waited = 0; waited < timeoutMs; waited += 100) {
+        if (keepGoing && !keepGoing()) return {};
         for (const auto& mac : finder.found()) {
             if (serviceName.empty() || mac.name == serviceName) return mac.address;
         }

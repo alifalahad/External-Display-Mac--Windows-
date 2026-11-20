@@ -11,7 +11,7 @@
 
 enum class AppPhase {
     Searching,           // looking for Macs on the network
-    Choosing,            // several Macs: press a number
+    Choosing,            // the list of Macs (MacChooser, DEVICES.md D1)
     Connecting,          // TCP connect / reconnect
     Pairing,             // type the code shown on the Mac
     WaitingForApproval,  // code verified: click Pair on the Mac
@@ -26,20 +26,41 @@ struct FoundMac {
     std::string address;
 };
 
+/// One Mac in the list (MacChooser)
+struct MacListRow {
+    FoundMac mac;
+    bool lastUsed = false;
+};
+
 struct StatusInputs {
     AppPhase phase = AppPhase::Searching;
     std::string macName;                  // friendly name of the chosen Mac
     std::string address;
-    std::vector<FoundMac> choices;        // Choosing
+    // Choosing (MacChooser)
+    std::vector<MacListRow> rows;         // every Mac, in order
+    int highlighted = -1;
+    int firstVisible = 0;                 // the first row shown
+    int visibleRows = 9;                  // rows shown at most
+    double countdownLeft = 0;             // > 0: rows[0] is chosen by itself then
     double secondsInPhase = 0;
     std::string note;                     // last message worth showing (may be empty)
     std::string rendererNote;             // e.g. "software rendering" (may be empty)
+};
+
+/// A row of the list on the card
+struct StatusRowText {
+    std::string key;                      // "1"–"9", or "" from the tenth row on
+    std::string label;                    // the Mac's name
+    std::string detail;                   // "192.168.1.20 · last used"
+    bool highlighted = false;
 };
 
 struct StatusStrings {
     std::string title;
     std::string body;
     std::string footer;
+    std::vector<StatusRowText> rows;      // Choosing: the rows shown
+    int firstRow = 0;                     // index in StatusInputs::rows of rows[0]
 };
 
 /// Nothing to draw for AppPhase::Streaming (title empty)
@@ -47,12 +68,6 @@ StatusStrings BuildStatus(const StatusInputs& in);
 
 /// "ExternalDisplay-Alif's MacBook Air" → "Alif's MacBook Air"
 std::string FriendlyMacName(const std::string& serviceName);
-
-/// Index of the Mac to connect to without asking, or -1 to let the user choose:
-/// the remembered Mac if it is there, else the only one once the search has
-/// had `settleSeconds` to find others.
-int AutoChooseMac(const std::vector<FoundMac>& found, const std::string& rememberedName,
-                  double secondsSinceFirstFound, double settleSeconds = 2.0);
 
 /// UTF-8 → wide string for the renderer (UTF-16 on Windows)
 std::wstring WidenUtf8(const std::string& utf8);

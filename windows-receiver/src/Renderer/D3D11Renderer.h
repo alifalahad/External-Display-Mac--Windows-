@@ -15,16 +15,36 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "Renderer/RendererTypes.h"
 #include "Renderer/VideoColor.h"
 
+/// One row of the list on the status card (the Macs, DEVICES.md D1)
+struct StatusRow {
+    std::wstring key;        // "1"–"9", or empty
+    std::wstring label;      // the Mac's name
+    std::wstring detail;     // address, "last used"
+    bool highlighted = false;
+
+    bool operator==(const StatusRow& o) const {
+        return key == o.key && label == o.label && detail == o.detail && highlighted == o.highlighted;
+    }
+    bool operator!=(const StatusRow& o) const { return !(*this == o); }
+};
+
 /// Centered message shown instead of (or over) the video: connecting,
-/// pairing, waiting for the picture, errors
+/// pairing, waiting for the picture, errors, the list of Macs
 struct StatusCard {
     std::wstring title;
     std::wstring body;
     std::wstring footer;     // key hints along the bottom edge
+    std::vector<StatusRow> rows;   // a list to choose from, under the body
+
+    bool operator==(const StatusCard& o) const {
+        return title == o.title && body == o.body && footer == o.footer && rows == o.rows;
+    }
+    bool operator!=(const StatusCard& o) const { return !(*this == o); }
 };
 
 /// The Mac's pointer, drawn over everything (docs/SMOOTHNESS.md, step 1).
@@ -109,6 +129,13 @@ public:
 
     // Whether we have a video frame to display
     bool HasVideoFrame() const { return hasVideoFrame_; }
+    // Forget the last frame (the session ended): the status card is drawn on
+    // the plain background again, and the next Mac's picture starts fresh
+    void ClearVideoFrame();
+
+    // The row of the status card's list under this window pixel (index in
+    // StatusCard::rows), or -1. As last drawn.
+    int StatusRowAt(int x, int y) const;
 
     // GPU removed/reset (driver update, TDR, hybrid GPU switch) or swap chain
     // could not be resized. The owner must destroy and recreate the renderer.
@@ -150,6 +177,11 @@ private:
     ComPtr<IDWriteTextFormat>      statusTitleFormat_;
     ComPtr<IDWriteTextFormat>      statusBodyFormat_;
     ComPtr<IDWriteTextFormat>      statusFooterFormat_;
+    ComPtr<IDWriteTextFormat>      statusRowFormat_;         // the list: name, left
+    ComPtr<IDWriteTextFormat>      statusRowDetailFormat_;   // address, right
+    ComPtr<IDWriteTextFormat>      statusRowKeyFormat_;      // its number
+    ComPtr<IDWriteInlineObject>    statusRowEllipsis_;       // "…" for long names
+    std::vector<D2D1_RECT_F>       statusRowRects_;          // as drawn, window pixels
     void DrawStatusCard(const StatusCard& status, bool overVideo);
     void DrawOverlay(const std::wstring& text);
     ComPtr<ID2D1SolidColorBrush>   textBrush_;

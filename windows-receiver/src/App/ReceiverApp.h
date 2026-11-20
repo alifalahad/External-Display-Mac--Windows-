@@ -6,12 +6,15 @@
 // arrives, a window message comes in or a timer is due, and renders only
 // when something changed. Phases (Phase 18):
 //
-//   FindingMac ─(found / picked / IP given)→ Connected session:
+//   the list of Macs ─(chosen, or an IP on the command line)→ session:
 //     Connecting → Pairing / Securing → WaitingForPicture → Streaming
+//   F6, a rejection on the Mac or a cancelled pairing end the session and
+//   bring the list back (DEVICES.md D1)
 //
 // Without a picture the window shows a status card instead of a console.
 // =============================================================================
 
+#include "App/MacChooser.h"
 #include "App/MacFinder.h"
 #include "App/Options.h"
 #include "App/StatusText.h"
@@ -28,6 +31,7 @@
 #include "Renderer/D3D11Renderer.h"
 #include "Security/PairingManager.h"
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -51,9 +55,19 @@ public:
                                                          RendererMode firstMode, std::string& degraded);
 
 private:
-    // ── Finding the Mac ──
+    // ── Finding the Mac (DEVICES.md D1) ──
+    /// automatic: at start; false after F6 or when a session ended
+    void startChoosing(bool automatic);
+    void handleListInput();
     void updateFinding();
+    /// The list's row (index in MacChooser::rows) under a window pixel, or -1
+    int statusRowAt(int x, int y) const;
     void connectTo(const std::string& address, const std::string& serviceName);
+    /// Rejected on the Mac, or the receiver gave up: back to the list
+    void checkSessionEnded();
+    /// Stop and forget the session, keep the window and renderer. Returns the
+    /// receiver's last message for the user (may be empty).
+    std::string endSession();
 
     // ── Video pipeline ──
     struct InputFrame {
@@ -98,7 +112,9 @@ private:
 
     // Finding (until a Mac is chosen)
     std::unique_ptr<MacFinder> finder_;
+    std::unique_ptr<MacChooser> chooser_;
     std::string rememberedMac_;
+    int statusFirstRow_ = 0;         // the list's first row on the card (mouse)
     std::string macServiceName_;
     std::string macName_;            // friendly
     std::string macAddress_;
@@ -110,6 +126,9 @@ private:
     std::unique_ptr<H264Decoder> decoder_;
     std::unique_ptr<InputCapture> input_;
     std::unique_ptr<ClipboardSync> clipboard_;
+    // Set when the session ends: the network thread's search for the Mac's
+    // new address stops instead of holding up disconnect() for 5 s
+    std::shared_ptr<std::atomic<bool>> resolverCancel_;
 
     // Frames from the network thread
     std::mutex inputMutex_;

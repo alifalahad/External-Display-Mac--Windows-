@@ -1,0 +1,455 @@
+# Devices — choosing, pairing and trusting, with several Macs and PCs
+
+Version 0.1.0 works well with one Mac and one PC. With two Macs, two PCs, or a friend's
+devices on the same network, it gets confusing, and other devices on the network can disturb
+it. (They cannot see the screen or control the Mac: that needs pairing.) This file fixes both,
+as steps to give one at a time, **before** [ROADMAP.md](ROADMAP.md):
+
+```text
+Start D1
+```
+
+| You write | What happens |
+|---|---|
+| `Start D3` | I do step D3, then stop and explain |
+| `Continue D3` | the step was too large for one session: I carry on |
+| `D3 failed: …` plus what you saw and the logs | I debug that failure, without rewriting |
+
+---
+
+## What happens today
+
+Checked in the code of version 0.1.0. "Mac list" means the *Choose a Mac* screen on the PC.
+
+| # | Situation | What happens today | Fixed in |
+|---|---|---|---|
+| 1 | Two Macs run the app, and the PC used one of them last time | The PC connects to the last-used Mac at once. There is no way to choose the other one | D1 (done) |
+| 2 | Two Macs, neither used before | A text list appears. Only the number keys 1–9 work: no arrow keys, no mouse, no tenth Mac | D1 (done) |
+| 3 | A Mac quits the app | It stays in the Mac list. Choosing it connects to nothing | D1 (done) |
+| 4 | You chose the wrong Mac, or the Mac user clicked Reject | No way back: the PC keeps trying, or says "restart the receiver" | D1 (done) |
+| 5 | Two Macs have the same name ("MacBook Air") | The list shows only the computer's name and address, so they can only be told apart by the address | D2 |
+| 6 | The PC is paired with Mac A, then pairs with Mac B | The PC keeps **one** pairing. B's replaces A's, so going back to A needs the code again, at every switch | D3 |
+| 7 | A device pretends to be your Mac and answers "I don't know you" | The PC **deletes its pairing** and asks for a code again. The pretender sees and controls nothing, but can do this as often as it likes | D3 |
+| 8 | A PC is showing the display, and any other device opens a connection to the Mac (a second PC choosing this Mac by mistake is enough) | The Mac **drops the PC that was showing**, before it knows who the newcomer is | D4 |
+| 9 | Any device on the network connects to the Mac | A pairing request pops up on the Mac, with a name that device chose itself. It can do so again and again | D5 |
+| 10 | You click *Forget* for a PC on the Mac while it is connected | It stays connected until it disconnects by itself | D6 |
+| 11 | You want to see or remove the PC's pairings | The PC has no list. Removing one means deleting a file by hand | D3, D6 |
+| 12 | A paired PC should only show the picture | Every paired PC may use the Mac's mouse, keyboard and clipboard. There is no "view only" | D6 |
+| 13 | The network blocks discovery (many office and guest networks, Windows networks set to *Public*) | The PC finds nothing. The only way is to start it from a terminal with the Mac's address | D7 |
+| 14 | The app is started twice on one machine (the Xcode build and the installed app) | The copies fight over the same port or connection and keep retrying. At most a cryptic network error shows it | D8 |
+
+## How it should work when the steps are done
+
+- **Two Macs and two PCs in one room.** Each PC shows a clear list, for example
+  "Alif's MacBook Air — paired, last used". Arrow keys, Enter, the mouse or a number choose. One key
+  (F6) comes back to the list from anywhere.
+- **A PC paired with two Macs** switches between them without typing a code again.
+- **A PC that shows the display keeps it.** Nobody can push it out by connecting. Moving the
+  display to another PC takes a deliberate key press there, or a click on the Mac.
+- **Strangers get no reaction from the Mac.** A pairing request only appears after you click
+  *Pair a new PC* on the Mac.
+- **Each side has a list of its trusted devices,** with names you chose. *Forget* works at once.
+  For each PC you decide whether it may control the Mac or only show the picture.
+- **Where discovery is blocked,** typing the Mac's address in the PC's window works.
+
+---
+
+## Rules for every step
+
+The rules of [ROADMAP.md](ROADMAP.md#rules-for-every-step) apply: inspect first, verify every
+API, no new libraries without asking, tests and docs in the same step, then stop, explain, and
+give the git and build commands. I never commit or push. On top of those:
+
+1. **Security never gets weaker.** Each step says what a device on the same network can do
+   before and after. A step that touches the handshake keeps the shared Mac/Windows test vectors
+   and adds new ones.
+2. **No silent downgrade.** Everything new in the handshake is covered by the transcript hash on
+   both sides. If someone in the middle removes or changes it, the handshake fails.
+3. **Version 0.1.0 keeps working.** A new PC with an old Mac, and an old PC with a new Mac, still
+   connect and pair. The new features are simply off, or the app says "update both".
+4. **Existing pairings survive every update.** Each change of a storage format comes with a
+   tested migration.
+5. **Nothing is deleted on the word of an unproven device.** Pairings, names and settings change
+   only after authentication or by the user's own action.
+6. **No dead ends on screen.** Every card names the device and says which key continues or goes
+   back. No IDs, keys or codes in the logs; IDs are shortened where they must appear.
+7. **Tests with several devices.** Rules are pure functions with unit tests. The loopback test
+   gets runs with two pretend Macs and two receivers. Each step lists what only real devices can
+   check.
+
+---
+
+## Overview
+
+| # | Step | Status | What you get | Effort | To test it you need |
+|---|---|---|---|---|---|
+| D1 | Choose a Mac: a real list on the PC | **done here, to test on the PC** | pick any Mac with keys or mouse; F6 comes back | S–M | 1 Mac, 1 PC, pretend Macs (below) |
+| D2 | Names and identities | next | names you choose; the same Mac is recognised for sure | M | 1 Mac, 1 PC |
+| D3 | The PC remembers every Mac it paired with | | switch Macs without a code; forget one Mac only | M | 1 Mac (plus a second copy of the app), 1 PC |
+| D4 | A connected PC cannot be pushed out | | no interruptions; moving the display is deliberate | M–L | 1 Mac, 2 PCs |
+| D5 | Pairing only when you ask for it | | no pairing pop-ups from strangers | M | 1 Mac, 2 PCs |
+| D6 | Manage devices and what each may do | | lists, rename, forget at once, view-only PCs | M | 1 Mac, 2 PCs |
+| D7 | When the PC cannot find the Mac | | type the address; faster reconnects | M | 1 Mac, 1 PC |
+| D8 | Two of everything: reliability | | no surprises with several devices | M | 2 PCs; your friend's Mac and PC |
+| D9 | Security review, attack tests, the guide | | the threat table, each row tested or stated | S–M | — |
+
+Effort: S = one session, M = a few sessions, L = several sessions.
+
+---
+
+## D1 — Choose a Mac: a real list on the PC
+
+**Status: done here, to test on the PC.** What was built:
+- `Discovery/MdnsMessage` reads every record of every mDNS answer (hostile input checked:
+  compression loops, truncation, odd lengths). `Discovery/ServiceTable` keeps the list: Macs
+  appear, move, say goodbye (gone at once) or go silent (gone after 10 s). The PC asks every 3 s.
+- `App/MacChooser` holds the rules of the list (order, highlight, choosing by itself), and the
+  status card draws it as rows: number, name, address, "last used". Keys, mouse, wheel and F6
+  reach it through one queue in the window, in the order they were pressed.
+- F6 ends the session from any phase and shows the list. A rejection on the Mac, a cancelled
+  code or a receiver that gave up also lead back to it, with the reason on the card.
+- Found on the way and fixed: F6 (and quitting) while the PC waits for a Mac that does not answer
+  froze the window for up to 3 s (now about 10 ms); the search for a Mac's new address could not
+  be stopped (now within 100 ms); with an address on the command line, a lost connection could
+  switch to any other Mac found on the network (now it keeps to that address); MSVC read the
+  sources in the PC's code page, which garbled "·", "—" and "é" in a few texts (now `/utf-8`).
+- Tests: `DiscoveryTests` (new, 40 checks, with answers recorded from macOS); `AppLogicTests`
+  171 checks (was 119); a check under Wine with two pretend Macs from `dns-sd`: both appear about
+  1 s after they start, and each leaves within half a second of quitting.
+
+**Prompt:** `Start D1` — and say what you saw when it went wrong. If you still have the PC's
+`receiver.log` from then, attach it.
+
+**Why.** Rows 1–4 above. This is the difficulty you reported, and it needs no change to the Mac
+app or the protocol.
+
+**Build** (Windows receiver).
+- **A list you can use:** ↑ / ↓ and Enter, a mouse click, and the numbers as before. Each row
+  shows the name, the address and "last used". More than nine Macs scroll.
+- **A steady order:** the last-used Mac first, then by name. When Macs appear or leave while the
+  list is open, the highlight stays on the same Mac.
+- **Every Mac in every answer.** One mDNS answer can name several Macs, ports and addresses.
+  Today only the last name, address and port in a packet are kept
+  (`ServiceDiscovery.cpp`, `parseMDNSResponse`). Separate Macs answer separately, so this hits
+  when one device answers for several: pretend Macs on one machine, or a sleep proxy (an Apple
+  TV or AirPort answering for a sleeping Mac). From D2 on the announced port is used too, and
+  must belong to the right Mac.
+- **Macs that quit leave the list** within about 10 s. Use the lifetime (TTL) and the goodbye
+  message that mDNS provides, plus the repeated query. Today the TTL is skipped and nothing is
+  ever removed (`ServiceDiscovery.cpp`, `MacFinder.cpp`).
+- **Connecting without asking:**
+  - one Mac found → connect after the short settle time, as today;
+  - several found, and the last-used one is among them → it is highlighted with a countdown:
+    "Connecting to … in 3 s — press any key to choose";
+  - several found, none used before → wait for the choice.
+- **F6 — choose another Mac,** from any state: connecting, pairing, waiting, streaming. The
+  footer shows it. When a Mac does not answer for ~10 s, the card offers it. "Rejected on the
+  Mac" also leads back to the list (today: "restart the receiver").
+- A number typed during a session must not choose a Mac later (today the last digit key is
+  remembered until the list reads it).
+- An address on the command line skips the list, as today. (`--bench` does not change how the
+  Mac is found: it records from the first frame of whichever Mac is chosen.)
+
+**Done when.**
+- With two Macs announced, either can be chosen by keyboard or mouse, and F6 returns to the list
+  from every state.
+- A Mac that quits disappears within 10 s.
+- `AppLogicTests` cover the rules: one Mac; several, with and without a last-used one; the
+  countdown and cancelling it; a Mac leaving while highlighted; more than nine; the stale
+  number key.
+- The mDNS parser has its own tests, with recorded answers: several Macs in one packet, a Mac
+  with two addresses, a goodbye, and damaged packets.
+
+**You test.** With pretend Macs ([below](#testing-with-what-you-have)): choose each, go back
+with F6, stop one and watch it leave the list.
+
+---
+
+## D2 — Names and identities for every device
+
+**Prompt:** `Start D2`
+
+**Why.** A Mac is known only by its network name: the computer's name. Two Macs can share it, it
+changes when the computer is renamed, and any device on the network can copy it. The PC stores
+the paired Mac as "Mac at 192.168.1.5". Every later step needs to know *which* Mac and *which* PC.
+
+**Build.**
+- **A Mac ID:** random, created once, stored with the Mac's pairings. Not secret.
+- **Names you choose:** "Name shown on PCs" in the Mac app and "Name shown on Macs" in the
+  receiver. Both default to the computer's name. The PC's name already travels in HELLO.
+- **Announce it:** the Mac's Bonjour TXT record carries the ID, the name, and the app and
+  protocol versions. The PC's discovery reads the TXT record (today it skips it) and uses the
+  announced port (today the port is a constant).
+- **Prove it:** the Mac's ID and name are also sent inside the handshake, covered by the
+  transcript hash. What discovery said is only a hint for the list: a device that lies there
+  gets a failed handshake and nothing else.
+  - Know before designing: KEY_EXCHANGE has 7 spare bytes (too few for an ID) and HELLO has none.
+    Check what each side does with a longer payload, and that both hash exactly the same bytes.
+    Compare "append to KEY_EXCHANGE" with "a new message", and take the one a 0.1.0 app survives.
+- **Show it:** the Mac list, the pairing request on the Mac (with the PC's address) and the code
+  prompt on the PC use these names. Two devices with the same name get a short tag.
+- **A second copy of the Mac app for testing,** on the same Mac: its own ID, name, ports and
+  data folder, started with one command. With it, "two Macs" can be tested on one.
+
+**Done when.**
+- Renaming the computer, or a second Mac with the same name, confuses neither the list nor "last
+  used".
+- A 0.1.0 Mac still appears and connects (by its network name); a 0.1.0 PC still connects to
+  the new Mac.
+- Tests: TXT parsing with hostile input (too long, missing, repeated keys, bad UTF-8); the new
+  bytes checked on both sides against shared vectors; a loopback run where the ID is changed in
+  transit and the handshake fails.
+
+---
+
+## D3 — The PC remembers every Mac it has paired with
+
+**Prompt:** `Start D3`
+
+**Why.** Rows 6, 7 and 11. The PC keeps a single pairing (`pairing.dat`), and it deletes that
+pairing whenever a Mac, or something pretending to be one, says "unknown device".
+
+**Build** (mostly the Windows receiver).
+- **One record per Mac ID:** name, key (DPAPI-protected, as today), date paired, last used. The
+  file format has a version number.
+- **Migration:** the existing pairing is kept and attached to the first Mac that authenticates
+  with it. Nobody pairs again because of the update.
+- **The right key for the right Mac.** Today "pair again" works by giving the PC a new device ID.
+  With several Macs that would break the pairings with the others. Compare two designs and write
+  down the choice in [docs/PROTOCOL.md](docs/PROTOCOL.md):
+  - (a) a separate device ID for each Mac the PC pairs with;
+  - (b) one device ID, plus an explicit "I hold no key for you" signal.
+
+  Facts to weigh: HELLO has no spare bytes; a typed address gives no Mac ID before HELLO; a 0.1.0
+  Mac decides "paired or new" from the device ID alone.
+- **A pairing is never deleted on an unproven word** (rule 5). When a Mac says "unknown device", or
+  asks to pair although the PC holds a key for it, the PC keeps the record and asks:
+  "… no longer recognises this PC. Pair again? Enter = yes, F6 = choose another Mac." The old key
+  goes only when a new pairing succeeds, or when you forget the Mac yourself.
+- **The Mac list shows "paired" or "new".** Paired Macs come first. The PC never connects on its
+  own to a Mac it has not paired with while a paired one is there.
+- **Forget a Mac** from the list (Delete key, then confirm). The full device window comes in D6.
+
+**Done when.**
+- Paired with A and B: switching A → B → A with F6 never asks for a code.
+- Forgetting B on the PC leaves A untouched. Forgetting the PC on Mac A removes only A's record
+  on the PC, and only after you confirm.
+- Updating from 0.1.0 keeps the pairing.
+- Tests: the store (DPAPI round trip, migration, a damaged file, 50 Macs); loopback with two
+  pretend Macs holding different keys; a pretend Mac with A's ID and no key is refused, and A's
+  record is still there afterwards.
+
+---
+
+## D4 — A connected PC cannot be pushed out
+
+**Prompt:** `Start D4`
+
+**Why.** Row 8. The Mac drops its current receiver for *any* new connection, before any proof
+(`StreamSender.swift`, `newConnectionHandler`). That was meant for a PC that reconnects after a
+Wi-Fi drop. In a room with two PCs it interrupts the picture, and anyone on the network can do it
+on purpose.
+
+**Build** (mostly the Mac app).
+- **Proof first.** The current session stays until a newcomer has authenticated. Each connection
+  gets its own handshake state. Today there is one connection, one handshake and one session for
+  the whole app.
+- **Then, by who it is:**
+  - *the same PC again* (after a network drop) → the new connection replaces the old one, as
+    fast as today;
+  - *another paired PC* → the current PC keeps the display. The newcomer shows: "… is showing on
+    'Office PC'. Press Enter to move the display here." Moving happens only on that key press. The
+    Mac shows a short notice with *Move back*;
+  - *an unknown device* → never disturbs the session (its pairing is D5).
+- **Limits against strangers keeping the Mac busy:** a handshake must finish within about 10 s;
+  only a few unproven connections at a time; a short pause for an address after repeated
+  failures. Today nothing limits how long a handshake may take.
+- **On the wire:** "in use by …" and "move the display here" are new messages, sent only after
+  authentication. A 0.1.0 PC that meets a busy Mac is turned away in a way it already
+  understands, and retries quietly.
+
+**Done when.**
+- While PC A shows the display, none of these interrupts it: an empty connection, random bytes,
+  an unknown PC, a paired PC B. The loopback test checks each: no gap over 100 ms in A's
+  frames.
+- B gets the display only after Enter. A then shows "The display moved to 'B'. Enter = bring
+  it back."
+- A reconnects after a network drop as fast as today.
+- 100 half-open connections do not stop a real PC from connecting.
+
+**Note.** This is also the base for showing on two PCs at once ([ROADMAP.md](ROADMAP.md), R19).
+
+---
+
+## D5 — Pairing only when you ask for it
+
+**Prompt:** `Start D5`
+
+**Why.** Row 9. Any device that connects makes a pairing request appear on the Mac, with a name it
+chose itself, as often as it likes. A request you did not expect is how a wrong device gets
+approved.
+
+**Build.**
+- **"Pair a new PC…" on the Mac** opens pairing for 2 minutes, or until one PC is paired. Only
+  then do unknown devices get a request.
+- **Outside that time** an unknown device is told "pairing is closed", and the PC shows: "Click
+  *Pair a new PC* in the Mac app, then press Enter." The Mac shows no dialog, only a quiet line:
+  "An unknown PC ('…' at 192.168.1.7) tried to connect."
+- **The first start** (no paired PC yet) opens pairing by itself, so the first pairing stays as
+  simple as today.
+- **Limits:** five failed attempts close pairing. Several unknown PCs at once queue up: one
+  request at a time, each with its own code.
+- **A clearer request:** the PC's name and address, the code in large digits, what to do, and a
+  *Not my PC* button.
+- **The final *Pair* click stays,** unless a design with the same protection is shown.
+  [docs/SECURITY.md](docs/SECURITY.md) explains why the code and the click both exist.
+
+**Done when.**
+- Outside pairing time, an unknown device causes no dialog and cannot start a pairing.
+- Inside it, pairing works as today. It closes after 2 minutes, or after five bad attempts.
+- Two unknown PCs at once get two requests in order, and neither can confirm the other's code.
+- The loopback test covers each of these.
+
+---
+
+## D6 — Manage devices, and what each one may do
+
+**Prompt:** `Start D6`
+
+**Why.** Rows 10–12. Trust is all or nothing today, and removing it is slow on the Mac and
+manual on the PC.
+
+**Build.**
+- **Mac: a "Paired PCs" window.** For each PC: its name (you can rename it), the date paired,
+  last connected, connected now. And per PC:
+  - *May use the mouse and keyboard* — off means view only. The Mac itself ignores that PC's
+    input, and the PC shows "view only";
+  - *Share the clipboard*;
+  - *Connect on its own*, or ask me each time;
+  - *Ask me before it takes the display* (from D4);
+  - *Forget* — disconnects at once. The PC shows "… removed this PC. Pair again?"
+- **PC: a "Paired Macs" window:** name, last used, forget. If the Mac is reachable it is told,
+  so its own list stays tidy.
+- **You always see who is connected.** The Mac shows a notification when a PC connects, and the
+  window names the PC and what it may do. A connection you did not start gets noticed.
+- The permissions are stored with the pairing. Pairings made before this step get today's
+  behaviour (control and clipboard allowed).
+
+**Done when.**
+- From a view-only PC, clicks, keys and clipboard have no effect on the Mac. The loopback test
+  sends such messages and checks that the Mac drops and counts them.
+- *Forget* disconnects within a second.
+- Both lists are right after a restart of either app.
+
+---
+
+## D7 — When the PC cannot find the Mac
+
+**Prompt:** `Start D7`
+
+**Why.** Row 13. Discovery uses multicast, which many networks and Windows' *Public* profile
+block. Friends on such networks get "Looking for your Mac…" forever.
+
+**Build.**
+- **"Type the Mac's address…"** in the Mac list. The Mac's window shows its address under "If the
+  PC cannot find this Mac". IPv4 and `name.local` are accepted, with an optional port.
+- **Remembered addresses:** each paired Mac's last addresses are tried directly at start, while
+  discovery runs. That also makes every reconnect faster.
+- **Macs with Wi-Fi and Ethernet at once:** all their addresses are learned and tried, the one in
+  the PC's own network first. Today one address per Mac is kept.
+- **Exact help when nothing is found,** from what the PC can check itself: the network is set to
+  *Public*, the firewall rule is missing, or there is no network. Each with where to change it.
+
+**Done when.**
+- With discovery blocked on the PC (a firewall rule for the test), pairing and streaming work
+  through a typed address, and the next start reconnects without typing.
+- A Mac with two addresses connects on the reachable one within 3 s.
+- Checked by hand: PC on Ethernet with the Mac on Wi-Fi; a phone hotspot; a direct cable.
+
+---
+
+## D8 — Two of everything: reliability with several devices
+
+**Prompt:** `Start D8`
+
+**Why.** Row 14, and the cases nobody has run yet.
+
+**Build and test.**
+- **Started twice:** the second start brings the first window to the front and ends. The test
+  copy from D2 is the exception.
+- **Port taken by another program:** a clear message. The Mac announces the port it really got,
+  and the PC uses it (since D2).
+- **Same names:** two PCs or two Macs with the same computer name are told apart in every list,
+  dialog and log.
+- **At the same moment:** both PCs wake together; the Mac sleeps and wakes with two PCs
+  waiting; a PC paired with two Macs finds both on.
+- **Moving around:** a PC between home and office, with a different Mac in each.
+- **Quiet waiting:** a PC that waits for a busy or closed Mac retries gently, without a storm.
+- **A scripted loopback run "2 Macs × 2 PCs"** that plays the whole sequence.
+- **With your friend:** your Mac and PC, and theirs, on one network, following a checklist.
+
+**Done when.** [docs/TESTING.md](docs/TESTING.md) has the table of these cases, each with the
+expected behaviour and either an automated test or a checked box from real devices.
+
+---
+
+## D9 — Security review, attack tests, and the guide
+
+**Prompt:** `Start D9`
+
+**Build.**
+- **The threat table** in [docs/SECURITY.md](docs/SECURITY.md), extended for several devices:
+  pretend Macs and PCs, taking the display, permissions, pairing time. For each attacker: the
+  most they can do.
+- **An attack test for each row,** or a stated limit. At least:
+  - a stranger cannot interrupt, pair outside pairing time, or exhaust the Mac;
+  - a wrong or changed Mac ID fails the handshake;
+  - a forgotten PC is refused at once;
+  - a view-only PC cannot control;
+  - nothing an unproven device says deletes anything;
+  - a new PC and a new Mac never fall back to 0.1.0 behaviour because of changed bytes.
+- **Names on the network:** the Mac's chosen name is visible to everyone on the network while it
+  listens. Decide, and document, whether to offer "hide this Mac": paired PCs then use its
+  remembered address, and it is announced only while pairing is open.
+- **Logs:** a short "security events" record: pairing opened and closed, paired, forgotten,
+  refused, display moved.
+- **Guides:** [docs/INSTALL.md](docs/INSTALL.md) (choosing between Macs, pairing a second PC,
+  removing a device), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md),
+  [docs/PROTOCOL.md](docs/PROTOCOL.md) and the README.
+
+**Done when.** Every row of the threat table has a test or a stated limit, and the guides
+describe the app as it is after D1–D8.
+
+---
+
+## Testing with what you have
+
+**One Mac and one PC: pretend Macs.** macOS can announce extra "Macs" from Terminal. Each runs
+until you press Ctrl+C, and stopping it is "that Mac quit the app". This works from D1 on
+(version 0.1.0 kept one Mac per answer, so pretend Macs from the same machine did not all show).
+
+```bash
+# A second "Mac" that leads to your real Mac app (same machine, same port)
+dns-sd -R "ExternalDisplay-Test Mac" _externaldisplay._tcp local 9876
+
+# A "Mac" that never answers: an address on your network that no device uses
+dns-sd -P "ExternalDisplay-Ghost Mac" _externaldisplay._tcp local 9876 ghost-mac.local 192.168.1.250
+```
+
+Replace 192.168.1.250 with an address that is free on your network.
+
+**From D2 on: a second copy of the Mac app** on the same Mac, with its own identity. The step
+gives the exact command.
+
+**Two PCs:** your own laptops (D4, D5, D6).
+
+**Two real Macs:** one session with your friend at the end (D8), with the checklist from that
+step.
+
+---
+
+## After this file
+
+Go on with [ROADMAP.md](ROADMAP.md). Its step R1 (real-hardware check) can also run in between,
+whenever you have the benchmark files. Its step R21 is covered by D6 and D9 here; what remains of
+it is a re-check after the feature steps.

@@ -1,0 +1,115 @@
+// =============================================================================
+// ServiceTable.cpp — Which Macs answer now
+// =============================================================================
+
+#include "Discovery/ServiceTable.h"
+
+#include <algorithm>
+#include <iterator>
+
+std::vector<ServiceTable::Event> ServiceTable::apply(const std::vector<mdns::Record>& records,
+                                                     const std::string& fromIp, double nowS) {
+    std::vector<Event> events;
+
+    // A host's A records in this answer replace the addresses known before
+    std::map<std::string, std::vector<std::string>> fresh;
+    for (const mdns::Record& r : records) {
+        if (r.type != mdns::kTypeA || r.ttl == 0 || r.ipv4.empty()) continue;
+        std::vector<std::string>& list = fresh[mdns::Lower(mdns::ToString(r.name))];
+        if (std::find(list.begin(), list.end(), r.ipv4) == list.end()) list.push_back(r.ipv4);
+    }
+    for (auto& [host, list] : fresh) hosts_[host] = Host{ list, nowS };
+
+    // The services this answer mentions, and those saying goodbye
+    struct Seen {
+        bool srv = false;
+        std::string host;
+        uint16_t port = 0;
+    };
+    std::map<std::string, Seen> seen;
+    std::vector<std::string> gone;
+    for (const mdns::Record& r : records) {
+        std::string service;
+        if (r.type == mdns::kTypePtr && mdns::SameName(r.name, type_) && mdns::IsInstanceOf(r.target, type_)) {
+            service = r.target[0];
+        } else if (r.type == mdns::kTypeSrv && mdns::IsInstanceOf(r.name, type_)) {
+            service = r.name[0];
+        } else {
+            continue;
+        }
+        if (r.ttl == 0) {
+            gone.push_back(service);
+            continue;
+        }
+        Seen& s = seen[service];
+        if (r.type == mdns::kTypeSrv) {
+            s.srv = true;
+            s.host = mdns::ToString(r.target);
+            s.port = r.port;
+        }
+    }
+
+    for (const std::string& name : gone) {
+        seen.erase(name);
+        auto it = entries_.find(name);
+        if (it == entries_.end()) continue;
+        if (it->second.service.resolved) events.push_back({ Change::Removed, it->second.service });
+        entries_.erase(it);
+    }
+    for (const auto& [name, s] : seen) {
+        Entry& entry = entries_[name];
+        const DiscoveredService before = entry.service;
+        entry.service.name = name;
+        if (s.srv) {
+            entry.service.host = s.host;
+            entry.service.port = s.port;
+        }
+        entry.lastSeen = nowS;
+        resolve(entry, fromIp);
+        if (!entry.service.resolved) continue;
+        if (!before.resolved) {
+            events.push_back({ Change::Added, entry.service });
+        } else if (before.addresses != entry.service.addresses || before.port != entry.service.port) {
+            events.push_back({ Change::Updated, entry.service });
+        }
+    }
+    return events;
+}
+
+void ServiceTable::resolve(Entry& entry, const std::string& fromIp) const {
+    std::vector<std::string> addresses;
+    if (!entry.service.host.empty()) {
+        auto host = hosts_.find(mdns::Lower(entry.service.host));
+        if (host != hosts_.end()) addresses = host->second.addresses;
+    }
+    if (addresses.empty()) addresses = entry.service.addresses;   // what was known before
+    if (addresses.empty() && !fromIp.empty()) addresses = { fromIp };
+    entry.service.addresses = addresses;
+    entry.service.ipAddress = addresses.empty() ? std::string() : addresses.front();
+    entry.service.resolved = !addresses.empty();
+}
+
+std::vector<ServiceTable::Event> ServiceTable::expire(double nowS) {
+    std::vector<Event> events;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (nowS - it->second.lastSeen > kStaleSeconds) {
+            if (it->second.service.resolved) events.push_back({ Change::Removed, it->second.service });
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // Hosts unheard of for long may come back with other addresses
+    for (auto it = hosts_.begin(); it != hosts_.end();) {
+        it = nowS - it->second.lastSeen > 10 * kStaleSeconds ? hosts_.erase(it) : std::next(it);
+    }
+    return events;
+}
+
+std::vector<DiscoveredService> ServiceTable::services() const {
+    std::vector<DiscoveredService> list;
+    for (const auto& [name, entry] : entries_) {
+        if (entry.service.resolved) list.push_back(entry.service);
+    }
+    return list;
+}

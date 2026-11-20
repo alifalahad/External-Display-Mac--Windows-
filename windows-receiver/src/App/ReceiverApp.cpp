@@ -12,6 +12,7 @@
 #include "UI/PinPrompt.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -34,6 +35,20 @@ const wchar_t* StateName(StreamReceiver::State state) {
         case StreamReceiver::State::Streaming:    return L"Streaming";
         case StreamReceiver::State::Reconnecting: return L"Reconnecting";
         default:                                  return L"Error";
+    }
+}
+
+/// Keys of the list of Macs (DEVICES.md D1); the numbers are handled apart
+MacChooser::Key ChooserKey(UINT vk) {
+    switch (vk) {
+        case VK_UP:     return MacChooser::Key::Up;
+        case VK_DOWN:   return MacChooser::Key::Down;
+        case VK_PRIOR:  return MacChooser::Key::PageUp;
+        case VK_NEXT:   return MacChooser::Key::PageDown;
+        case VK_HOME:   return MacChooser::Key::Home;
+        case VK_END:    return MacChooser::Key::End;
+        case VK_RETURN: return MacChooser::Key::Enter;
+        default:        return MacChooser::Key::Other;
     }
 }
 
@@ -81,6 +96,7 @@ ReceiverApp::ReceiverApp(Window& window, const Options& options)
 }
 
 ReceiverApp::~ReceiverApp() {
+    if (resolverCancel_) resolverCancel_->store(true);
     if (clipboard_) clipboard_->stop();
     if (receiver_) receiver_->disconnect();   // joins the network threads
     if (decoder_) decoder_->shutdown();
@@ -90,22 +106,157 @@ ReceiverApp::~ReceiverApp() {
     if (wakeEvent_) CloseHandle(wakeEvent_);
 }
 
-// ── Finding and connecting ──────────────────────────────────────────────────
+// ── Finding and connecting (DEVICES.md D1) ──────────────────────────────────
+
+void ReceiverApp::startChoosing(bool automatic) {
+    finder_ = std::make_unique<MacFinder>();
+    chooser_ = std::make_unique<MacChooser>(rememberedMac_, automatic);
+    LOG_INFO("Discovery") << "Searching for Macs on the network"
+                          << (rememberedMac_.empty() ? "" : " (last used: " + FriendlyMacName(rememberedMac_) + ")");
+    lastStatusUs_ = 0;
+    forceRender_ = true;
+}
+
+void ReceiverApp::handleListInput() {
+    // In the order they came: keys typed for the Mac before F6 stay out of
+    // the new list, and without a list everything is dropped
+    for (const Window::ListInput& input : window_.TakeListInput()) {
+        using Kind = Window::ListInput::Kind;
+        if (input.kind == Kind::ChooseMac) {   // F6
+            if (options_.testPattern) continue;
+            if (chooser_) {
+                chooser_->key(MacChooser::Key::Other);   // already the list: only stops a countdown
+            } else {
+                LOG_INFO("Main") << "F6: back to the list of Macs";
+                endSession();
+                setNote("");
+                startChoosing(false);
+            }
+            continue;
+        }
+        if (!chooser_) continue;   // a session: those were for the Mac
+        switch (input.kind) {
+            case Kind::Key:
+                if (input.key >= '1' && input.key <= '9') {
+                    chooser_->digit(static_cast<int>(input.key - '0'));
+                } else if (input.key >= VK_NUMPAD1 && input.key <= VK_NUMPAD9) {
+                    chooser_->digit(static_cast<int>(input.key - VK_NUMPAD0));
+                } else {
+                    chooser_->key(ChooserKey(input.key));
+                }
+                break;
+            case Kind::Move:
+                chooser_->pointAt(statusRowAt(input.x, input.y));
+                break;
+            case Kind::Click:
+                chooser_->click(statusRowAt(input.x, input.y));
+                break;
+            case Kind::Wheel:
+                for (int i = 0; i < std::abs(input.steps) && i < 10; i++) {
+                    chooser_->key(input.steps > 0 ? MacChooser::Key::Up : MacChooser::Key::Down);
+                }
+                break;
+            case Kind::ChooseMac:
+                break;
+        }
+    }
+}
+
+int ReceiverApp::statusRowAt(int x, int y) const {
+    if (!showStatus_ || status_.rows.empty()) return -1;
+    const int row = renderer_->StatusRowAt(x, y);
+    return row < 0 ? -1 : statusFirstRow_ + row;
+}
 
 void ReceiverApp::updateFinding() {
-    if (!finder_) return;
-    std::vector<FoundMac> found = finder_->found();
+    // Input first: a click means the rows as they were drawn
+    handleListInput();
+    if (!chooser_ || !finder_) return;
+    chooser_->update(finder_->found(), PipelineClock::NowUs() / 1e6);
+    FoundMac chosen;
+    if (!chooser_->takeChoice(chosen)) return;
 
-    int pick = -1;
-    int digit = window_.TakeDigitKey();
-    if (digit > 0 && digit <= static_cast<int>(found.size())) pick = digit - 1;
-    if (pick < 0) pick = AutoChooseMac(found, rememberedMac_, finder_->secondsSinceFirstFound());
-    if (pick < 0) return;
-
-    FoundMac chosen = found[static_cast<size_t>(pick)];
+    LOG_INFO("Discovery") << "Chose " << FriendlyMacName(chosen.name) << " at " << chosen.address
+                          << (chooser_->automatic() ? " (by itself)" : " (by the user)");
+    chooser_.reset();
     finder_.reset();   // stop browsing
     MacFinder::RememberMac(chosen.name);
+    rememberedMac_ = chosen.name;
     connectTo(chosen.address, chosen.name);
+}
+
+void ReceiverApp::checkSessionEnded() {
+    if (!receiver_) return;
+    const StreamReceiver::State state = receiver_->getState();
+    if (state != StreamReceiver::State::Disconnected && state != StreamReceiver::State::Error) return;
+    const std::string mac = macName_;
+    std::string message = endSession();
+    if (message.empty()) message = note_;   // e.g. "Pairing was rejected on the Mac."
+    if (message.empty()) message = "The connection to " + mac + " ended.";
+    LOG_INFO("Main") << "The session with " << mac << " ended: back to the list of Macs";
+    startChoosing(false);
+    setNote(message);
+}
+
+std::string ReceiverApp::endSession() {
+    // The destructor's order: nothing may call into a part that is gone
+    if (resolverCancel_) resolverCancel_->store(true);
+    if (clipboard_) clipboard_->stop();
+    window_.SetInputCapture(nullptr);
+    std::string lastMessage;
+    if (receiver_) {
+        receiver_->disconnect();   // joins the network threads
+        lastMessage = receiver_->takeUserMessage();
+    }
+    if (decoder_) decoder_->shutdown();
+    clipboard_.reset();
+    input_.reset();
+    receiver_.reset();
+    decoder_.reset();
+    pairing_.reset();
+    resolverCancel_.reset();
+
+    // Nothing of this stream may reach the next one
+    {
+        std::lock_guard<std::mutex> lock(inputMutex_);
+        inputQueue_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(streamInfoMutex_);
+        pendingStreamRestart_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(pointerMutex_);
+        pendingShape_.reset();
+        pendingPositionValid_ = false;
+    }
+    decoding_.clear();
+    pendingDisplay_.clear();
+    pictureFresh_ = false;
+    consecutiveDecodeFailures_ = 0;
+    keyframeGate_.reset();
+    streamWidth_ = streamHeight_ = 0;
+    videoColorKnown_ = false;
+    renderer_->ClearVideoFrame();
+    window_.SetVideoAspectRatio(0);
+
+    // The next Mac's pointer images are made afresh
+    pointer_ = PointerModel();
+    window_.SetClientCursor(nullptr, false);
+    if (macCursor_) DestroyIcon(macCursor_);
+    macCursor_ = nullptr;
+    macCursorShapeId_ = 0;
+    spriteShapeId_ = 0;
+    spriteW_ = spriteH_ = 0;
+    spriteShown_ = false;
+
+    codeSent_ = false;
+    macName_.clear();
+    macAddress_.clear();
+    macServiceName_.clear();
+    lastStatusUs_ = 0;
+    forceRender_ = true;
+    return lastMessage;
 }
 
 void ReceiverApp::connectTo(const std::string& address, const std::string& serviceName) {
@@ -113,6 +264,7 @@ void ReceiverApp::connectTo(const std::string& address, const std::string& servi
     macServiceName_ = serviceName;
     macName_ = serviceName.empty() ? address : FriendlyMacName(serviceName);
     LOG_INFO("Main") << "Connecting to " << macName_ << " at " << address;
+    setNote("");   // a note about the last Mac does not apply to this one
 
     pairing_ = std::make_unique<PairingManager>();
     pairing_->initialize();
@@ -198,8 +350,16 @@ void ReceiverApp::connectTo(const std::string& address, const std::string& servi
         });
 
     receiver_->setPairingManager(pairing_.get());
-    std::string name = serviceName;
-    receiver_->setHostResolver([name] { return FindMacAddress(name); });
+    // The Mac may get a new address (DHCP, other network): the network thread
+    // looks for this Mac by name. With an address on the command line there
+    // is no name, and any other Mac would be the wrong one.
+    if (!serviceName.empty()) {
+        resolverCancel_ = std::make_shared<std::atomic<bool>>(false);
+        std::shared_ptr<std::atomic<bool>> cancelled = resolverCancel_;
+        receiver_->setHostResolver([serviceName, cancelled] {
+            return FindMacAddress(serviceName, 5000, [cancelled] { return !cancelled->load(); });
+        });
+    }
     if (!receiver_->connect(address)) LOG_ERROR("Net") << "Failed to start connecting to " << address;
 
     input_ = std::make_unique<InputCapture>();
@@ -382,15 +542,13 @@ void ReceiverApp::run() {
     lastTickUs_ = lastConsoleUs_ = phaseSinceUs_ = PipelineClock::NowUs();
     lastShowStats_ = window_.ShowStats();
 
+    rememberedMac_ = MacFinder::RememberedMac();   // first in the list, also after F6
     if (options_.testPattern) {
         LOG_INFO("Main") << "Test pattern mode (no network)";
     } else if (!options_.macAddress.empty()) {
         connectTo(options_.macAddress, "");
     } else {
-        rememberedMac_ = MacFinder::RememberedMac();
-        finder_ = std::make_unique<MacFinder>();
-        LOG_INFO("Discovery") << "Searching for Macs on the network"
-                              << (rememberedMac_.empty() ? "" : " (last used: " + FriendlyMacName(rememberedMac_) + ")");
+        startChoosing(true);
     }
     if (options_.benchSeconds > 0) {
         LOG_INFO("Bench") << "Benchmark: " << options_.benchSeconds << " s, starts with the first video frame";
@@ -418,6 +576,7 @@ void ReceiverApp::run() {
             std::string message = receiver_->takeUserMessage();
             if (!message.empty()) setNote(message);
         }
+        checkSessionEnded();
         if (clipboard_) clipboard_->poll();
         if (input_) input_->flushPendingMove();
         decodePending();
@@ -522,8 +681,10 @@ void ReceiverApp::handlePairingPrompt() {
     if (!entered) {
         if (receiver_->isCodeRequestCurrent(request)) {
             LOG_WARN("Pairing") << "Pairing cancelled";
-            setNote("Pairing cancelled. Restart the receiver to pair.");
-            receiver_->disconnect();
+            const std::string mac = macName_;
+            endSession();
+            startChoosing(false);   // DEVICES.md D1: no dead end
+            setNote("Pairing with " + mac + " was cancelled.");
         }
         return;
     }
@@ -551,7 +712,7 @@ void ReceiverApp::setNote(const std::string& note) {
 
 AppPhase ReceiverApp::currentPhase() const {
     if (!receiver_) {
-        if (finder_ && finder_->found().size() > 1) return AppPhase::Choosing;
+        if (chooser_ && !chooser_->rows().empty() && !chooser_->settling()) return AppPhase::Choosing;
         return AppPhase::Searching;
     }
     switch (receiver_->getState()) {
@@ -591,7 +752,10 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         LOG_DEBUG("Main") << "Phase " << static_cast<int>(phase);
     }
     showStatus_ = phase != AppPhase::Streaming;
-    if (!showStatus_ || nowUs - lastStatusUs_ < 1'000'000) return;   // texts have 1 s resolution
+    // The list follows every key, click and Mac at once; the other texts
+    // change by the second
+    const bool live = phase == AppPhase::Choosing;
+    if (!showStatus_ || (!live && nowUs - lastStatusUs_ < 1'000'000)) return;
 
     StatusInputs in;
     in.phase = phase;
@@ -599,15 +763,25 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
     in.address = macAddress_;
     in.secondsInPhase = (nowUs - phaseSinceUs_) / 1e6;
     in.note = note_;
-    if (finder_) in.choices = finder_->found();
+    if (chooser_) {
+        in.rows = chooser_->rows();
+        in.highlighted = chooser_->highlighted();
+        in.firstVisible = chooser_->firstVisible();
+        in.visibleRows = MacChooser::kVisibleRows;
+        in.countdownLeft = chooser_->countdownLeft(nowUs / 1e6);
+    }
     if (renderer_->GetMode() != RendererMode::Full) {
         in.rendererNote = std::string("Graphics: ") + RendererModeName(renderer_->GetMode()) +
                           " mode (the GPU refused the full mode — see receiver.log).";
     }
     StatusStrings s = BuildStatus(in);
-    StatusCard card{ WidenUtf8(s.title), WidenUtf8(s.body), WidenUtf8(s.footer) };
-    if (card.title != status_.title || card.body != status_.body || card.footer != status_.footer) {
-        status_ = card;
+    StatusCard card{ WidenUtf8(s.title), WidenUtf8(s.body), WidenUtf8(s.footer), {} };
+    for (const StatusRowText& row : s.rows) {
+        card.rows.push_back({ WidenUtf8(row.key), WidenUtf8(row.label), WidenUtf8(row.detail), row.highlighted });
+    }
+    statusFirstRow_ = s.firstRow;
+    if (card != status_) {
+        status_ = std::move(card);
         forceRender_ = true;
     }
     lastStatusUs_ = nowUs;

@@ -314,19 +314,26 @@ bool StreamReceiver::tcpConnect(const std::string& hostIP) {
     if (::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0) {
         connected = true;
     } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        // In 100 ms slices: disconnect() (F6, quitting) must not wait for the
+        // whole timeout of a Mac that does not answer (DEVICES.md D1)
         fd_set writeSet, errorSet;
         FD_ZERO(&writeSet);
         FD_ZERO(&errorSet);
-        FD_SET(s, &writeSet);
-        FD_SET(s, &errorSet);
-        timeval tv{ CONNECT_TIMEOUT_MS / 1000, (CONNECT_TIMEOUT_MS % 1000) * 1000 };
-        int ready = select(0, nullptr, &writeSet, &errorSet, &tv);
+        int ready = 0;
+        for (int waited = 0; ready == 0 && waited < CONNECT_TIMEOUT_MS && m_running.load(); waited += 100) {
+            FD_ZERO(&writeSet);
+            FD_ZERO(&errorSet);
+            FD_SET(s, &writeSet);
+            FD_SET(s, &errorSet);
+            timeval tv{ 0, 100 * 1000 };
+            ready = select(0, nullptr, &writeSet, &errorSet, &tv);
+        }
         connected = ready > 0 && FD_ISSET(s, &writeSet) && !FD_ISSET(s, &errorSet);
-        if (ready == 0) LOG_WARN("Net") << "TCP connect timed out";
+        if (ready == 0 && m_running.load()) LOG_WARN("Net") << "TCP connect timed out";
     }
 
     if (!connected) {
-        LOG_WARN("Net") << "TCP connect failed: " << WSAGetLastError();
+        if (m_running.load()) LOG_WARN("Net") << "TCP connect failed: " << WSAGetLastError();
         closesocket(s);
         return false;
     }
@@ -1129,7 +1136,7 @@ bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {
     switch (reason) {
         case exdp::REJECT_USER_REJECTED:
             LOG_WARN("Pairing") << "Pairing was rejected on the Mac";
-            setUserMessage("Pairing was rejected on the Mac.\nRestart the receiver to try again.");
+            setUserMessage("Pairing was rejected on the Mac.");   // the list of Macs comes back (D1)
             m_autoReconnect.store(false);   // don't pester the Mac with new requests
             break;
         case exdp::REJECT_UNKNOWN_DEVICE:

@@ -182,6 +182,17 @@ void Window::SetClientCursor(HCURSOR cursor, bool hide) {
     if (PtInRect(&client, p)) SetCursor(CurrentClientCursor());
 }
 
+void Window::AddListInput(const ListInput& input) {
+    // Only the newest position of a mouse move matters
+    if (input.kind == ListInput::Kind::Move && !listInput_.empty() &&
+        listInput_.back().kind == ListInput::Kind::Move) {
+        listInput_.back() = input;
+        return;
+    }
+    if (listInput_.size() >= 64) listInput_.erase(listInput_.begin());   // nobody reads them
+    listInput_.push_back(input);
+}
+
 HCURSOR Window::CurrentClientCursor() const {
     if (hideCursor_) return nullptr;
     return clientCursor_ ? clientCursor_ : LoadCursorW(nullptr, IDC_ARROW);
@@ -311,10 +322,17 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_KEYDOWN:
-        if (self && wp >= '1' && wp <= '9') self->digitKey_ = static_cast<int>(wp - '0');
-        if (self && wp >= VK_NUMPAD1 && wp <= VK_NUMPAD9) self->digitKey_ = static_cast<int>(wp - VK_NUMPAD0);
         if (wp == VK_ESCAPE) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if (wp == VK_F6 && self) {   // DEVICES.md D1: back to the list of Macs
+            const bool repeat = (lp & (1 << 30)) != 0;   // held down
+            if (!repeat) {
+                ListInput input;
+                input.kind = ListInput::Kind::ChooseMac;
+                self->AddListInput(input);
+            }
             return 0;
         }
         if (wp == VK_F11 && self) {
@@ -339,6 +357,15 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_F5 && self) {
             self->presentToggle_ = true;
             return 0;
+        }
+        // For the list of Macs: every key but the modifiers on their own
+        // ("press any key" must not mean Shift or the Windows key)
+        if (self && wp != VK_SHIFT && wp != VK_CONTROL && wp != VK_MENU && wp != VK_LWIN && wp != VK_RWIN &&
+            wp != VK_CAPITAL && wp != VK_NUMLOCK && wp != VK_SCROLL) {
+            ListInput input;
+            input.kind = ListInput::Kind::Key;
+            input.key = static_cast<UINT>(wp);
+            self->AddListInput(input);
         }
         // Forward to input capture
         if (self && self->inputCapture_) {
@@ -371,6 +398,11 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 self->mouseX_ = x;
                 self->mouseY_ = y;
                 self->mouseMoved_ = true;
+                ListInput input;
+                input.kind = ListInput::Kind::Move;
+                input.x = x;
+                input.y = y;
+                self->AddListInput(input);
             }
         }
         if (self && self->inputCapture_) {
@@ -380,6 +412,13 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_LBUTTONDOWN:
+        if (self) {
+            ListInput input;
+            input.kind = ListInput::Kind::Click;
+            input.x = static_cast<short>(LOWORD(lp));
+            input.y = static_cast<short>(HIWORD(lp));
+            self->AddListInput(input);
+        }
         if (self && self->inputCapture_) {
             self->inputCapture_->onMouseDown(
                 0, LOWORD(lp), HIWORD(lp), self->width_, self->height_);
@@ -416,6 +455,17 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_MOUSEWHEEL:
+        if (self) {
+            self->wheelRemainder_ += GET_WHEEL_DELTA_WPARAM(wp);
+            const int steps = self->wheelRemainder_ / WHEEL_DELTA;
+            if (steps != 0) {
+                self->wheelRemainder_ -= steps * WHEEL_DELTA;
+                ListInput input;
+                input.kind = ListInput::Kind::Wheel;
+                input.steps = steps;
+                self->AddListInput(input);
+            }
+        }
         if (self && self->inputCapture_) {
             float delta = (float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
             POINT pt = { LOWORD(lp), HIWORD(lp) };

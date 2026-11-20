@@ -27,6 +27,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/App/Log.cpp
     src/App/Options.cpp
     src/App/StatusText.cpp
+    src/App/MacChooser.cpp
     src/App/MacFinder.cpp
     src/App/ReceiverApp.cpp
     src/Renderer/D3D11Renderer.cpp
@@ -43,6 +44,8 @@ add_executable(${PROJECT_NAME} WIN32
     src/Input/Pointer.cpp
     src/Input/PointerCursor.cpp
     src/Clipboard/ClipboardSync.cpp
+    src/Discovery/MdnsMessage.cpp
+    src/Discovery/ServiceTable.cpp
     src/Discovery/ServiceDiscovery.cpp
     src/Security/PairingManager.cpp
     src/Security/Crypto.cpp
@@ -82,9 +85,10 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
     NOMINMAX
 )
 
-# MSVC-specific settings
+# MSVC-specific settings. /utf-8: the sources are UTF-8 ("…", "·", arrows);
+# without it MSVC reads them in the PC's code page and garbles those texts.
 if(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE /W4 /permissive-)
+    target_compile_options(${PROJECT_NAME} PRIVATE /W4 /permissive- /utf-8)
     # Release builds also get a .pdb so crash reports show function names + lines
     target_compile_options(${PROJECT_NAME} PRIVATE $<$<CONFIG:Release>:/Zi>)
     target_link_options(${PROJECT_NAME} PRIVATE "$<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF>")
@@ -93,11 +97,12 @@ endif()
 # Tests (Phase 20):
 #   cmake -B build -DEXDP_BUILD_TESTS=ON && cmake --build build --config Release
 #   .\build\PipelineMetricsTests.exe   metrics, clock sync, benchmark files, payload layout
-#   .\build\AppLogicTests.exe          options, status texts, Mac choice, logging, replay window, keyframe gate
+#   .\build\AppLogicTests.exe          options, status texts, the Mac list, logging, replay window, keyframe gate
 #   .\build\SecureChannelTests.exe     protocol v2 crypto against the Mac's vectors (Windows only)
 #   .\build\PointerTests.exe           pointer drawn here: wire layout, scaling, rules, Windows cursor
 #   .\build\DisplayTests.exe           swap chain plan, present mode, DPI awareness, stream colours
 #   .\build\NetworkTests.exe           loss repair, delay monitor, network simulators
+#   .\build\DiscoveryTests.exe         mDNS answers (recorded and damaged), Macs appearing and leaving
 #   ctest --test-dir build -C Release    all of them
 option(EXDP_BUILD_TESTS "Build unit tests" OFF)
 if(EXDP_BUILD_TESTS)
@@ -111,6 +116,7 @@ if(EXDP_BUILD_TESTS)
         tests/AppLogicTests.cpp
         src/App/Options.cpp
         src/App/StatusText.cpp
+        src/App/MacChooser.cpp
         src/App/Log.cpp
         src/Decoder/KeyframeGate.cpp
     )
@@ -137,11 +143,17 @@ if(EXDP_BUILD_TESTS)
         src/Network/FrameAssembler.cpp
         src/Network/DelayMonitor.cpp
     )
-    foreach(test PipelineMetricsTests AppLogicTests SecureChannelTests PointerTests DisplayTests NetworkTests)
+    add_executable(DiscoveryTests
+        tests/DiscoveryTests.cpp
+        src/Discovery/MdnsMessage.cpp
+        src/Discovery/ServiceTable.cpp
+    )
+    foreach(test PipelineMetricsTests AppLogicTests SecureChannelTests PointerTests DisplayTests NetworkTests
+                 DiscoveryTests)
         target_include_directories(${test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_definitions(${test} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
         if(MSVC)
-            target_compile_options(${test} PRIVATE /W4 /permissive-)
+            target_compile_options(${test} PRIVATE /W4 /permissive- /utf-8)
         endif()
         add_test(NAME ${test} COMMAND ${test})
     endforeach()

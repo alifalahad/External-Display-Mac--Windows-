@@ -125,7 +125,7 @@ See [TESTING.md](TESTING.md).
 cd mac-sender && xcodebuild test -scheme ExternalDisplay -destination 'platform=macOS'
 ```
 ```bat
-:: Windows (6 suites, 522 checks)
+:: Windows (7 suites, 614 checks)
 cmake -B build -DEXDP_BUILD_TESTS=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release

@@ -44,12 +44,12 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 
 | Folder | Responsibility |
 |---|---|
-| `App/` | `ReceiverApp` (main loop, phases), `MacFinder`, `Options`, `StatusText`, `Window`, `Log`, `CrashHandler` |
+| `App/` | `ReceiverApp` (main loop, phases), `MacFinder` and `MacChooser` (the list of Macs), `Options`, `StatusText`, `Window`, `Log`, `CrashHandler` |
 | `Network/` | `Protocol.h`, `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
 | `Security/` | `Crypto` (CNG wrappers, DPAPI), `SecureChannel` (key schedule, session ciphers), `ReplayWindow`, `PairingManager` |
 | `Decoder/` | `H264Decoder` (Media Foundation; D3D11 hardware or software) |
 | `Renderer/` | `D3D11Renderer` (swap chain, NV12 shader, status card, overlay, frame statistics) |
-| `Input/`, `Clipboard/`, `Discovery/`, `UI/` | Input capture and mapping, clipboard, mDNS browsing, code entry dialog |
+| `Input/`, `Clipboard/`, `Discovery/`, `UI/` | Input capture and mapping, clipboard, mDNS (`MdnsMessage` reads answers, `ServiceTable` keeps the Macs that answer, `ServiceDiscovery` the socket), code entry dialog |
 | `Performance/` | Pipeline metrics, clock sync, benchmark recorder, system monitor |
 
 ## Threads and queues
@@ -67,6 +67,7 @@ matters more than a complete history.
 | Windows | network thread | TCP control, handshake, reconnection | — |
 | Windows | UI thread | messages, decode, render, metrics | input queue 4 frames (trimmed to the newest keyframe); newest decoded picture wins; 1 frame in the swap chain |
 | Windows | SystemMonitor thread | CPU / RAM / GPU counters, 1 Hz | — |
+| Windows | mDNS thread (only while the list of Macs is open, and while the network thread looks for a Mac's new address) | asks every 3 s, reads every answer | a Mac silent for 10 s leaves the list |
 
 The Windows UI thread sleeps in `MsgWaitForMultipleObjectsEx`. It wakes for:
 - a frame arriving (an event set by the network thread);
@@ -121,7 +122,11 @@ the Mac's. That is how the overlay and the benchmark measure each stage
 
 **The Mac listens; Windows discovers and connects.**
 - The Mac app advertises `_externaldisplay._tcp` with Bonjour; the receiver browses with its own
-  minimal mDNS client (no Bonjour SDK needed on Windows).
+  minimal mDNS client (no Bonjour SDK needed on Windows). It reads every record of every answer
+  and drops a Mac at its goodbye or after 10 s of silence ([DEVICES.md](../DEVICES.md) D1).
+- Several Macs: the PC lists them (`MacChooser`: the one used last first, then by name) and
+  connects by itself only when that is clear: one Mac, or the last-used one after a 3 s
+  countdown. F6 ends a session and brings the list back.
 - The master prompt sketched the reverse (the Mac discovering Windows). This direction means the
   PC never runs a server and needs no inbound firewall rule for discovery. The Mac already has
   to approve every new receiver anyway.

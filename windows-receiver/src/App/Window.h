@@ -4,13 +4,14 @@
 // =============================================================================
 // Creates a borderless popup window covering the entire primary monitor.
 // Supports F11 to toggle between fullscreen and windowed mode.
-// F2 to toggle stats overlay. ESC to exit.
+// F2 to toggle stats overlay. F6 back to the list of Macs. ESC to exit.
 // Aspect ratio locking: when a video aspect ratio is set, window resize
 // is constrained to maintain that ratio.
 // =============================================================================
 
 #include <Windows.h>
 #include <cstdint>
+#include <vector>
 
 class InputCapture;  // Forward declaration
 
@@ -52,8 +53,23 @@ public:
     // True once after the system resumes from sleep (Phase 15: reconnect immediately)
     bool TakeResumeEvent()       { bool r = resumed_; resumed_ = false; return r; }
 
-    // Last number key 1-9 pressed (0 = none), cleared on read — picks a Mac
-    int TakeDigitKey()           { int d = digitKey_; digitKey_ = 0; return d; }
+    // ── The list of Macs (DEVICES.md D1) ──────────────────────────────────────
+    // Keys, mouse moves, clicks, wheel turns and F6, in the order they came.
+    // The app takes them every loop and drops them while no list is shown,
+    // so a number typed during a session never chooses a Mac later. Keys
+    // still go to the Mac as before.
+    struct ListInput {
+        enum class Kind { Key, Move, Click, Wheel, ChooseMac };
+        Kind kind = Kind::Key;
+        UINT key = 0;          // Key: virtual-key code
+        int x = 0, y = 0;      // Move, Click: client pixels
+        int steps = 0;         // Wheel: > 0 up, < 0 down
+    };
+    std::vector<ListInput> TakeListInput() {
+        std::vector<ListInput> taken;
+        taken.swap(listInput_);
+        return taken;
+    }
 
     // ── Pointer (docs/SMOOTHNESS.md, step 1) ──────────────────────────────────
     // Over the client area: `cursor`, or Windows' arrow when nullptr; nothing
@@ -96,7 +112,10 @@ private:
     bool resized_    = false;
     bool showStats_  = true;
     bool resumed_    = false;
-    int  digitKey_   = 0;
+
+    void AddListInput(const ListInput& input);
+    std::vector<ListInput> listInput_;
+    int wheelRemainder_ = 0;           // a touchpad turns in small parts
 
     // Pointer over the client area
     HCURSOR CurrentClientCursor() const;

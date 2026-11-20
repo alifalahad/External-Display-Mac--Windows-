@@ -592,10 +592,15 @@ real machines can show comes next, in this order:
      `sender.log` (menu 🔍 → Show Log).
 2. **Fix what those tests show.** Likely candidates: step 6's delay thresholds on real Wi-Fi,
    the virtual display's 120 Hz mode (step 7), and the laptops' graphics drivers.
-3. **Make it feel native** (below): N1 and N4 first. N5 then builds the `.app` bundle that N2 and
-   N3 need.
+3. **Then [DEVICES.md](../DEVICES.md)**, steps D1–D9: several Macs and PCs on one network
+   (choosing, pairing, who may connect).
+4. **Then [ROADMAP.md](../ROADMAP.md)**, steps R1–R23: real-hardware tuning (R1), sharing, a
+   native feel, a sharper picture and new features.
 
 ## After the smoothness steps: making it feel native
+
+Continued in [ROADMAP.md](../ROADMAP.md), with more steps: N1 → R7, N2 → R9, N3 → R11,
+N4 → R10, N5 → R2–R5.
 
 | # | Step | Needs |
 |---|---|---|

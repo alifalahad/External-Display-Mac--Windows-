@@ -1,15 +1,20 @@
 // =============================================================================
-// StatusText.cpp — Status card wording and Mac selection rules
+// StatusText.cpp — Status card wording
 // =============================================================================
 
 #include "App/StatusText.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 
 namespace {
 
 const char* kKeys = "F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
+// DEVICES.md D1: back to the list from every phase of a session
+const char* kSessionKeys = "F6 choose a Mac  ·  F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
+const char* kListKeys = "↑ ↓ choose  ·  Enter connect  ·  F11 full screen  ·  F2 diagnostics  ·  Esc quit";
 
 std::string Seconds(double s) {
     char buf[32];
@@ -32,24 +37,14 @@ std::string FriendlyMacName(const std::string& serviceName) {
     return serviceName.empty() ? "the Mac" : serviceName;
 }
 
-int AutoChooseMac(const std::vector<FoundMac>& found, const std::string& rememberedName,
-                  double secondsSinceFirstFound, double settleSeconds) {
-    if (!rememberedName.empty()) {
-        for (size_t i = 0; i < found.size(); i++) {
-            if (found[i].name == rememberedName) return static_cast<int>(i);
-        }
-    }
-    if (found.size() == 1 && secondsSinceFirstFound >= settleSeconds) return 0;
-    return -1;
-}
-
 StatusStrings BuildStatus(const StatusInputs& in) {
     StatusStrings s;
-    s.footer = kKeys;
+    s.footer = kSessionKeys;
     const std::string mac = in.macName.empty() ? "the Mac" : in.macName;
 
     switch (in.phase) {
         case AppPhase::Searching:
+            s.footer = kKeys;
             s.title = "Looking for your Mac…";
             s.body = "Open External Display on the Mac and click Start Capture.";
             if (in.secondsInPhase >= 10) {
@@ -57,16 +52,38 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                           "the same network and that the firewall allows this app (mDNS, port 5353). "
                           "You can also start the receiver with the Mac's IP address.";
             }
+            s.body = WithNote(s.body, in.note);   // why the last session ended
             break;
 
         case AppPhase::Choosing: {
-            s.title = "Choose a Mac";
-            std::string list;
-            for (size_t i = 0; i < in.choices.size() && i < 9; i++) {
-                list += std::to_string(i + 1) + "    " + FriendlyMacName(in.choices[i].name) +
-                        "    (" + in.choices[i].address + ")\n";
+            s.footer = kListKeys;
+            const int count = static_cast<int>(in.rows.size());
+            if (in.countdownLeft > 0 && count > 0) {
+                s.title = "Connecting to " + FriendlyMacName(in.rows[0].mac.name) + " in " +
+                          Seconds(std::ceil(in.countdownLeft)) + " s";
+                s.body = "Press any key to choose another Mac.";
+            } else {
+                s.title = "Choose a Mac";
+                s.body = "Click a Mac, or use ↑ ↓ and Enter. Its number chooses it at once.";
             }
-            s.body = list + "\nPress the number of the Mac to use.";
+            const int visible = (std::max)(1, in.visibleRows);
+            const int first = (std::min)((std::max)(0, in.firstVisible), (std::max)(0, count - visible));
+            const int last = (std::min)(count, first + visible);   // one past
+            if (count > visible) {
+                s.body += "\nShowing " + std::to_string(first + 1) + "–" + std::to_string(last) + " of " +
+                          std::to_string(count) + ".";
+            }
+            s.body = WithNote(s.body, in.note);
+            s.firstRow = first;
+            for (int i = first; i < last; i++) {
+                const MacListRow& row = in.rows[static_cast<size_t>(i)];
+                StatusRowText text;
+                text.key = i < 9 ? std::to_string(i + 1) : std::string();
+                text.label = FriendlyMacName(row.mac.name);
+                text.detail = row.mac.address + (row.lastUsed ? "  ·  last used" : "");
+                text.highlighted = i == in.highlighted;
+                s.rows.push_back(text);
+            }
             break;
         }
 
@@ -77,6 +94,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                 s.body += (s.body.empty() ? "" : "\n\n");
                 s.body += "Make sure External Display is running on the Mac with Start Capture on.";
             }
+            if (in.secondsInPhase >= 10) s.body += "\n\nOr press F6 to choose another Mac.";
             s.body = WithNote(s.body, in.note);
             break;
 
@@ -107,7 +125,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
 
         case AppPhase::Disconnected:
             s.title = "Disconnected";
-            s.body = WithNote("Press Esc to quit.", in.note);
+            s.body = WithNote("Press F6 to choose a Mac, or Esc to quit.", in.note);
             break;
     }
     if (!in.rendererNote.empty()) s.body += "\n\n" + in.rendererNote;

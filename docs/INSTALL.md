@@ -36,7 +36,9 @@ for the PC. You don't need Xcode or Visual Studio.
 2. Double-click **ExternalDisplayReceiver.exe**.
    - Windows may say "Windows protected your PC": click **More info**, then **Run anyway**.
    - Windows Firewall asks about networks: allow **Private networks**.
-3. The PC finds the Mac by itself.
+3. The PC finds the Mac by itself. If several Macs run the app, it lists them: choose one with
+   ↑ ↓ and Enter, a click, or its number. The Mac you used last comes first, marked "last
+   used", and connects by itself after 3 seconds unless you press a key.
 
 ## Pair them (once)
 
@@ -48,8 +50,8 @@ From then on they connect without a code.
 
 ## Using it
 
-- On the PC: **F11** switches between full screen and a window, **F2** shows the statistics,
-  **Esc** quits.
+- On the PC: **F6** goes back to the list of Macs (to choose another one), **F11** switches
+  between full screen and a window, **F2** shows the statistics, **Esc** quits.
 - On the Mac, **Quality** chooses Battery Saver, Balanced or High. High streams 120 frames a
   second if the PC's screen runs at 120 Hz.
 - The virtual display is arranged like any monitor: System Settings → Displays.
@@ -64,6 +66,7 @@ From then on they connect without a code.
 
 - **The PC does not find the Mac:** both must be on the same network, and not a guest Wi-Fi. The
   Mac app must show "Listening". Windows' network must be set to *Private*.
+- **The PC connected to the wrong Mac:** press **F6** and choose the right one.
 - **No picture:** click **Start Capture** on the Mac. Screen Recording must be allowed (step 3
   above), and the app reopened afterwards.
 - **The mouse does nothing on the Mac:** allow Accessibility (step 3 above).
