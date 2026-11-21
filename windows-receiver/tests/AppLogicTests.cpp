@@ -388,6 +388,63 @@ static void TestPairedInList() {
     CHECK(s.title == "Forget Studio?" && Contains(s.body, "Other Macs stay paired") && Contains(s.body, "Enter = forget"));
 }
 
+static void TestDisplayElsewhereTexts() {
+    std::printf("Status card: the display shows on another PC (DEVICES.md D4)\n");
+    StatusInputs in;
+    in.macName = "Studio";
+    in.phase = AppPhase::DisplayElsewhere;
+    in.elsewhere = ElsewhereWhy::InUse;
+    in.otherPc = "Office PC";
+    StatusStrings s = BuildStatus(in);
+    CHECK(s.title == "Studio is showing on ‘Office PC’" && s.body == "Press Enter to move the display here.");
+    CHECK(Contains(s.footer, "Enter move the display here") && Contains(s.footer, "F6"));
+    in.elsewhere = ElsewhereWhy::MovedTo;
+    in.otherPc = "B";
+    s = BuildStatus(in);
+    CHECK(s.title == "The display moved to ‘B’" && s.body == "Enter = bring it back." &&
+          Contains(s.footer, "Enter bring it back"));
+    in.elsewhere = ElsewhereWhy::Free;
+    in.otherPc.clear();
+    s = BuildStatus(in);
+    CHECK(s.title == "Studio is not showing on any PC" && Contains(s.body, "Enter to show it here"));
+    // A PC without a name, and a note (e.g. why the last move did not happen)
+    in.elsewhere = ElsewhereWhy::InUse;
+    in.note = "Trying again…";
+    s = BuildStatus(in);
+    CHECK(s.title == "Studio is showing on another PC" && Contains(s.body, "Trying again…"));
+    // The Mac's name may be unknown yet
+    in.macName.clear();
+    CHECK(BuildStatus(in).title == "The Mac is showing on another PC");
+
+    // Turned away as busy (another PC is pairing): said while connecting again,
+    // and nowhere else, so the code card that follows is clean
+    in = StatusInputs{};
+    in.macName = "Studio";
+    in.macBusy = true;
+    in.phase = AppPhase::Connecting;
+    CHECK(Contains(BuildStatus(in).body, "busy pairing with another PC"));
+    in.phase = AppPhase::Securing;
+    CHECK(Contains(BuildStatus(in).body, "busy pairing with another PC"));
+    in.phase = AppPhase::Pairing;
+    CHECK(!Contains(BuildStatus(in).body, "busy"));
+    in.macBusy = false;
+    in.phase = AppPhase::Connecting;
+    CHECK(!Contains(BuildStatus(in).body, "busy"));
+}
+
+static void TestPairingClosedText() {
+    std::printf("Status card: pairing closed on the Mac (DEVICES.md D5)\n");
+    StatusInputs in;
+    in.macName = "Studio";
+    in.phase = AppPhase::PairingClosed;
+    StatusStrings s = BuildStatus(in);
+    CHECK(s.title == "Pairing is closed on Studio");
+    CHECK(Contains(s.body, "Click Pair a new PC in the Mac app, then press Enter."));
+    CHECK(Contains(s.footer, "Enter try again") && Contains(s.footer, "F6"));   // no dead end
+    in.macName.clear();
+    CHECK(BuildStatus(in).title == "Pairing is closed on the Mac");
+}
+
 static void TestStatusTexts() {
     std::printf("Status card: every phase has the right message\n");
     StatusInputs in;
@@ -607,6 +664,8 @@ int main() {
     TestMacIdentityInList();
     TestPairedInList();
     TestStatusTexts();
+    TestDisplayElsewhereTexts();
+    TestPairingClosedText();
     TestWiden();
     TestLogging();
     TestReplayWindow();

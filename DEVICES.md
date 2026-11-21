@@ -30,8 +30,8 @@ Checked in the code of version 0.1.0. "Mac list" means the *Choose a Mac* screen
 | 5 | Two Macs have the same name ("MacBook Air") | The list shows only the computer's name and address, so they can only be told apart by the address | D2 (done) |
 | 6 | The PC is paired with Mac A, then pairs with Mac B | The PC keeps **one** pairing. B's replaces A's, so going back to A needs the code again, at every switch | D3 (done) |
 | 7 | A device pretends to be your Mac and answers "I don't know you" | The PC **deletes its pairing** and asks for a code again. The pretender sees and controls nothing, but can do this as often as it likes | D3 (done) |
-| 8 | A PC is showing the display, and any other device opens a connection to the Mac (a second PC choosing this Mac by mistake is enough) | The Mac **drops the PC that was showing**, before it knows who the newcomer is | D4 |
-| 9 | Any device on the network connects to the Mac | A pairing request pops up on the Mac, with a name that device chose itself. It can do so again and again | D5 |
+| 8 | A PC is showing the display, and any other device opens a connection to the Mac (a second PC choosing this Mac by mistake is enough) | The Mac **drops the PC that was showing**, before it knows who the newcomer is | D4 (done) |
+| 9 | Any device on the network connects to the Mac | A pairing request pops up on the Mac, with a name that device chose itself. It can do so again and again | D5 (done) |
 | 10 | You click *Forget* for a PC on the Mac while it is connected | It stays connected until it disconnects by itself | D6 |
 | 11 | You want to see or remove the PC's pairings | The PC has no list. Removing one means deleting a file by hand | D3 (done: "paired" in the list, Delete forgets), D6 |
 | 12 | A paired PC should only show the picture | Every paired PC may use the Mac's mouse, keyboard and clipboard. There is no "view only" | D6 |
@@ -86,9 +86,9 @@ give the git and build commands. I never commit or push. On top of those:
 | D1 | Choose a Mac: a real list on the PC | **done here, to test on the PC** | pick any Mac with keys or mouse; F6 comes back | S–M | 1 Mac, 1 PC, pretend Macs (below) |
 | D2 | Names and identities | **done here, to test on the Mac and the PC** | names you choose; the same Mac is recognised for sure | M | 1 Mac, 1 PC |
 | D3 | The PC remembers every Mac it paired with | **done here, to test on the PC** | switch Macs without a code; forget one Mac only | M | 1 Mac (plus a second copy of the app), 1 PC |
-| D4 | A connected PC cannot be pushed out | next | no interruptions; moving the display is deliberate | M–L | 1 Mac, 2 PCs |
-| D5 | Pairing only when you ask for it | | no pairing pop-ups from strangers | M | 1 Mac, 2 PCs |
-| D6 | Manage devices and what each may do | | lists, rename, forget at once, view-only PCs | M | 1 Mac, 2 PCs |
+| D4 | A connected PC cannot be pushed out | **done here, to test on the Mac and 2 PCs** | no interruptions; moving the display is deliberate | M–L | 1 Mac, 2 PCs |
+| D5 | Pairing only when you ask for it | **done here, to test on the Mac and 2 PCs** | no pairing pop-ups from strangers | M | 1 Mac, 2 PCs |
+| D6 | Manage devices and what each may do | next | lists, rename, forget at once, view-only PCs | M | 1 Mac, 2 PCs |
 | D7 | When the PC cannot find the Mac | | type the address; faster reconnects | M | 1 Mac, 1 PC |
 | D8 | Two of everything: reliability | | no surprises with several devices | M | 2 PCs; your friend's Mac and PC |
 | D9 | Security review, attack tests, the guide | | the threat table, each row tested or stated | S–M | — |
@@ -302,6 +302,47 @@ pairing whenever a Mac, or something pretending to be one, says "unknown device"
 
 ## D4 — A connected PC cannot be pushed out
 
+**Status: done here, to test on the Mac and two PCs.** What was built (mostly the Mac app):
+- **One handshake, session and heartbeat per connection** (`StreamSender`). One authenticated PC
+  shows the display; only its input, clipboard, keyframe requests and feedback are taken.
+  Nothing a connection does before it has proven who it is touches that PC.
+- **`ConnectionPolicy`** (new, unit-tested): HELLO within 3 s, the handshake within 10 s (a
+  pairing whose code is on screen: 120 s), handshake messages of at most 4 KB, 8 unproven
+  connections at once (the oldest silent one makes room), one new PC pairing at a time (another
+  one hears "busy" right after HELLO, before any code), and an address with 5 failed handshakes
+  in a minute waits 30 s. After the proof: nobody shows →
+  show; the same PC again → it replaces its old connection at once; another PC → it waits, or,
+  before D4, "busy".
+- **On the wire** ([PROTOCOL.md](docs/PROTOCOL.md#more-than-one-pc-devicesmd-d4)): DISPLAY_STATE
+  (0x93: in use by …, moved to …, free) and TAKE_DISPLAY (0x94), both encrypted; HELLO feature
+  bit 1 "this PC can wait"; PAIR_REJECT reason 5 "busy", which 0.1.0 to D3 receivers log and
+  retry after their usual pause. An old receiver that is new to the Mac gets "busy" right after
+  HELLO while another PC shows the display: no pairing request for a PC that could not wait.
+- **The PC:** "… is showing on ‘Office PC’. Press Enter to move the display here.", "The display
+  moved to ‘B’. Enter = bring it back.", "… is not showing on any PC. Press Enter to show it
+  here." Enter counts only after the card has been up for 0.75 s, so a key typed for the Mac as
+  the display leaves is not taken as "bring it back". The old picture is cleared. While another
+  new PC pairs: "The Mac is busy pairing with another PC. Trying again…", no code prompt, until
+  its turn.
+- **The Mac:** a notice "The display moved from ‘A’ to ‘B’." with *Move back* (while A is still
+  connected) and a close button; it goes after 20 s.
+- Tests: `ConnectionPolicyTests` (9 tests: admission, 100 half-open connections then a real PC,
+  the pause, deadlines, decisions, DISPLAY_STATE bytes); Windows `AppLogicTests` 214 (the three
+  cards and "busy"), `NetworkTests` 116 (the Mac's bytes). Loopback `d4-handoff`: while A shows the display,
+  an empty connection, random bytes, a HELLO of random bytes, an unknown PC (a second new PC
+  meanwhile hears "busy", then gets its code once the first has gone), 100 half-open
+  connections and B: the longest gap in A's frames was 24–27 ms in three runs (limit 100 ms); B
+  connected through the 100 in 13–35 ms and waited; Enter on B, the Mac's Move back and Enter on
+  A each moved the display within about 25 ms; A came back within about 40 ms after both kinds
+  of drop. `d4-old-busy`: a 0.1.0 receiver was turned away as busy 3 times in 7 s, retried each
+  time and was never shown, while A's longest gap stayed under 100 ms (22–71 ms in three runs).
+- **As fast as before** (`d4-reconnect`, 13 rounds each against this Mac and the Mac of D3): a
+  drop the Mac sees, 26 ms median (before: 32 ms); a new connection while the old one still
+  looks alive, 22 ms (before: 25 ms). The Mac of D3 failed 2 of those 13 rounds: its single
+  receive loop could read the new connection while a message of the old one was being handled,
+  and the bytes came out mixed ("Malformed HELLO extension"). Every connection now has its own
+  receive loop.
+
 **Prompt:** `Start D4`
 
 **Why.** Row 8. The Mac drops its current receiver for *any* new connection, before any proof
@@ -341,6 +382,40 @@ on purpose.
 ---
 
 ## D5 — Pairing only when you ask for it
+
+**Status: done here, to test on the Mac and two PCs.** What was built (mostly the Mac app):
+- **`PairingWindow`** (new, unit-tested): closed until *Pair a new PC…* opens it for 2 minutes;
+  on a Mac with no PC paired, open until the first PC pairs (so the first pairing is as before).
+  It closes when a PC is paired, after 5 failed attempts (a wrong code, a timeout, a dropped
+  connection, *Not my PC*), when the time is up, or by the user. A pairing already on screen may
+  finish after the time is up.
+- **`PairingQueue`** (new, unit-tested): one pairing at a time, in order of arrival. A new PC
+  that comes while another pairs hears "busy" and comes back every 2 s; the Mac keeps its place
+  for 12 s between visits, at most 4 wait.
+- **Decided at HELLO**, before any code exists: outside pairing time the Mac answers PAIR_REJECT
+  6 "pairing closed" ([PROTOCOL.md](docs/PROTOCOL.md#pairing-only-when-you-ask-for-it-devicesmd-d5))
+  and shows only a quiet line, "An unknown PC ('…' at 192.168.1.7) tried to connect." Known PCs
+  are not affected.
+- **The PC:** "Pairing is closed on …" / "Click Pair a new PC in the Mac app, then press Enter."
+  It tries nothing on its own until Enter (F6 goes back to the list). Older receivers do not
+  know reason 6: they retry quietly every few seconds and pair as soon as pairing opens.
+- **The Mac:** *Pair a new PC…* (and *Pairing open*, which closes it) in the bar under the
+  preview and in the Paired PCs menu; a line with the time left and what to do on the PC; the
+  quiet line for unknown PCs; a warning when 5 failed attempts closed pairing. The request card
+  shows the PC's name and address, the code in large digits, what to do, *Pair* and
+  *Not my PC*. The *Pair* click stays ([SECURITY.md](docs/SECURITY.md)).
+- Tests: `PairingWindowTests` (13 tests: closed until opened, 2 minutes, open until paired on a
+  fresh Mac, closed by a pairing, by five failed attempts and by the user, opened afresh; the
+  queue in order of arrival, also when a later PC comes back first, a PC that does not come back
+  loses its place, at most 4 wait); Windows `AppLogicTests` 218 (the "Pairing is closed" card).
+  Loopback `d5-pairing` on a fresh Mac: the first PC paired without a click; then an unknown PC
+  got no request (the Mac wrote no code), made no attempt of its own in 3 s, and was closed out
+  again on an early Enter; after *Pair a new PC…* its Enter paired it. Two unknown PCs at once:
+  one request at a time, the second told "busy" until *Not my PC* turned the first down, then
+  its own request 2.1 s later; the first one's code was refused for it. Five wrong codes closed
+  pairing, and so did its time; the PC showing the display never paused more than 32 ms.
+  `d5-old-closed`: a 0.1.0 receiver was told "pairing closed" three times, retried quietly and
+  paired once pairing opened. Every other loopback run opens pairing at its start.
 
 **Prompt:** `Start D5`
 

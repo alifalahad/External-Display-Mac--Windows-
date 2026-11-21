@@ -27,6 +27,8 @@ std::string WithNote(std::string body, const std::string& note) {
     return body;
 }
 
+const char* kMacBusy = "The Mac is busy pairing with another PC. Trying again…";   // D4
+
 } // namespace
 
 std::string FriendlyMacName(const std::string& serviceName) {
@@ -100,6 +102,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                 s.body += (s.body.empty() ? "" : "\n\n");
                 s.body += "Make sure External Display is running on the Mac with Start Capture on.";
             }
+            if (in.macBusy) s.body += std::string(s.body.empty() ? "" : "\n\n") + kMacBusy;
             if (in.secondsInPhase >= 10) s.body += "\n\nOr press F6 to choose another Mac.";
             s.body = WithNote(s.body, in.note);
             break;
@@ -116,7 +119,9 @@ StatusStrings BuildStatus(const StatusInputs& in) {
 
         case AppPhase::Securing:
             s.title = "Securing the connection…";
-            s.body = WithNote("Authenticating with " + mac + ".", in.note);
+            s.body = "Authenticating with " + mac + ".";
+            if (in.macBusy) s.body += std::string("\n\n") + kMacBusy;
+            s.body = WithNote(s.body, in.note);
             break;
 
         case AppPhase::WaitingForPicture:
@@ -146,6 +151,37 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                          "expect this, press F6: another device may be pretending to be " + mac + ".";
             }
             s.body = WithNote(s.body, in.note);
+            break;
+
+        case AppPhase::DisplayElsewhere: {   // D4: moving it is this PC's user's choice
+            const std::string other = in.otherPc.empty() ? std::string("another PC") : "‘" + in.otherPc + "’";
+            const std::string who = in.macName.empty() ? std::string("The Mac") : in.macName;   // starts the title
+            switch (in.elsewhere) {
+                case ElsewhereWhy::InUse:
+                    s.title = who + " is showing on " + other;
+                    s.body = "Press Enter to move the display here.";
+                    s.footer = "Enter move the display here  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+                    break;
+                case ElsewhereWhy::MovedTo:
+                    s.title = "The display moved to " + other;
+                    s.body = "Enter = bring it back.";
+                    s.footer = "Enter bring it back  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+                    break;
+                case ElsewhereWhy::Free:
+                    s.title = who + " is not showing on any PC";
+                    s.body = "Press Enter to show it here.";
+                    s.footer = "Enter show it here  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+                    break;
+            }
+            s.body = WithNote(s.body, in.note);
+            break;
+        }
+
+        case AppPhase::PairingClosed:   // D5: the Mac's user decides when a new PC may pair
+            s.title = "Pairing is closed on " + mac;
+            s.body = WithNote("Click Pair a new PC in the Mac app, then press Enter.\n\n"
+                              "The Mac lets a new PC pair only for two minutes after that click.", in.note);
+            s.footer = "Enter try again  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
             break;
 
         case AppPhase::ConfirmForget:

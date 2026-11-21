@@ -2,8 +2,9 @@
 // PairingManager.swift — Paired receivers and pairing approval (protocol v2)
 // =============================================================================
 // Pairing (see SecureChannel.swift):
-//   1. An unknown receiver connects → a request appears in the app with the
-//      6-digit verification code both sides derived from the handshake.
+//   1. While pairing is open ("Pair a new PC…", DEVICES.md D5) an unknown
+//      receiver connects → a request appears in the app with the 6-digit
+//      verification code both sides derived from the handshake.
 //   2. The user types the code on Windows. Windows refuses a wrong code; a
 //      right one is confirmed to the Mac (HMAC over the handshake).
 //   3. The user clicks "Pair" here. Only now is the receiver trusted.
@@ -75,6 +76,13 @@ final class PairingManager: ObservableObject {
         lock.lock()
         defer { lock.unlock() }
         return deviceId.isEmpty ? nil : devices[deviceId]?.pairingKey
+    }
+
+    /// How many PCs are paired now (the published list follows a moment later)
+    var pairedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return devices.count
     }
 
     // ── Pairing requests (network queue → main) ─────────────────────────────

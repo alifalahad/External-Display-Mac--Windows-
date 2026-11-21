@@ -381,7 +381,27 @@ static void TestLinkSimulator() {
     CHECK(paused.pass(1'050'000, 1000, exit) && exit == 1'081'000);       // the next pause
 }
 
+/// DEVICES.md D4: the bytes the Mac sends (ConnectionPolicyTests.swift checks
+/// the same constant)
+static void TestDisplayStateMessage() {
+    std::printf("DISPLAY_STATE and TAKE_DISPLAY: the Mac's bytes (D4)\n");
+    CHECK(static_cast<uint8_t>(exdp::MessageType::DisplayState) == 0x93);
+    CHECK(static_cast<uint8_t>(exdp::MessageType::TakeDisplay) == 0x94);
+    CHECK(exdp::REJECT_BUSY == 5);
+    // state 2 (moved to), 3 reserved bytes, "Office PC" NUL-padded to 64
+    std::vector<uint8_t> wire = { 2, 0, 0, 0 };
+    const std::string name = "Office PC";
+    wire.insert(wire.end(), name.begin(), name.end());
+    wire.resize(68, 0);
+    exdp::DisplayStatePayload p;
+    CHECK(sizeof(p) == wire.size());
+    std::memcpy(&p, wire.data(), sizeof(p));
+    CHECK(p.state == exdp::DISPLAY_MOVED_TO && std::string(p.otherName) == "Office PC");
+    CHECK(exdp::DISPLAY_IN_USE == 1 && exdp::DISPLAY_FREE == 3);
+}
+
 int main() {
+    TestDisplayStateMessage();
     TestReferenceVectors();
     TestAssembly();
     TestRepair();

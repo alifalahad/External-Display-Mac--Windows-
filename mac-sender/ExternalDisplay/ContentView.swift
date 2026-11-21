@@ -153,7 +153,31 @@ struct ContentView: View {
                 .padding(14)
             }
 
+            // DEVICES.md D5: unknown PCs pair only after this
+            Button {
+                if engine.sender.pairingStatus.open {
+                    engine.sender.closePairing()
+                } else {
+                    engine.sender.openPairing()
+                }
+            } label: {
+                if engine.sender.pairingStatus.open {
+                    Label("Pairing open", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.caption)
+                } else {
+                    Label("Pair a new PC…", systemImage: "plus.circle")
+                        .font(.caption)
+                }
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .help(engine.sender.pairingStatus.open
+                  ? "A new PC may pair now. Click to close pairing."
+                  : "Let a new PC pair: open for 2 minutes, or until one PC is paired")
+
             Menu {
+                Button("Pair a new PC…") { engine.sender.openPairing() }
+                Divider()
                 if engine.pairingManager.pairedDevices.isEmpty {
                     Text("No paired PCs yet")
                 } else {
@@ -504,7 +528,7 @@ struct ContentView: View {
             if let request = engine.pairingManager.request {
                 PairingRequestView(request: request,
                                    onPair: { engine.pairingManager.approve() },
-                                   onReject: { engine.pairingManager.reject() })
+                                   onNotMine: { engine.pairingManager.reject() })
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
                 .background(
@@ -516,7 +540,114 @@ struct ContentView: View {
                         )
                 )
             }
+
+            // Row 4b: pairing open, closed after failures, or an unknown PC (DEVICES.md D5)
+            pairingStatusRow
+
+            // Row 5: the display moved to another PC (DEVICES.md D4)
+            if let handoff = engine.sender.handoff {
+                handoffNotice(handoff)
+            }
         }
+    }
+
+    /// While pairing is open: how long, and what to do on the PC. While it is
+    /// closed: the last unknown PC that tried (a quiet line, no dialog), or
+    /// why it closed when that matters (failed attempts).
+    @ViewBuilder
+    private var pairingStatusRow: some View {
+        let status = engine.sender.pairingStatus
+        if status.open {
+            if engine.pairingManager.request == nil {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    statusLine(icon: "antenna.radiowaves.left.and.right", tint: .blue,
+                               text: pairingOpenText(status, now: context.date)) {
+                        Button("Close pairing") { engine.sender.closePairing() }
+                    }
+                }
+            }
+        } else if let attempt = engine.sender.unknownAttempt {
+            statusLine(icon: "questionmark.circle", tint: .secondary,
+                       text: "An unknown PC (‘\(attempt.name)’ at \(attempt.address)) tried to connect at "
+                             + attempt.at.formatted(date: .omitted, time: .shortened)
+                             + (attempt.count > 1 ? ", \(attempt.count) times" : "") + ". Pairing is closed.") {
+                Button("Pair a new PC…") { engine.sender.openPairing() }
+                Button {
+                    engine.sender.dismissUnknownAttempt()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .help("Hide this line")
+            }
+        } else if status.closed == .failures, let closedAt = status.closedAt, Date().timeIntervalSince(closedAt) < 600 {
+            statusLine(icon: "exclamationmark.triangle", tint: .orange,
+                       text: "Pairing closed after \(PairingWindow.maxFailures) failed attempts. If that was not you, "
+                             + "someone nearby may be trying codes.") {
+                Button("Pair a new PC…") { engine.sender.openPairing() }
+            }
+        }
+    }
+
+    private func pairingOpenText(_ status: PairingStatus, now: Date) -> String {
+        let todo = "On the PC, start the receiver and choose ‘\(engine.identity.name)’."
+        guard let until = status.until else { return "Pairing is open until a PC is paired. " + todo }
+        let left = max(0, Int(until.timeIntervalSince(now).rounded()))
+        return String(format: "Pairing is open for %d:%02d. ", left / 60, left % 60) + todo
+    }
+
+    /// One quiet line with buttons. The text may hold names from the network:
+    /// shown verbatim.
+    private func statusLine<Buttons: View>(icon: String, tint: Color, text: String,
+                                           @ViewBuilder buttons: () -> Buttons) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(verbatim: text)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer()
+            buttons()
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 12)
+    }
+
+    /// "The display moved from 'A' to 'B'." with Move back while A waits.
+    /// Names come from the PCs: shown verbatim, never as Markdown.
+    private func handoffNotice(_ notice: HandoffNotice) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.left.arrow.right")
+                .foregroundStyle(.blue)
+            Text(verbatim: "The display moved from ‘\(notice.from)’ to ‘\(notice.to)’.")
+                .font(.callout)
+                .lineLimit(2)
+            Spacer()
+            if notice.canMoveBack {
+                Button {
+                    engine.sender.moveDisplayBack()
+                } label: {
+                    Text(verbatim: "Move back to ‘\(notice.from)’")
+                }
+            }
+            Button {
+                engine.sender.dismissHandoff()
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .help("Hide this notice")
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.blue.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(.blue.opacity(0.25), lineWidth: 1)
+                )
+        )
     }
 
     private func statItem(_ label: String, _ value: String) -> some View {

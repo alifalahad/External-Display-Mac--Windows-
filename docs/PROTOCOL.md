@@ -36,7 +36,7 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x84 | KEY_REVEAL | PC → Mac | 65 bytes: PC's ephemeral public key | no |
 | 0x81 | PAIR_CONFIRM | PC → Mac | 32 bytes: HMAC(confirm-win, TH) | no |
 | 0x82 | PAIR_ACCEPT | Mac → PC | 40 bytes: newlyPaired u8, 7 reserved, HMAC(confirm-mac, TH) | no |
-| 0x83 | PAIR_REJECT | Mac → PC | 4 bytes: reason u8 (0 generic, 1 user rejected, 2 unknown device, 3 version, 4 bad handshake) | no |
+| 0x83 | PAIR_REJECT | Mac → PC | 4 bytes: reason u8 (0 generic, 1 user rejected ("Not my PC"), 2 unknown device, 3 version, 4 bad handshake, 5 busy: try again later (D4), 6 pairing closed (D5)) | no |
 | 0x02 | WELCOME | Mac → PC | — | yes |
 | 0x10 | START_STREAM | Mac → PC | width, height, fps, bitrate, codec (u32 each). fps is the rate at the start: the Mac may change it later without a new START_STREAM (step 7) | yes |
 | 0x11 | STOP_STREAM | Mac → PC | — | yes |
@@ -50,6 +50,8 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x90 | RECEIVER_CAPS | PC → Mac | 8 bytes: flags u32 (bit 0: the PC draws the pointer; bit 1: send VIDEO_PARITY; bit 2: pace datagrams), refresh rate u32 (Hz of the screen showing the picture, 0 = unknown: the Mac streams at most that many frames per second, step 7). Sent after PAIR_ACCEPT and whenever it changes (F4, another monitor, a new display mode) | yes |
 | 0x91 | CURSOR_SHAPE | Mac → PC | pointer image, when it changes (below) | yes |
 | 0x92 | CURSOR_POSITION | Mac → PC | 12 bytes: x, y (f32, 0…1 across the video), flags u32 (bit 0: visible) | yes |
+| 0x93 | DISPLAY_STATE | Mac → PC | 68 bytes: where the display is while this PC waits ([below](#more-than-one-pc-devicesmd-d4)). From D4 on | yes |
+| 0x94 | TAKE_DISPLAY | PC → Mac | — : move the display here (the user pressed Enter). From D4 on | yes |
 | 0x40 | VIDEO_FRAME | Mac → PC (UDP) | one encrypted datagram: the whole frame | yes |
 | 0x41 | VIDEO_FRAGMENT | Mac → PC (UDP) | encrypted: fragment header (frame no. u32, index u16, total u16) + data | yes |
 | 0x42 | VIDEO_PARITY | Mac → PC (UDP) | encrypted: parity header (below) + XOR of a group of fragments. Only when asked for (RECEIVER_CAPS bit 1) | yes |
@@ -92,7 +94,7 @@ length, or text that is not UTF-8 make the extension invalid, and the handshake 
 | Type | Name | In | Value |
 |---|---|---|---|
 | 0x01 | app version | HELLO, KEY_EXCHANGE | UTF-8, 1–32 bytes, e.g. "0.2.0" |
-| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name |
+| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4) |
 | 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
 | 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
 
@@ -257,6 +259,82 @@ A record is never deleted on a Mac's word (DEVICES.md rule 5). The old key goes 
 pairing with that Mac succeeds, or when the user forgets the Mac (Delete in the list). Macs
 without an ID (apps from before D2) share one record, as in 0.1.0. The 0.1.0 pairing carries
 over with the update: it is tried with the Mac used last and attached to the Mac it works with.
+
+### More than one PC (DEVICES.md D4)
+
+Before D4 the Mac dropped its PC for any new connection, before any proof. Now every connection
+has its own handshake, session and heartbeat, and one authenticated PC shows the display (the
+*active* one). Only it gets the video, and only its input, clipboard, keyframe requests and
+feedback are taken. A connection that has not proven who it is never touches the active one.
+
+**Until a connection has proven who it is** (`ConnectionPolicy`, unit-tested):
+
+| Limit | Value |
+|---|---|
+| HELLO | within 3 s of connecting |
+| the handshake | within 10 s; a new pairing whose code is on the Mac's screen: 120 s |
+| handshake messages | at most 4 KB each (after authentication: 4 MB, for the clipboard) |
+| connections at once | 8. When full, the oldest one that has not sent HELLO makes room; if all 8 sent HELLO, the newcomer is refused |
+| repeated failures | 5 failed handshakes from one address within 60 s: that address waits 30 s. A connection that sends nothing is not a failure: it costs little and is the first to make room |
+| new pairings | only while pairing is open, one PC at a time, in order of arrival ([below](#pairing-only-when-you-ask-for-it-devicesmd-d5)) |
+
+**Once it has proven who it is** (PAIR_CONFIRM verified, or the pairing approved):
+
+| Who | Then |
+|---|---|
+| nobody shows the display | this PC shows it |
+| the PC showing it, again (the same device ID: a network drop) | the new connection replaces the old one at once, as before D4 |
+| another PC that can wait (HELLO feature bit 1) | PAIR_ACCEPT; it waits, authenticated, and gets DISPLAY_STATE "in use by …". It takes the display only with TAKE_DISPLAY, when its user presses Enter |
+| another PC that cannot (0.1.0 to D3) | PAIR_REJECT "busy". Such a PC does not know reason 5, logs it and retries after its usual pause (1, 2, 4, 8 s) |
+
+A PC before D4 that is new to the Mac gets "busy" right after HELLO while another PC shows the
+display: no pairing request appears for a PC that could not wait once paired.
+
+**Moving the display.** TAKE_DISPLAY from a waiting PC, or *Move back* on the Mac's notice: the
+Mac sends STOP_STREAM and DISPLAY_STATE "moved to …" to the PC that had it (it stays connected;
+a PC before D4 is disconnected instead and then gets "busy"), and the usual START_STREAM to the
+new one. Every other waiting PC gets "in use by …" with the new name. When the active PC goes
+away, the waiting ones get "free" and wait for their user's Enter. The PC that left gets the
+display back if it returns first.
+
+**DISPLAY_STATE** (68 bytes):
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 1 | state: 1 = in use by another PC, 2 = moved from here to another PC, 3 = free (shown nowhere) |
+| 1 | 3 | reserved, 0 |
+| 4 | 64 | the other PC's name, UTF-8, NUL-padded, at most 63 bytes, whole characters ("" with 3) |
+
+| PC | Mac | When another PC connects |
+|---|---|---|
+| D4 or newer | D4 or newer | as above |
+| before D4 | D4 or newer | turned away with "busy" while another PC shows the display; it retries quietly |
+| any | before D4 | the Mac drops its current PC for the new connection, as it always did |
+
+### Pairing only when you ask for it (DEVICES.md D5)
+
+The Mac decides at HELLO, from the device ID alone, whether a PC is known. Every decision about
+an unknown PC is made there, before any code exists, so a PC that may not pair now never opens
+its code prompt. (`PairingWindow` and `PairingQueue`, unit-tested.)
+
+| Pairing is | An unknown PC's HELLO gets |
+|---|---|
+| closed | PAIR_REJECT "pairing closed" (6). The Mac shows no request, only a quiet line: "An unknown PC ('…' at …) tried to connect." |
+| open, nobody pairing, nobody waiting | KEY_EXCHANGE: the usual pairing (the code, then *Pair*) |
+| open, another PC pairing or waiting before it | PAIR_REJECT "busy" (5). The Mac remembers the order; the PC comes back (from D5 every 2 s, older receivers after their pause) and gets its turn when the PCs before it are done. A PC that does not come back within 12 s loses its place; at most 4 wait |
+
+**Open** after *Pair a new PC…* on the Mac, for 2 minutes; on a start with no PC paired, until
+the first PC pairs. **Closed** when a PC is paired, after 5 failed attempts, when the time is up,
+or by the user. A failed attempt is a pairing that took its turn and ended without a pairing: a
+wrong code (the PC starts over), a timeout, a dropped connection, *Not my PC*. A pairing that
+started inside the window may finish after the time is up. Known PCs are not affected: they
+prove their key as always.
+
+| PC | Mac | An unknown PC while pairing is closed |
+|---|---|---|
+| D5 or newer | D5 or newer | "Pairing is closed on …": the PC tries nothing until its user presses Enter (after *Pair a new PC…* on the Mac) |
+| before D5 | D5 or newer | it does not know reason 6, logs it and retries after its usual pause (up to 8 s): it pairs as soon as pairing opens |
+| any | before D5 | every unknown PC gets a request at once, as before |
 
 ## Encryption (AES-256-GCM)
 

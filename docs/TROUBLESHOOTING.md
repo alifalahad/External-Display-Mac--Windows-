@@ -74,6 +74,39 @@ it was forgotten here (Delete in the list), or `pairings.dat` was deleted or com
 Windows user. **Enter** pairs again; the Mac lists this PC a second time until you forget the
 old entry there.
 
+**"… is showing on ‘Office PC’. Press Enter to move the display here."** Another PC shows the
+Mac's display. This PC is connected and waits; nothing changes on the other PC until you press
+**Enter** here. The Mac then shows a notice with *Move back*.
+
+**"The display moved to ‘…’. Enter = bring it back."** Someone pressed Enter on another PC, and
+the picture went there. **Enter** brings it back; **F6** chooses another Mac.
+
+**"… is not showing on any PC."** The PC that showed the display was closed or lost its network.
+**Enter** shows it here. If that PC comes back first, it gets the display again by itself.
+
+**An older receiver keeps saying "Reconnecting" while another PC shows the display.** Receivers
+before D4 cannot wait their turn: the Mac turns them away ("busy"; `receiver.log`: "The Mac
+refused the handshake (reason 5)") and they try again every few seconds. Update that receiver,
+or close the receiver on the other PC.
+
+**"Pairing is closed on …"** The Mac does not know this PC yet, and it lets a new PC pair only
+after someone clicks **Pair a new PC…** in the Mac app (for 2 minutes, or until one PC is paired).
+Click it, then press **Enter** on the PC. If the PC was paired before, the Mac forgot it (or the
+Mac app was reinstalled).
+
+**The Mac says "An unknown PC ('…' at …) tried to connect."** A PC the Mac does not know tried
+while pairing was closed. Nothing else happened: it got no request and no picture. If it is
+yours, click **Pair a new PC…** and press Enter on that PC. A receiver older than this version
+keeps trying every few seconds, so the line counts up; it pairs as soon as you open pairing.
+
+**"Pairing closed after 5 failed attempts."** Five pairings in a row did not finish: wrong
+codes, *Not my PC*, or a PC that gave up halfway. If that was not you, someone nearby may be
+trying codes; open pairing again only when your PC is ready.
+
+**"The Mac is busy pairing with another PC. Trying again…"** Another new PC is pairing with the
+Mac, and the Mac pairs one PC at a time. Finish or reject that request on the Mac (or close the
+receiver on that PC); this PC then gets its code within a few seconds.
+
 **Switching Macs asks for a code every time.** Both receivers before D3 kept one pairing. Update
 the receiver; from then on every Mac's pairing is kept (`receiver.log` lists them at start:
 "N Mac(s) paired").

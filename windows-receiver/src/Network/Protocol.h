@@ -61,6 +61,8 @@ enum class MessageType : uint8_t {
     ReceiverCaps  = 0x90,   // Win → Mac: what this receiver can do (ReceiverCapsPayload)
     CursorShape   = 0x91,   // Mac → Win: pointer image, when it changes
     CursorPosition = 0x92,  // Mac → Win: pointer moved on the Mac
+    DisplayState  = 0x93,   // Mac → Win: the display is shown on another PC, moved, or free (D4)
+    TakeDisplay   = 0x94,   // Win → Mac: move the display here (D4; the user pressed Enter)
     Disconnect    = 0xFF,
 
     // Data (UDP)
@@ -260,6 +262,10 @@ enum PairRejectReason : uint8_t {
     REJECT_UNKNOWN_DEVICE   = 2,   // stored keys differ: pair again
     REJECT_VERSION_MISMATCH = 3,   // update both apps
     REJECT_BAD_HANDSHAKE    = 4,
+    REJECT_BUSY             = 5,   // another PC shows the display, or another PC pairs:
+                                   // try again later (a 0.1.0 PC retries quietly)
+    REJECT_PAIRING_CLOSED   = 6,   // an unknown PC outside the pairing time (D5): click
+                                   // "Pair a new PC…" on the Mac first (a 0.1.0 PC retries quietly)
 };
 
 /// PAIR_REJECT payload (Mac → Windows, 4 bytes)
@@ -304,6 +310,23 @@ struct CursorPositionPayload {
 };
 static_assert(sizeof(CursorPositionPayload) == 12, "CursorPositionPayload must be 12 bytes");
 constexpr uint32_t CURSOR_VISIBLE = 1 << 0;
+
+// ── More than one PC (DEVICES.md D4) ────────────────────────────────────────
+
+enum DisplayStateKind : uint8_t {
+    DISPLAY_IN_USE   = 1,   // another PC shows the display: Enter moves it here
+    DISPLAY_MOVED_TO = 2,   // it moved from here to another PC: Enter brings it back
+    DISPLAY_FREE     = 3,   // the PC that showed it is gone: Enter shows it here
+};
+
+/// DISPLAY_STATE payload (Mac → Windows, 68 bytes, only after authentication).
+/// Sent to a PC that waits, connected, while another one shows the display.
+struct DisplayStatePayload {
+    uint8_t state = 0;            // DisplayStateKind
+    uint8_t reserved[3] = {};
+    char    otherName[64] = {};   // the other PC's name, UTF-8, NUL-padded ("" with DISPLAY_FREE)
+};
+static_assert(sizeof(DisplayStatePayload) == 68, "DisplayStatePayload must be 68 bytes");
 
 #pragma pack(pop)
 

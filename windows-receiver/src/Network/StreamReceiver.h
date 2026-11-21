@@ -120,6 +120,43 @@ public:
     /// when the new pairing succeeds). Any thread.
     void pairAgain();
 
+    // ── More than one PC (DEVICES.md D4) ──
+    enum class DisplayWhere {
+        Here,      // nothing said: shown here, or not authenticated yet
+        InUse,     // another PC shows the display: Enter moves it here
+        MovedTo,   // it moved from here to another PC: Enter brings it back
+        Free,      // the PC that showed it is gone: Enter shows it here
+    };
+    struct DisplayElsewhere {
+        DisplayWhere where = DisplayWhere::Here;
+        std::string otherPc;       // the PC that shows it (InUse, MovedTo), as the Mac named it
+        uint32_t serial = 0;       // changes with every DISPLAY_STATE
+    };
+    /// What the Mac said in this connection (DISPLAY_STATE). Any thread.
+    DisplayElsewhere displayElsewhere() const;
+    /// The user pressed Enter: move the display here (TAKE_DISPLAY). Only
+    /// while it shows elsewhere; false otherwise. Any thread.
+    bool takeDisplay();
+
+    /// The Mac turned the last attempt away as busy (another PC pairs first):
+    /// this PC tries again every 2 s, keeping its place in the Mac's queue.
+    /// Cleared once the Mac goes on with this PC. Any thread.
+    bool macBusy() const { return m_macBusy.load(); }
+
+    // ── Pairing only when the Mac's user asks for it (DEVICES.md D5) ──
+    /// The Mac does not know this PC and pairing is closed there: nothing is
+    /// tried until the user clicks "Pair a new PC…" on the Mac and presses
+    /// Enter here (retryPairing). Any thread.
+    bool pairingClosed() const { return m_pairingClosed.load(); }
+    /// Enter: try again now. Any thread.
+    void retryPairing();
+    /// TCP connections made so far (tests: no attempt without the user)
+    uint32_t connectionCount() const { return m_connectionId.load(); }
+
+    /// Tests: another UDP port, bound and announced in HELLO (two receivers
+    /// on one computer). Call before connect().
+    void setUdpPort(uint16_t port) { m_udpPort = port ? port : exdp::UDP_PORT; }
+
     /// Disconnect and clean up
     void disconnect();
 
@@ -293,6 +330,8 @@ private:
     void handleWelcome(const std::vector<uint8_t>& payload);
     void handleStartStream(const std::vector<uint8_t>& payload);
     void handleStopStream();
+    void handleDisplayState(const std::vector<uint8_t>& payload);   // D4
+    void setDisplayElsewhere(DisplayWhere where, const std::string& otherPc);
 
     /// Handle video data (rxUs = arrival time of this packet, PipelineClock)
     /// One datagram as it arrives (or leaves the simulated link): authenticate,
@@ -369,10 +408,20 @@ private:
     void askPairAgain(PairAgainReason reason, const std::string& macId, bool connectionStaysOpen);   // with m_handshakeMutex held
     bool consentFor(const std::string& macId) const;                                              // with m_handshakeMutex held
     bool waitForPairAgainAnswer();
+    bool waitForPairingRetry();                 // D5: until Enter after "pairing closed"
 
     std::mutex m_nameMutex;                     // F7 renames from the UI thread
     std::string m_receiverName;
     uint16_t m_port = exdp::TCP_PORT;           // set by connect()
+    uint16_t m_udpPort = exdp::UDP_PORT;        // setUdpPort() (tests)
+
+    // D4: where the display is while this PC waits (network thread writes)
+    mutable std::mutex m_displayMutex;
+    DisplayElsewhere m_displayElsewhere;
+    std::atomic<bool> m_macBusy{false};         // PAIR_REJECT "busy" until the Mac goes on
+    std::atomic<bool> m_retrySoon{false};       // busy: the next attempt in 2 s, not after the backoff
+    std::atomic<bool> m_pairingClosed{false};   // D5: PAIR_REJECT "pairing closed", until Enter
+    std::atomic<bool> m_pairingRetry{false};    // Enter was pressed
 
     // Set (under m_sendMutex) when PAIR_ACCEPT verified; read lock-free by the
     // UDP thread via std::atomic_load

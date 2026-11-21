@@ -22,10 +22,19 @@ enum class AppPhase {
     Disconnected,
     PairAgain,           // a Mac does not accept this PC's key: pair again? (D3)
     ConfirmForget,       // Delete on a paired Mac in the list: forget it? (D3)
+    DisplayElsewhere,    // connected, the display shows on another PC: Enter moves it here (D4)
+    PairingClosed,       // the Mac does not know this PC and pairing is closed there (D5)
 };
 
 /// Why a Mac would be paired again (D3)
 enum class PairAgainWhy { MacForgotUs, KeyRefused, NoKeyHere };
+
+/// Where the display is while this PC waits (D4)
+enum class ElsewhereWhy {
+    InUse,     // another PC shows it
+    MovedTo,   // it moved from here to another PC
+    Free,      // the PC that showed it is gone
+};
 
 struct FoundMac {
     std::string name;          // mDNS service name, e.g. "ExternalDisplay-Alif's MacBook Air"
@@ -54,6 +63,9 @@ struct StatusInputs {
     int visibleRows = 9;                  // rows shown at most
     double countdownLeft = 0;             // > 0: rows[0] is chosen by itself then
     PairAgainWhy pairAgainWhy = PairAgainWhy::MacForgotUs;   // PairAgain
+    ElsewhereWhy elsewhere = ElsewhereWhy::InUse;            // DisplayElsewhere
+    std::string otherPc;                  // DisplayElsewhere: the PC that shows it
+    bool macBusy = false;                 // Connecting, Securing: the Mac is pairing with another PC (D4)
     double secondsInPhase = 0;
     std::string note;                     // last message worth showing (may be empty)
     std::string rendererNote;             // e.g. "software rendering" (may be empty)

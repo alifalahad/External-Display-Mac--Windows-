@@ -71,6 +71,10 @@ private:
     void handleRenameRequest();
     /// Rejected on the Mac, or the receiver gave up: back to the list
     void checkSessionEnded();
+    /// D4: notes when the Mac says something new about where the display is.
+    /// True when Enter may move it here: not a key typed for the Mac just as
+    /// the display moved away.
+    bool elsewhereArmed(int64_t nowUs);
     /// Stop and forget the session, keep the window and renderer. Returns the
     /// receiver's last message for the user (may be empty).
     std::string endSession();
@@ -198,6 +202,10 @@ private:
     int64_t lastStatusUs_ = 0;
     std::string note_;
     bool codeSent_ = false;                  // waiting for the Mac user to click Pair
+    // D4: the display shows on another PC (StreamReceiver::displayElsewhere)
+    uint32_t elsewhereSerial_ = 0;
+    int64_t elsewhereSinceUs_ = 0;
+    static constexpr int64_t kTakeArmUs = 750'000;
 
     // Pointer drawn here (docs/SMOOTHNESS.md, step 1)
     std::mutex pointerMutex_;                // network thread → UI thread

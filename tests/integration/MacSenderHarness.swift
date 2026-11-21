@@ -12,7 +12,15 @@
 // an ID kept in the pairing folder and the name "Loopback Mac" (EXDP_MAC_NAME);
 // nothing is announced on the network. D3: EXDP_INSTANCE=2 listens 10 ports
 // higher ("another Mac"); EXDP_FORGET_PCS=1 forgets every PC first, as the
-// Mac user can.
+// Mac user can. D4: several PCs at once; EXDP_MOVE_BACK=1 clicks "Move back"
+// on the first "the display moved" notice. D5, pairing only when asked for:
+// EXDP_PAIRING=open opens it at the start, =closed keeps it closed, unset does
+// what the app does (open until a PC is paired when none is). The window lasts
+// EXDP_PAIRING_SECONDS (default 120). EXDP_OPEN_PAIRING_FILE: the test creates
+// that file to "click Pair a new PC…" (the harness opens pairing and removes
+// it). EXDP_PAIRING_OPEN_AFTER=<s> clicks it after that many seconds.
+// EXDP_NOT_MY_PC=<name> clicks "Not my PC" 1.5 s after that PC's request
+// appears (its code is written first).
 //
 //   harness <seconds> <code-file> <pairing-dir>
 // =============================================================================
@@ -24,6 +32,7 @@ import CoreMedia
 import Combine
 
 _ = NSApplication.shared   // NSCursor needs AppKit set up
+var pairingFileWatcher: DispatchSourceTimer?   // D5: kept alive for the whole run
 setvbuf(stdout, nil, _IOLBF, 0)   // lines reach the log at once (also if the run is killed)
 
 let args = CommandLine.arguments
@@ -48,6 +57,35 @@ sender.setIdentity(id: identity.id, name: identity.name)
 print("[Harness] this Mac: '\(identity.name)', ID \(identity.idHex.prefix(8))…")
 pairing.onDecision = { id, approved in sender.resolvePairing(deviceId: id, approved: approved) }
 
+// D5: when unknown PCs may pair
+let environment = ProcessInfo.processInfo.environment
+let pairingSeconds = Double(environment["EXDP_PAIRING_SECONDS"] ?? "") ?? PairingWindow.duration
+switch environment["EXDP_PAIRING"] {
+case "open": sender.openPairing(for: pairingSeconds)
+case "closed": break
+default: if pairing.pairedCount == 0 { sender.openPairingUntilPaired() }   // as the app does
+}
+if let file = environment["EXDP_OPEN_PAIRING_FILE"] {
+    let watcher = DispatchSource.makeTimerSource(queue: .main)
+    watcher.schedule(deadline: .now(), repeating: .milliseconds(200))
+    watcher.setEventHandler {
+        guard FileManager.default.fileExists(atPath: file) else { return }
+        print("[Harness] Pair a new PC… (for \(Int(pairingSeconds)) s)")
+        sender.openPairing(for: pairingSeconds)
+        // Removed once pairing is open, so the test knows it may go on
+        sender.probeNetworkQueue { DispatchQueue.main.async { try? FileManager.default.removeItem(atPath: file) } }
+    }
+    watcher.resume()
+    pairingFileWatcher = watcher
+}
+if let after = Double(environment["EXDP_PAIRING_OPEN_AFTER"] ?? "") {
+    DispatchQueue.main.asyncAfter(deadline: .now() + after) {
+        print("[Harness] Pair a new PC… (for \(Int(pairingSeconds)) s)")
+        sender.openPairing(for: pairingSeconds)
+    }
+}
+let notMyPc = environment["EXDP_NOT_MY_PC"]
+
 var cancellables = Set<AnyCancellable>()
 pairing.$request.receive(on: DispatchQueue.main).sink { request in
     guard let request else { return }
@@ -57,11 +95,42 @@ pairing.$request.receive(on: DispatchQueue.main).sink { request in
     } else {
         try? request.verificationCode.write(toFile: codeFile, atomically: true, encoding: .utf8)
         print("[Harness] Pairing request from \(request.deviceName); code written")
+        if request.deviceName == notMyPc {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard pairing.request?.deviceId == request.deviceId else { return }
+                print("[Harness] Not my PC: \(request.deviceName)")
+                pairing.reject()
+            }
+        }
     }
 }.store(in: &cancellables)
 sender.$state.receive(on: DispatchQueue.main).sink { st in
     print("[Harness] state: \(st.displayText)")
     if case .connected = st { governor.reset(); sender.startStreaming() }
+}.store(in: &cancellables)
+// D5: what the Mac's window would show about pairing
+sender.$pairingStatus.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { status in
+    print("[Harness] pairing " + (status.open ? (status.until == nil ? "open until a PC is paired" : "open")
+                                              : "closed (\(status.closed))"))
+}.store(in: &cancellables)
+sender.$unknownAttempt.receive(on: DispatchQueue.main).sink { attempt in
+    guard let attempt else { return }
+    print("[Harness] quiet line: an unknown PC ('\(attempt.name)' at \(attempt.address)) tried to connect "
+          + "(\(attempt.count) time\(attempt.count == 1 ? "" : "s")), no dialog")
+}.store(in: &cancellables)
+// D4: the Mac's notice when the display moves to another PC; EXDP_MOVE_BACK=1
+// clicks its "Move back" once, two seconds later
+var movedBack = false
+sender.$handoff.receive(on: DispatchQueue.main).sink { notice in
+    guard let notice else { return }
+    print("[Harness] notice: the display moved from '\(notice.from)' to '\(notice.to)'"
+          + (notice.canMoveBack ? ", Move back offered" : ""))
+    guard ProcessInfo.processInfo.environment["EXDP_MOVE_BACK"] == "1", !movedBack, notice.canMoveBack else { return }
+    movedBack = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+        print("[Harness] Move back")
+        sender.moveDisplayBack()
+    }
 }.store(in: &cancellables)
 
 var config = EncoderConfig()

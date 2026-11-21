@@ -43,6 +43,34 @@
 #   d3-paired-a2              the real A still connects without a code
 #   d3-forget-b               B forgotten on the PC: A untouched
 #   d3-mac-forgot             A forgot this PC: asked, yes, a new code
+# More than one PC (DEVICES.md D4), each with its own pairings, name and UDP port:
+#   d4-pair-a, d4-pair-b      "PC A" and "PC B" pair with a fresh Mac
+#   d4-handoff                A shows the display; an empty connection, random
+#                             bytes, an unknown PC (a second new one meanwhile is
+#                             told "busy"), 100 half-open connections and
+#                             B must not interrupt it (no gap over 100 ms); B
+#                             waits until Enter; the Mac's Move back; A's Enter;
+#                             A's drops: back within a second
+#   d4-reconnect (not in the default list) A's two kinds of drop, timed; with
+#                             EXDP_MAC_REF=9aedec7 the same against the Mac
+#                             before D4, for comparison:
+#     EXDP_MAC_REF=9aedec7 EXDP_EXPECT_MAC_ID=1 EXDP_MODES="d4-pair-a d4-reconnect" tests/integration/run-loopback.sh 15
+# Pairing only when you ask for it (DEVICES.md D5). Every other run opens
+# pairing at the start (EXDP_PAIRING=open), as if "Pair a new PC…" was clicked.
+#   d5-pairing                a fresh Mac: the first PC pairs without a click;
+#                             then closed: an unknown PC gets no request and
+#                             waits for Enter; "Pair a new PC…" and Enter: it
+#                             pairs; two unknown PCs at once: one request at a
+#                             time, in order ("Not my PC" for the first), the
+#                             second cannot use the first one's code; five
+#                             failed attempts close pairing; so does its time
+# With EXDP_OLD_PC_REF=<commit> (e.g. 67fa29b, version 0.1.0) also:
+#   d4-old-pair               that old receiver pairs with the same Mac
+#   d4-old-busy               while A shows the display, the old receiver is
+#                             turned away ("busy"), retries quietly, never shows
+#   d5-old-closed             pairing closed: that old receiver is turned away
+#                             and retries quietly; "Pair a new PC…" 5 s later:
+#                             it pairs
 # Old versions (DEVICES.md rule 3): EXDP_MAC_REF=<commit> or EXDP_PC_REF=<commit>
 # builds that side from git instead of this tree, e.g. 67fa29b (version 0.1.0):
 #   EXDP_MAC_REF=67fa29b EXDP_MODES="pair paired" tests/integration/run-loopback.sh 15
@@ -58,7 +86,7 @@ ARCH=${2:-x86_64}
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="${EXDP_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/exdp-loopback.XXXXXX")}"
 mkdir -p "$WORK"
-rm -rf "$WORK/src" "$WORK/mac" "$WORK/old-pc" "$WORK/old-mac"   # build copies; pairings and logs stay
+rm -rf "$WORK/src" "$WORK/mac" "$WORK/old-pc" "$WORK/old-mac" "$WORK/old-pc2"   # build copies; pairings and logs stay
 MAC="$ROOT/mac-sender/ExternalDisplay"
 WIN="$ROOT/windows-receiver/src"
 HARNESS_SRC="$ROOT/tests/integration/MacSenderHarness.swift"
@@ -77,7 +105,7 @@ if [ -n "${EXDP_MAC_REF:-}" ]; then
     git -C "$ROOT" archive "$EXDP_MAC_REF" mac-sender/ExternalDisplay tests/integration/MacSenderHarness.swift | tar -x -C "$WORK/old-mac"
     MAC="$WORK/old-mac/mac-sender/ExternalDisplay"
     HARNESS_SRC="$WORK/old-mac/tests/integration/MacSenderHarness.swift"
-    export EXDP_EXPECT_MAC_ID=0   # a Mac from before D2 has no ID
+    export EXDP_EXPECT_MAC_ID=${EXDP_EXPECT_MAC_ID:-0}   # a Mac from before D2 has no ID
     echo "Mac side from $EXDP_MAC_REF"
 fi
 if [ -n "${EXDP_PC_REF:-}" ]; then
@@ -94,7 +122,8 @@ for f in Network/Protocol.swift Network/FrameParity.swift Security/PairingManage
          Security/MacIdentity.swift Input/PointerMonitor.swift Encoder/VideoEncoder.swift Encoder/EncoderConfig.swift \
          Encoder/H264Converter.swift Encoder/DelayRateController.swift Encoder/AdaptiveQuality.swift \
          Encoder/QualityPreset.swift Encoder/FrameRate.swift Performance/HostClock.swift Performance/RollingWindow.swift \
-         Performance/ProcessMetrics.swift App/Log.swift App/AppInstance.swift; do
+         Performance/ProcessMetrics.swift App/Log.swift App/AppInstance.swift Network/ConnectionPolicy.swift \
+         Security/PairingWindow.swift; do
     if [ -f "$MAC/$f" ]; then cp "$MAC/$f" "$WORK/mac/"; fi   # an old version has fewer files
 done
 sed -i '' -e 's/tcpPort: UInt16 = 9876/tcpPort: UInt16 = 19876/' -e 's/udpPort: UInt16 = 9877/udpPort: UInt16 = 19877/' "$WORK/mac/Protocol.swift"
@@ -108,29 +137,45 @@ xcrun swiftc -sdk "$SDK" -swift-version 5 -O -o "$WORK/harness" "$WORK"/mac/*.sw
 # ── Windows side (C++, MinGW) ──
 cp -R "$WIN" "$WORK/src"
 sed -i '' -e 's/TCP_PORT         = 9876/TCP_PORT         = 19876/' -e 's/UDP_PORT         = 9877/UDP_PORT         = 19877/' "$WORK/src/Network/Protocol.h"
-SOURCES=()
-for f in Network/StreamReceiver.cpp Network/HandshakeExtension.cpp Network/FrameAssembler.cpp Network/DelayMonitor.cpp \
-         Security/PairingManager.cpp Security/PairingRecord.cpp Security/PairingStore.cpp Security/PairingPolicy.cpp \
-         Security/Crypto.cpp Security/SecureChannel.cpp \
-         Input/Pointer.cpp Decoder/KeyframeGate.cpp Decoder/H264Sps.cpp Performance/ClockSync.cpp \
-         Performance/PipelineMetrics.cpp App/Log.cpp; do
-    if [ -f "$WORK/src/$f" ]; then SOURCES+=("$WORK/src/$f"); fi
-done
-"$ARCH-w64-mingw32-g++" -std=c++17 -O2 -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
-    -Wno-unknown-pragmas -I"$WORK/src" "$CLIENT_SRC" "${SOURCES[@]}" \
-    -o "$WORK/client.exe" -static -lws2_32 -lbcrypt -lcrypt32
+build_client() {   # <source folder> <client source> <exe>
+    local sources=()
+    for f in Network/StreamReceiver.cpp Network/HandshakeExtension.cpp Network/FrameAssembler.cpp Network/DelayMonitor.cpp \
+             Security/PairingManager.cpp Security/PairingRecord.cpp Security/PairingStore.cpp Security/PairingPolicy.cpp \
+             Security/Crypto.cpp Security/SecureChannel.cpp \
+             Input/Pointer.cpp Decoder/KeyframeGate.cpp Decoder/H264Sps.cpp Performance/ClockSync.cpp \
+             Performance/PipelineMetrics.cpp App/Log.cpp; do
+        if [ -f "$1/$f" ]; then sources+=("$1/$f"); fi   # an old version has fewer files
+    done
+    "$ARCH-w64-mingw32-g++" -std=c++17 -O2 -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
+        -Wno-unknown-pragmas -I"$1" "$2" "${sources[@]}" -o "$3" -static -lws2_32 -lbcrypt -lcrypt32
+}
+build_client "$WORK/src" "$CLIENT_SRC" "$WORK/client.exe"
+# D4: an old receiver beside this one (its own folder and UDP port 19882)
+if [ -n "${EXDP_OLD_PC_REF:-}" ]; then
+    mkdir -p "$WORK/old-pc2" "$WORK/old-pc-run"
+    git -C "$ROOT" archive "$EXDP_OLD_PC_REF" windows-receiver/src tests/integration/ReceiverClient.cpp | tar -x -C "$WORK/old-pc2"
+    sed -i '' -e 's/TCP_PORT         = 9876/TCP_PORT         = 19876/' -e 's/UDP_PORT         = 9877/UDP_PORT         = 19882/' \
+        "$WORK/old-pc2/windows-receiver/src/Network/Protocol.h"
+    build_client "$WORK/old-pc2/windows-receiver/src" "$WORK/old-pc2/tests/integration/ReceiverClient.cpp" "$WORK/old-pc-run/client.exe"
+    echo "Old receiver for d4-old-*: $EXDP_OLD_PC_REF"
+fi
 
 export WINEPREFIX="${WINEPREFIX:-$WORK/wineprefix}" WINEDEBUG=-all
 # A fresh Wine prefix takes up to ~30 s to set up on its first start. Do it now:
 # otherwise the first run's client connects late and the harness ends mid-run.
 wine cmd /c exit >/dev/null 2>&1 || true
-CODEFILE_WIN="Z:$(echo "$WORK/code.txt" | tr / '\\')"
+win() { echo "Z:$(echo "$1" | tr / '\\')"; }   # a Unix path as Wine sees it
+CODEFILE_WIN="$(win "$WORK/code.txt")"
 result=0
 # EXDP_MODES="narrow narrow-tiers" runs only those; logs: <work>/{harness,client,sender}-<n>-<mode>.log
 run=0
 D3_RUNS="d3-pair-a d3-pair-b d3-paired-a d3-paired-b d3-pretend-new d3-pretend-key d3-paired-a2 d3-forget-b d3-mac-forgot"
+D4_RUNS="d4-pair-a d4-pair-b d4-handoff"
+[ -n "${EXDP_OLD_PC_REF:-}" ] && D4_RUNS="$D4_RUNS d4-old-pair d4-old-busy"
+D5_RUNS="d5-pairing"
+[ -n "${EXDP_OLD_PC_REF:-}" ] && D5_RUNS="$D5_RUNS d5-old-closed"
 FRESH_PC=("$WORK/pairings.dat" "$WORK/pairing.dat" "$WORK/device_id.dat")   # D3 file, 0.1.0/D2 file, device ID
-for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS}; do
+for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS}; do
     run=$((run + 1))
     echo; echo "=== Run: $name ==="
     rm -f "$WORK/code.txt"
@@ -141,6 +186,10 @@ for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tie
     macdir="$WORK/pairings"
     PROXY=""
     unset EXDP_INSTANCE EXDP_MAC_NAME EXDP_FORGET_PCS EXDP_EXPECT_MAC_NAME EXDP_EXPECT_RECORDS EXDP_FORGET_NAME
+    unset EXDP_PC_DIR EXDP_PC_NAME EXDP_UDP_PORT EXDP_PC_B_DIR EXDP_PC_C_DIR EXDP_PC_D_DIR EXDP_MOVE_BACK
+    unset EXDP_PAIRING_SECONDS EXDP_OPEN_PAIRING_FILE EXDP_OPEN_PAIRING_FILE_WIN EXDP_NOT_MY_PC EXDP_PAIRING_OPEN_AFTER
+    unset EXDP_PC_X_DIR EXDP_PC_Y_DIR EXDP_PC_Z_DIR EXDP_PC_W_DIR
+    export EXDP_PAIRING=open   # D5: as if "Pair a new PC…" was clicked; the D5 runs say otherwise
     [ "$mode" = wrongcode ] || [ "$mode" = rejected ] && rm -f "${FRESH_PC[@]}"
     [ "$mode" = rejected ] && duration=8
     case "$mode" in tampered-id|stripped|stripped-hello)
@@ -183,6 +232,47 @@ PY
         d3-mac-forgot)
             mode=mac-forgot; export EXDP_FORGET_PCS=1 EXDP_EXPECT_RECORDS=1 ;;
     esac
+    case "$name" in   # D4: one Mac, several PCs, each in its own folder
+        d4-pair-a)
+            rm -rf "$WORK/pairings-d4" "$WORK/pc-a"; mkdir -p "$WORK/pc-a"
+            macdir="$WORK/pairings-d4"; mode=pair
+            export EXDP_PC_DIR="$(win "$WORK/pc-a")" EXDP_PC_NAME="PC A" ;;
+        d4-pair-b)
+            rm -rf "$WORK/pc-b"; mkdir -p "$WORK/pc-b"
+            macdir="$WORK/pairings-d4"; mode=pair
+            export EXDP_PC_DIR="$(win "$WORK/pc-b")" EXDP_PC_NAME="PC B" EXDP_UDP_PORT=19879 ;;
+        d4-handoff)
+            rm -rf "$WORK/pc-c" "$WORK/pc-d"; mkdir -p "$WORK/pc-c" "$WORK/pc-d"
+            macdir="$WORK/pairings-d4"; duration=45
+            export EXDP_PC_DIR="$(win "$WORK/pc-a")" EXDP_PC_B_DIR="$(win "$WORK/pc-b")" \
+                   EXDP_PC_C_DIR="$(win "$WORK/pc-c")" EXDP_PC_D_DIR="$(win "$WORK/pc-d")" EXDP_MOVE_BACK=1 ;;
+        d4-old-pair)
+            rm -f "$WORK"/old-pc-run/*.dat
+            macdir="$WORK/pairings-d4"; mode=pair ;;
+        d4-old-busy)
+            macdir="$WORK/pairings-d4"; duration=20
+            export EXDP_PC_DIR="$(win "$WORK/pc-a")" ;;
+        d4-reconnect)
+            macdir="$WORK/pairings-d4"; mode=d4-reconnect; duration=30
+            export EXDP_PC_DIR="$(win "$WORK/pc-a")" ;;
+    esac
+    case "$name" in   # D5: when unknown PCs may pair
+        d5-pairing)
+            rm -rf "$WORK/pairings-d5" "$WORK"/pc5-*; rm -f "$WORK/open-pairing"
+            for pc in a b x y z w; do mkdir -p "$WORK/pc5-$pc"; done
+            macdir="$WORK/pairings-d5"; duration=75
+            unset EXDP_PAIRING   # the app's own rule: a fresh Mac opens pairing until a PC is paired
+            export EXDP_PAIRING_SECONDS=15 EXDP_OPEN_PAIRING_FILE="$WORK/open-pairing" \
+                   EXDP_OPEN_PAIRING_FILE_WIN="$(win "$WORK/open-pairing")" EXDP_NOT_MY_PC="PC X" \
+                   EXDP_PC_DIR="$(win "$WORK/pc5-a")" EXDP_PC_B_DIR="$(win "$WORK/pc5-b")" \
+                   EXDP_PC_X_DIR="$(win "$WORK/pc5-x")" EXDP_PC_Y_DIR="$(win "$WORK/pc5-y")" \
+                   EXDP_PC_Z_DIR="$(win "$WORK/pc5-z")" EXDP_PC_W_DIR="$(win "$WORK/pc5-w")" ;;
+        d5-old-closed)
+            rm -rf "$WORK/pairings-d5old" "$WORK/old-pc-run5"; mkdir -p "$WORK/old-pc-run5"
+            cp "$WORK/old-pc-run/client.exe" "$WORK/old-pc-run5/"
+            macdir="$WORK/pairings-d5old"; mode=pair; duration=25
+            export EXDP_PAIRING=closed EXDP_PAIRING_OPEN_AFTER=5 ;;
+    esac
     maclog="$WORK/home/Library/Logs/ExternalDisplay/$([ $port -eq 19886 ] && echo sender-2.log || echo sender.log)"
     [ "$mode" = rejected ] && export EXDP_REJECT=1 || unset EXDP_REJECT
     # Started directly (not in a subshell) so that kill reaches the harness itself
@@ -194,9 +284,45 @@ PY
         lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1 && break
         sleep 0.2
     done
-    (cd "$WORK" && wine client.exe "$target" "$duration" "$CODEFILE_WIN" "$mode" > "$WORK/client-$run-$name.log" 2>/dev/null) || result=1
-    grep -E "^\[Client\]|FAIL" "$WORK/client-$run-$name.log"
-    grep -q "PASSED" "$WORK/client-$run-$name.log" || result=1
+    if [ "$name" = d4-old-busy ]; then
+        # PC A shows the display; meanwhile the old receiver (paired in
+        # d4-old-pair) connects: turned away as busy, it must retry quietly
+        (cd "$WORK" && wine client.exe "$target" 14 "$CODEFILE_WIN" d4-steady > "$WORK/client-$run-$name.log" 2>/dev/null) &
+        STEADY=$!
+        sleep 6
+        (cd "$WORK/old-pc-run" && wine client.exe "$target" 7 "$CODEFILE_WIN" paired > "$WORK/client-$run-$name-old.log" 2>&1) || true
+        wait "$STEADY" || result=1
+        grep -E "^\[Client\]|FAIL" "$WORK/client-$run-$name.log"
+        grep -q "PASSED" "$WORK/client-$run-$name.log" || result=1
+        busy=$(grep -c "refused the handshake (reason 5)" "$WORK/client-$run-$name-old.log" || true)
+        if [ "$busy" -ge 2 ] && ! grep -q "START_STREAM" "$WORK/client-$run-$name-old.log"; then
+            echo "[Old PC] turned away as busy $busy times, retried each time, never shown"
+        else
+            echo "  FAIL: the old receiver was not turned away quietly (busy $busy times; see client-$run-$name-old.log)"
+            result=1
+        fi
+    elif [ "$name" = d4-old-pair ]; then
+        (cd "$WORK/old-pc-run" && wine client.exe "$target" "$duration" "$CODEFILE_WIN" "$mode" > "$WORK/client-$run-$name.log" 2>/dev/null) || result=1
+        grep -E "^\[Client\]|FAIL" "$WORK/client-$run-$name.log"
+        grep -q "PASSED" "$WORK/client-$run-$name.log" || result=1
+    elif [ "$name" = d5-old-closed ]; then
+        # Turned away while pairing is closed, it retries quietly; once the Mac
+        # opens pairing (5 s in) it pairs like any 0.1.0 receiver
+        (cd "$WORK/old-pc-run5" && wine client.exe "$target" "$duration" "$CODEFILE_WIN" "$mode" > "$WORK/client-$run-$name.log" 2>&1) || result=1
+        grep -E "^\[Client\]|FAIL" "$WORK/client-$run-$name.log"
+        grep -q "PASSED" "$WORK/client-$run-$name.log" || result=1
+        closed=$(grep -c "refused the handshake (reason 6)" "$WORK/client-$run-$name.log" || true)
+        if [ "$closed" -ge 1 ]; then
+            echo "[Old PC] told 'pairing closed' $closed time(s), retried quietly, paired once pairing was open"
+        else
+            echo "  FAIL: the old receiver was never told 'pairing closed'"
+            result=1
+        fi
+    else
+        (cd "$WORK" && wine client.exe "$target" "$duration" "$CODEFILE_WIN" "$mode" > "$WORK/client-$run-$name.log" 2>/dev/null) || result=1
+        grep -E "^\[Client\]|FAIL" "$WORK/client-$run-$name.log"
+        grep -q "PASSED" "$WORK/client-$run-$name.log" || result=1
+    fi
     if [ -n "$PROXY" ]; then
         grep "^\[Proxy\]" "$WORK/proxy-$run-$mode.log" | sort | uniq -c | sed 's/^ */  /' || true
         kill "$PROXY" 2>/dev/null || true

@@ -144,6 +144,13 @@ void ReceiverApp::handleListInput() {
             if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ && receiver_->pairAgainPending(question)) {
                 receiver_->pairAgain();
                 setNote("");
+            } else if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ && receiver_->pairingClosed()) {
+                receiver_->retryPairing();   // D5: after "Pair a new PC…" on the Mac
+                setNote("");
+            } else if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ &&
+                       elsewhereArmed(PipelineClock::NowUs())) {
+                // D4: the display shows on another PC; this user asks for it
+                if (receiver_->takeDisplay()) setNote("");
             }
             continue;   // otherwise a session: those were for the Mac
         }
@@ -275,6 +282,17 @@ void ReceiverApp::checkSessionEnded() {
     setNote(message);
 }
 
+bool ReceiverApp::elsewhereArmed(int64_t nowUs) {
+    if (!receiver_) return false;
+    const StreamReceiver::DisplayElsewhere where = receiver_->displayElsewhere();
+    if (where.serial != elsewhereSerial_) {
+        elsewhereSerial_ = where.serial;
+        elsewhereSinceUs_ = nowUs;
+        lastStatusUs_ = 0;   // another PC's name, or another state: the card follows at once
+    }
+    return where.where != StreamReceiver::DisplayWhere::Here && nowUs - elsewhereSinceUs_ >= kTakeArmUs;
+}
+
 std::string ReceiverApp::endSession() {
     // The destructor's order: nothing may call into a part that is gone
     if (resolverCancel_) resolverCancel_->store(true);
@@ -328,6 +346,8 @@ std::string ReceiverApp::endSession() {
     spriteShown_ = false;
 
     codeSent_ = false;
+    elsewhereSerial_ = 0;   // the next receiver counts from the start (D4)
+    elsewhereSinceUs_ = 0;
     macName_.clear();
     macAddress_.clear();
     macServiceName_.clear();
@@ -818,6 +838,7 @@ AppPhase ReceiverApp::currentPhase() const {
     }
     StreamReceiver::PairAgainRequest question;
     if (receiver_->pairAgainPending(question)) return AppPhase::PairAgain;
+    if (receiver_->pairingClosed()) return AppPhase::PairingClosed;   // D5: waits for Enter
     switch (receiver_->getState()) {
         case StreamReceiver::State::Connecting:
         case StreamReceiver::State::Reconnecting:
@@ -832,6 +853,8 @@ AppPhase ReceiverApp::currentPhase() const {
         if (codeSent_) return AppPhase::WaitingForApproval;
         return receiver_->isAwaitingCode() ? AppPhase::Pairing : AppPhase::Securing;
     }
+    // D4: connected, while another PC shows the display (the Mac said so)
+    if (receiver_->displayElsewhere().where != StreamReceiver::DisplayWhere::Here) return AppPhase::DisplayElsewhere;
     if (receiver_->getState() == StreamReceiver::State::Streaming && renderer_->HasVideoFrame()) {
         return AppPhase::Streaming;
     }
@@ -844,9 +867,13 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         return;
     }
     AppPhase phase = currentPhase();
+    elsewhereArmed(nowUs);   // D4: a new state or name redraws the card at once
     if (phase != lastPhase_) {
         // A new phase: reset its clock; old notes don't apply to a working stream
-        if (phase == AppPhase::Streaming || phase == AppPhase::WaitingForPicture) note_.clear();
+        if (phase == AppPhase::Streaming || phase == AppPhase::WaitingForPicture ||
+            phase == AppPhase::DisplayElsewhere) {
+            note_.clear();
+        }
         if (phase != AppPhase::WaitingForApproval) codeSent_ = false;   // approved, or the connection dropped
         lastPhase_ = phase;
         phaseSinceUs_ = nowUs;
@@ -855,6 +882,12 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         LOG_DEBUG("Main") << "Phase " << static_cast<int>(phase);
     }
     showStatus_ = phase != AppPhase::Streaming;
+    // D4: the picture went to another PC. No old frame (one still on its way
+    // included) may show when the display comes back, before the new one.
+    if (phase == AppPhase::DisplayElsewhere && renderer_->HasVideoFrame()) {
+        renderer_->ClearVideoFrame();
+        forceRender_ = true;
+    }
     // The list follows every key, click and Mac at once; the other texts
     // change by the second
     const bool live = phase == AppPhase::Choosing;
@@ -880,6 +913,14 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
                         : question.reason == StreamReceiver::PairAgainReason::KeyRefused ? PairAgainWhy::KeyRefused
                                                                                          : PairAgainWhy::MacForgotUs;
         if (!question.macName.empty()) in.macName = question.macName;
+    }
+    in.macBusy = receiver_ && receiver_->macBusy();   // D4: shown while connecting again
+    if (phase == AppPhase::DisplayElsewhere && receiver_) {
+        const StreamReceiver::DisplayElsewhere where = receiver_->displayElsewhere();
+        in.elsewhere = where.where == StreamReceiver::DisplayWhere::MovedTo ? ElsewhereWhy::MovedTo
+                     : where.where == StreamReceiver::DisplayWhere::Free    ? ElsewhereWhy::Free
+                                                                            : ElsewhereWhy::InUse;
+        in.otherPc = where.otherPc;
     }
     if (renderer_->GetMode() != RendererMode::Full) {
         in.rendererNote = std::string("Graphics: ") + RendererModeName(renderer_->GetMode()) +

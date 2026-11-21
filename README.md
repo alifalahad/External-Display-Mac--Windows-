@@ -31,8 +31,12 @@ copy and paste between the two machines.
 - Mouse, keyboard and clipboard (text) forwarding. Windows draws the Mac's pointer itself, so
   the mouse feels local: no video round trip ([docs/SMOOTHNESS.md](docs/SMOOTHNESS.md)).
 - Automatic discovery (Bonjour/mDNS), automatic reconnection and recovery after sleep.
-- **Security:** pairing with a verification code, and every message encrypted
-  (ECDH P-256, AES-256-GCM). Details in [docs/SECURITY.md](docs/SECURITY.md).
+- Several PCs: a PC that shows the display is never pushed out by another connection. A second
+  PC waits and takes the display when you press Enter there; the Mac shows a notice with
+  *Move back*.
+- **Security:** pairing with a verification code, only after you click *Pair a new PC…* on the
+  Mac, and every message encrypted (ECDH P-256, AES-256-GCM). Details in
+  [docs/SECURITY.md](docs/SECURITY.md).
 - Diagnostics overlay (F2) with real measurements: latency per stage, FPS, jitter, losses,
   CPU/GPU. A benchmark mode writes CSV files.
 - Structured logs on both sides.
@@ -98,6 +102,10 @@ by itself after 3 seconds unless you press a key. **F6** comes back to the list 
 
 From then on they connect without asking. The PC remembers every Mac it paired with: switching
 with F6 needs no code. The list says "paired" or "new", and **Delete** forgets a paired Mac.
+
+**Another PC.** Click **Pair a new PC…** in the Mac app first: a new PC may pair for 2 minutes
+after that click (the first PC does not need it). At any other time a stranger's PC gets no
+pairing request on your Mac, only a quiet line saying it tried.
 If a Mac no longer accepts the PC, the PC asks before pairing again; it never forgets a Mac by
 itself.
 
@@ -105,6 +113,10 @@ itself.
 On the Mac, click its name in the bar under the preview ("Name shown on PCs"). On the PC, press
 **F7** ("Name shown on Macs"). Two Macs with the same name are told apart by a short tag, and a
 renamed Mac stays the one used last.
+
+**Several PCs.** While one PC shows the display, another PC that connects waits and says "… is
+showing on ‘Office PC’. Press Enter to move the display here." **Enter** moves the picture. The
+first PC then offers **Enter** to bring it back, and the Mac shows a notice with *Move back*.
 
 Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of this PC ·
 **F11** full screen / window · **F2** diagnostics · **F3** mouse & keyboard to the Mac ·
@@ -119,7 +131,7 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire format, messages, handshake, encryption |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, pairing, encryption, limitations |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | What is measured, benchmarks, results |
-| [DEVICES.md](DEVICES.md) | Next: several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9 (D1–D3 done; next `Start D4`) |
+| [DEVICES.md](DEVICES.md) | Next: several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9 (D1–D5 done; next `Start D6`) |
 | [ROADMAP.md](ROADMAP.md) | After that: steps R1–R23, to give one at a time (`Start R1`) |
 | [docs/SMOOTHNESS.md](docs/SMOOTHNESS.md) | Roadmap to lower latency: the steps, their status, how each is checked |
 | [docs/INSTALL.md](docs/INSTALL.md) | Install and first start for people who only use the app (the .dmg and the .zip) |

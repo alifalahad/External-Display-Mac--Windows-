@@ -48,6 +48,12 @@ for the PC. You don't need Xcode or Visual Studio.
 
 From then on they connect without a code.
 
+**Another PC later:** first click **Pair a new PC…** in the Mac app (in the bar under the
+preview). The Mac then lets a new PC pair for 2 minutes. Without that click, a new PC shows
+"Pairing is closed on …": click **Pair a new PC…** on the Mac, then press **Enter** on the PC.
+The first PC pairs without that click, because a Mac with no PC paired yet allows pairing until
+one is.
+
 ## Using it
 
 - On the PC: **F6** goes back to the list of Macs (to choose another one), **F7** changes the
@@ -58,6 +64,11 @@ From then on they connect without a code.
 - Several Macs: the PC keeps the pairing with each, so switching with **F6** needs no code. In
   the list, **Delete** forgets a paired Mac (it asks first). If a Mac no longer accepts this PC,
   the PC asks "Pair again?": **Enter** for yes, **F6** to choose another Mac.
+- Several PCs: while one PC shows the display, another one connecting does not disturb it. The
+  second PC says "… is showing on ‘…’. Press Enter to move the display here." **Enter** moves
+  it; the first PC then offers **Enter** to bring it back, and the Mac shows a notice with
+  *Move back*. A receiver older than this version cannot wait: it keeps reconnecting until the
+  display is free.
 - On the Mac, **Quality** chooses Battery Saver, Balanced or High. High streams 120 frames a
   second if the PC's screen runs at 120 Hz.
 - The virtual display is arranged like any monitor: System Settings → Displays.

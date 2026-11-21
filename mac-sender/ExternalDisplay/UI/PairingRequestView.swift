@@ -1,9 +1,12 @@
 // =============================================================================
 // PairingRequestView.swift — Approve a new Windows receiver
 // =============================================================================
-// Shows the verification code both sides derived from the handshake. The user
-// types it on Windows; "Pair" unlocks only after Windows confirmed the code,
+// Shows the verification code both sides derived from the handshake, large,
+// with the PC's name and address and what to do (DEVICES.md D5). The user
+// types the code on that PC; "Pair" unlocks only after the PC confirmed it,
 // so a device the user isn't pairing (or someone in the middle) can't get in.
+// "Not my PC" turns the request down (and counts as a failed attempt).
+// Names come from the network: shown verbatim, never as Markdown.
 // =============================================================================
 
 import SwiftUI
@@ -11,39 +14,47 @@ import SwiftUI
 struct PairingRequestView: View {
     let request: PairingRequest
     let onPair: () -> Void
-    let onReject: () -> Void
+    let onNotMine: () -> Void
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(alignment: .center, spacing: 16) {
             Image(systemName: request.windowsConfirmed ? "checkmark.shield.fill" : "key.fill")
-                .font(.title2)
+                .font(.largeTitle)
                 .foregroundStyle(request.windowsConfirmed ? .green : .yellow)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text("“\(request.deviceName)” wants to pair")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "Pair “\(request.deviceName)”?")
                     .font(.headline)
-                Text("from \(request.deviceAddress)")
+                Text(verbatim: "A PC at \(request.deviceAddress) wants to show this Mac's display.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(request.windowsConfirmed
-                     ? "Windows entered the correct code. Pair only if you started this pairing."
-                     : "Type this code on the Windows PC:")
+                     ? "That PC typed the right code. Click Pair if it is your PC."
+                     : "Type this code on that PC, then click Pair here.")
+                    .font(.callout)
+                Text("Did not start this? Click Not my PC.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text(Self.grouped(request.verificationCode))
-                    .font(.system(.title, design: .monospaced, weight: .bold))
-                    .foregroundStyle(request.windowsConfirmed ? .green : .yellow)
-                    .accessibilityLabel("Verification code \(request.verificationCode)")
             }
 
             Spacer()
 
-            Button("Reject", role: .destructive, action: onReject)
-                .buttonStyle(.bordered)
-            Button("Pair", action: onPair)
-                .buttonStyle(.borderedProminent)
-                .disabled(!request.windowsConfirmed)
-                .help(request.windowsConfirmed ? "Trust this receiver" : "Waiting for the code on Windows")
+            Text(Self.grouped(request.verificationCode))
+                .font(.system(size: 40, weight: .bold, design: .monospaced))
+                .foregroundStyle(request.windowsConfirmed ? .green : .primary)
+                .accessibilityLabel("Verification code \(request.verificationCode)")
+                .textSelection(.disabled)
+
+            VStack(spacing: 6) {
+                Button("Pair", action: onPair)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!request.windowsConfirmed)
+                    .help(request.windowsConfirmed ? "Trust this PC" : "Waiting for the code on the PC")
+                Button("Not my PC", role: .destructive, action: onNotMine)
+                    .buttonStyle(.bordered)
+                    .help("Turn this request down")
+            }
+            .frame(minWidth: 96)
         }
         .padding(.vertical, 8)
         .padding(.horizontal, 12)

@@ -85,6 +85,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         // before any connections arrive
         sender.pairingManager = pairingManager
         sender.setIdentity(id: identity.id, name: identity.name)
+        // D5: the first start, no PC paired yet: pairing is open until one is,
+        // so the first pairing stays as simple as before
+        if pairingManager.pairedCount == 0 { sender.openPairingUntilPaired() }
         pairingManager.onDecision = { [weak self] deviceId, approved in
             self?.sender.resolvePairing(deviceId: deviceId, approved: approved)
         }
@@ -105,10 +108,15 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         identityCancellable = identity.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
+        // The connection state and "moved to … — Move back" (D4) at once
+        senderChangeCancellable = sender.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     private var pairingCancellable: AnyCancellable?
     private var identityCancellable: AnyCancellable?
+    private var senderChangeCancellable: AnyCancellable?
 
     /// "Name shown on PCs" (main thread): announced at once, sent from the
     /// next connection on. Empty: the computer's name.

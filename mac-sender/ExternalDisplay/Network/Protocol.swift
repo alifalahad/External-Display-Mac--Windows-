@@ -58,6 +58,8 @@ enum MessageType: UInt8 {
     case receiverCaps   = 0x90   // Win → Mac: what the receiver can do (ReceiverCapsPayload)
     case cursorShape    = 0x91   // Mac → Win: pointer image, when it changes
     case cursorPosition = 0x92   // Mac → Win: pointer moved on the Mac
+    case displayState   = 0x93   // Mac → Win: the display is shown elsewhere / moved / free (D4)
+    case takeDisplay    = 0x94   // Win → Mac: move the display here (D4)
     case disconnect     = 0xFF   // Both: clean shutdown
 
     // Data (UDP)
@@ -253,6 +255,9 @@ enum HandshakeExtension {
 
     /// HELLO features: send the Mac's ID and name
     static let featureMacIdentity: UInt32 = 1 << 0
+    /// HELLO features: this PC can wait authenticated while another shows the
+    /// display, and take it over (DISPLAY_STATE, TAKE_DISPLAY; D4)
+    static let featureDisplayHandoff: UInt32 = 1 << 1
 
     static let macIdSize = 16
     static let maxNameBytes = 63
@@ -431,10 +436,12 @@ struct PairAcceptPayload {
 /// PAIR_REJECT reasons
 enum PairRejectReason: UInt8 {
     case generic          = 0
-    case userRejected     = 1   // Mac user clicked Reject / wrong code
+    case userRejected     = 1   // the Mac user clicked "Not my PC" (D5; before: Reject)
     case unknownDevice    = 2   // stored keys don't match: pair again
     case versionMismatch  = 3   // update both apps
     case badHandshake     = 4   // malformed handshake / commitment mismatch
+    case busy             = 5   // another PC shows the display, or another PC pairs (D4/D5): retry later
+    case pairingClosed    = 6   // an unknown PC outside the pairing time (D5): "Pair a new PC…" on the Mac first
 }
 
 /// PAIR_REJECT payload (Mac → Windows, 4 bytes)
@@ -662,6 +669,34 @@ struct InputEventPayload {
 /// RECEIVER_CAPS payload (Windows → Mac, 8 bytes): flags(4) | refreshHz(4).
 /// Sent once the session is encrypted, and again whenever it changes.
 /// refreshHz: the screen showing the picture (step 7); 0 from older receivers.
+/// DISPLAY_STATE payload (Mac → Windows, 68 bytes, after authentication; D4):
+/// where the display is, for a receiver that does not show it
+struct DisplayStatePayload: Equatable {
+    static let size = 68
+
+    enum State: UInt8 {
+        case inUse   = 1   // shown on another PC (name)
+        case movedTo = 2   // it was here and moved to another PC (name)
+        case free    = 3   // shown on no PC
+    }
+
+    var state: State = .free
+    var otherName = ""
+
+    func serialize() -> Data {
+        var data = Data([state.rawValue, 0, 0, 0])
+        data.append(HelloPayload.fixedField(otherName, size: 64))
+        return data
+    }
+
+    static func deserialize(from data: Data) -> DisplayStatePayload? {
+        guard data.count >= size, let state = State(rawValue: data[data.startIndex]) else { return nil }
+        let base = data.startIndex
+        return DisplayStatePayload(state: state,
+                                   otherName: data.subdata(in: base + 4..<base + 68).nullTerminatedUTF8String())
+    }
+}
+
 struct ReceiverCapsPayload {
     /// The receiver draws the pointer: capture without it, send CURSOR_SHAPE
     /// and CURSOR_POSITION instead

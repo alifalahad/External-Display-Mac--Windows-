@@ -34,8 +34,8 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 | `Capture/` | `ScreenCaptureEngine`: capture, encoder wiring, preview, quality presets, recovery, diagnostics tick |
 | `Display/` | `VirtualDisplayManager`: creates and removes the virtual monitor |
 | `Encoder/` | `VideoEncoder` (VideoToolbox), `H264Converter`, `FrameRate` and `EncoderLoad` (60 or 120 FPS, and whether the encoder keeps up), `DelayRateController` and `BitrateGovernor` (bitrate from the PC's delay reports), `AdaptiveQuality` (loss/RTT tiers), `QualityPreset`, `EncoderConfig` |
-| `Network/` | `Protocol` (wire format, handshake extensions, names), `StreamSender` (listener and Bonjour TXT record, handshake, encryption, video packets), `FrameParity` (parity packets, pacing) |
-| `Security/` | `SecureChannel` (key agreement, AES-GCM), `PairingManager` (pairings, approval), `MacIdentity` (this Mac's ID and chosen name) |
+| `Network/` | `Protocol` (wire format, handshake extensions, names), `StreamSender` (listener and Bonjour TXT record; one handshake, session and heartbeat per connection; the PC that shows the display and moving it; encryption, video packets), `ConnectionPolicy` (who may take the Mac's time, and what a proven PC gets: D4), `FrameParity` (parity packets, pacing) |
+| `Security/` | `SecureChannel` (key agreement, AES-GCM), `PairingManager` (pairings, approval), `PairingWindow` (when an unknown PC may pair, and the queue of new PCs: D5), `MacIdentity` (this Mac's ID and chosen name) |
 | `Input/`, `Clipboard/` | Injecting Windows input with CGEvent; pasteboard sync |
 | `Performance/` | Clock, rolling statistics, process CPU and memory |
 | `App/`, `UI/` | Logging, `AppInstance` (a second copy's folder, port and log); SwiftUI views |
@@ -45,7 +45,7 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 | Folder | Responsibility |
 |---|---|
 | `App/` | `ReceiverApp` (main loop, phases), `MacFinder` and `MacChooser` (the list of Macs), `Options`, `Settings` (`receiver-settings.txt`), `StatusText`, `Window`, `Log`, `CrashHandler` |
-| `Network/` | `Protocol.h`, `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync), `HandshakeExtension` (who the Mac is: records after HELLO and KEY_EXCHANGE, names, IDs), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
+| `Network/` | `Protocol.h`, `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync, where the display is while this PC waits and taking it: D4), `HandshakeExtension` (who the Mac is: records after HELLO and KEY_EXCHANGE, names, IDs), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
 | `Security/` | `Crypto` (CNG wrappers, DPAPI), `SecureChannel` (key schedule, session ciphers), `ReplayWindow`, `PairingManager` (`pairings.dat`: every paired Mac, sealed with DPAPI; the device IDs), `PairingStore` (its records and versioned text, the update from `pairing.dat`), `PairingPolicy` (which key after KEY_EXCHANGE, when to ask), `PairingRecord` (the old one-pairing text) |
 | `Decoder/` | `H264Decoder` (Media Foundation; D3D11 hardware or software) |
 | `Renderer/` | `D3D11Renderer` (swap chain, NV12 shader, status card, overlay, frame statistics) |
@@ -61,7 +61,7 @@ matters more than a complete history.
 |---|---|---|---|
 | Mac | ScreenCaptureKit sample queue | frame arrives, submit to VideoToolbox | SCK `queueDepth` 3 |
 | Mac | VideoToolbox callback | AVCC → Annex B | encoder's own (real-time mode) |
-| Mac | `networkQueue` (serial) | packetize, encrypt, send; control messages; handshake | sends immediately, no app queue |
+| Mac | `networkQueue` (serial) | packetize, encrypt, send; control messages; every connection's handshake; once a second: pings and the deadlines of unproven connections (D4) | sends immediately, no app queue; at most 8 unproven connections |
 | Mac | main | SwiftUI, 1 Hz diagnostics, clipboard poll | — |
 | Windows | UDP thread | receive, authenticate, de-duplicate, reassemble; measure the queuing delay, send RATE_FEEDBACK every 100 ms | incomplete frames dropped 10 frames later |
 | Windows | network thread | TCP control, handshake, reconnection | — |

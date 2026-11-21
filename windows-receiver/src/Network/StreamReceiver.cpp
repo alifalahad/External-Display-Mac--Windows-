@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <ctime>
 #include <exception>
+#include <cstring>
 
 #ifndef EXDP_APP_VERSION
 #define EXDP_APP_VERSION "dev"   // CMake passes the project version
@@ -73,6 +74,9 @@ bool StreamReceiver::connect(const std::string& hostIP, uint16_t port) {
         m_pendingReveal.clear();
     }
     m_pairAgainAnswered.store(false);
+    m_macBusy.store(false);
+    m_pairingClosed.store(false);
+    m_pairingRetry.store(false);
 
     m_running.store(true);
     m_state.store(State::Connecting);
@@ -159,6 +163,7 @@ void StreamReceiver::runConnectionLoop(std::string host) {
         }
         m_clockSync.reset();   // the Mac's clock may differ after a reconnect (sleep, restart)
         m_pinWantedFor.store(0);
+        setDisplayElsewhere(DisplayWhere::Here, {});   // D4: a new connection says it again
         m_lastRxTime = Clock::now();
 
         // Step 2: Bind UDP socket
@@ -168,7 +173,7 @@ void StreamReceiver::runConnectionLoop(std::string host) {
             waitBeforeReconnect();
             continue;
         }
-        LOG_INFO("Net") << "UDP bound on port " << exdp::UDP_PORT;
+        LOG_INFO("Net") << "UDP bound on port " << m_udpPort;
 
         // Step 3: HELLO starts the handshake (protocol v2)
         sendHello();
@@ -256,6 +261,9 @@ void StreamReceiver::runConnectionLoop(std::string host) {
                 case exdp::MessageType::CursorPosition:
                     if (m_cursorPositionCallback) m_cursorPositionCallback(payload.data(), payload.size());
                     break;
+                case exdp::MessageType::DisplayState:   // encrypted: only after authentication
+                    handleDisplayState(payload);
+                    break;
                 case exdp::MessageType::KeyExchange:
                     keepConnection = handleKeyExchange(payload);
                     break;
@@ -291,6 +299,7 @@ void StreamReceiver::runConnectionLoop(std::string host) {
 
         if (!m_running.load() || !m_autoReconnect.load()) break;
         if (waitForPairAgainAnswer()) continue;   // D3: the user agreed, at once
+        if (waitForPairingRetry()) continue;      // D5: Enter after "pairing closed", at once
         if (!m_running.load()) break;
         waitBeforeReconnect();
     }
@@ -303,6 +312,14 @@ void StreamReceiver::waitBeforeReconnect() {
     m_state.store(State::Reconnecting);
     if (m_skipBackoff.exchange(false)) {
         LOG_INFO("Net") << "Reconnecting now";
+        return;
+    }
+    if (m_retrySoon.exchange(false)) {
+        // D5: waiting in the Mac's pairing queue: back within its patience (12 s)
+        for (int waited = 0; waited < 2000 && m_running.load(); waited += 100) {
+            if (m_skipBackoff.exchange(false)) break;
+            Sleep(100);
+        }
         return;
     }
 
@@ -502,7 +519,7 @@ bool StreamReceiver::udpBind() {
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(exdp::UDP_PORT);
+    addr.sin_port = htons(m_udpPort);
     addr.sin_addr.s_addr = INADDR_ANY;
 
     if (bind(s, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
@@ -737,6 +754,7 @@ void StreamReceiver::handleStartStream(const std::vector<uint8_t>& payload) {
     m_delayReset.store(true);        // the Mac's packet timestamps restart at 0
     m_pingBurst.store(true);         // a few quick pings so latency is known within ~1 s
     m_reconnectAttempts = 0;  // fully recovered — reset backoff
+    setDisplayElsewhere(DisplayWhere::Here, {});   // D4: shown here now
     m_state.store(State::Streaming);
 
     if (m_streamInfoCallback) {
@@ -747,6 +765,61 @@ void StreamReceiver::handleStartStream(const std::vector<uint8_t>& payload) {
 void StreamReceiver::handleStopStream() {
     LOG_INFO("Net") << "STOP_STREAM received";
     m_state.store(State::Connected);
+}
+
+// ── More than one PC (DEVICES.md D4) ────────────────────────────────────────
+
+void StreamReceiver::handleDisplayState(const std::vector<uint8_t>& payload) {
+    if (payload.size() < sizeof(exdp::DisplayStatePayload)) {
+        LOG_WARN("Net") << "Ignoring a short DISPLAY_STATE";
+        return;
+    }
+    exdp::DisplayStatePayload state;
+    memcpy(&state, payload.data(), sizeof(state));
+    const std::string other = exdp::SanitizeName(
+        std::string(state.otherName, strnlen(state.otherName, sizeof(state.otherName))));
+    switch (state.state) {
+        case exdp::DISPLAY_IN_USE:
+            LOG_INFO("Net") << "The display is shown on '" << other << "': Enter moves it here";
+            setDisplayElsewhere(DisplayWhere::InUse, other);
+            break;
+        case exdp::DISPLAY_MOVED_TO:
+            LOG_INFO("Net") << "The display moved to '" << other << "': Enter brings it back";
+            setDisplayElsewhere(DisplayWhere::MovedTo, other);
+            break;
+        case exdp::DISPLAY_FREE:
+            LOG_INFO("Net") << "The PC that showed the display has gone: Enter shows it here";
+            setDisplayElsewhere(DisplayWhere::Free, {});
+            break;
+        default:
+            LOG_WARN("Net") << "Ignoring DISPLAY_STATE " << int(state.state);
+            return;
+    }
+    // Not shown here (the Mac sent STOP_STREAM first when it moved away)
+    State expected = State::Streaming;
+    m_state.compare_exchange_strong(expected, State::Connected);
+}
+
+void StreamReceiver::setDisplayElsewhere(DisplayWhere where, const std::string& otherPc) {
+    std::lock_guard<std::mutex> lock(m_displayMutex);
+    if (m_displayElsewhere.where == where && m_displayElsewhere.otherPc == otherPc) return;
+    m_displayElsewhere.where = where;
+    m_displayElsewhere.otherPc = otherPc;
+    m_displayElsewhere.serial++;
+}
+
+StreamReceiver::DisplayElsewhere StreamReceiver::displayElsewhere() const {
+    std::lock_guard<std::mutex> lock(m_displayMutex);
+    return m_displayElsewhere;
+}
+
+bool StreamReceiver::takeDisplay() {
+    DisplayElsewhere now = displayElsewhere();
+    if (now.where == DisplayWhere::Here || !isSecure()) return false;
+    LOG_INFO("Net") << "Moving the display here"
+                    << (now.otherPc.empty() ? std::string() : " from '" + now.otherPc + "'") << " (Enter)";
+    tcpSendMessage(exdp::MessageType::TakeDisplay, nullptr, 0);
+    return true;
 }
 
 // ── Video Frame Handlers ────────────────────────────────────────────────────
@@ -1052,6 +1125,21 @@ bool StreamReceiver::waitForPairAgainAnswer() {
     return answered && m_running.load();
 }
 
+bool StreamReceiver::waitForPairingRetry() {
+    if (!m_pairingClosed.load()) return false;
+    m_state.store(State::Reconnecting);
+    while (m_running.load() && !m_pairingRetry.load()) Sleep(100);
+    m_pairingRetry.store(false);
+    m_pairingClosed.store(false);
+    return m_running.load();
+}
+
+void StreamReceiver::retryPairing() {
+    if (!m_pairingClosed.load()) return;
+    LOG_INFO("Pairing") << "Trying again (Enter)";
+    m_pairingRetry.store(true);
+}
+
 exdp::MacIdentity StreamReceiver::macIdentity() const {
     std::lock_guard<std::mutex> lock(m_handshakeMutex);
     return m_macIdentity;
@@ -1072,7 +1160,7 @@ void StreamReceiver::sendHello() {
     }
     const std::string name = exdp::SanitizeName(chosen.empty() ? DefaultReceiverName() : chosen);
     memcpy(hello.receiverName, name.data(), (std::min)(name.size(), sizeof(hello.receiverName) - 1));
-    hello.udpPort = exdp::UDP_PORT;
+    hello.udpPort = m_udpPort;
     // D3: the device ID this Mac knows this PC by (PairingStore)
     std::string deviceId;
     {
@@ -1100,7 +1188,8 @@ void StreamReceiver::sendHello() {
     // first 162 bytes and hashes only those (handleKeyExchange).
     exdp::HelloExtension extension;
     extension.appVersion = EXDP_APP_VERSION;
-    extension.features = exdp::FEATURE_MAC_IDENTITY;
+    // D4: this PC waits, connected, while another shows the display
+    extension.features = exdp::FEATURE_MAC_IDENTITY | exdp::FEATURE_DISPLAY_HANDOFF;
     const std::vector<uint8_t> records = exdp::EncodeHelloExtension(extension);
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&hello);
     crypto::Bytes message(bytes, bytes + sizeof(hello));
@@ -1121,6 +1210,7 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
     if (payload.size() < sizeof(exdp::KeyExchangePayload)) return false;
     exdp::KeyExchangePayload kx;
     memcpy(&kx, payload.data(), sizeof(kx));
+    m_macBusy.store(false);   // D4: the Mac goes on with this PC (it says "busy" only before this)
 
     // D2: who the Mac says it is, and which bytes both sides hash. A Mac that
     // reads extensions sets the flag even when it sends none, so it cannot be
@@ -1297,6 +1387,7 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
     exdp::PairAcceptPayload accept;
     memcpy(&accept, payload.data(), sizeof(accept));
     m_pinWantedFor.store(0);
+    m_macBusy.store(false);
 
     std::unique_ptr<SessionKeys> keys;
     {
@@ -1402,6 +1493,22 @@ bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {
             LOG_ERROR("Pairing") << "The Mac app uses a different protocol version — update both apps";
             setUserMessage("The Mac app and this receiver are different versions.\nUpdate both apps.");
             m_versionMismatch = true;
+            break;
+        case exdp::REJECT_BUSY:
+            // D4: another PC is pairing with the Mac (decided at HELLO, so no
+            // code was asked). Not an error: try again after the usual pause,
+            // as an older PC does quietly.
+            LOG_INFO("Pairing") << "The Mac is busy pairing with another PC — trying again in 2 s";
+            m_macBusy.store(true);   // the card says so while this PC connects again
+            m_retrySoon.store(true);
+            break;
+        case exdp::REJECT_PAIRING_CLOSED:
+            // D5: this Mac does not know this PC, and nobody opened pairing on
+            // it. Retrying would only show "unknown PC" lines there: wait for
+            // the user (Enter, after "Pair a new PC…" on the Mac).
+            LOG_INFO("Pairing") << "Pairing is closed on the Mac — click \"Pair a new PC\" there, then press Enter here";
+            m_macBusy.store(false);
+            m_pairingClosed.store(true);
             break;
         default:
             LOG_WARN("Pairing") << "The Mac refused the handshake (reason " << int(reason) << ")";

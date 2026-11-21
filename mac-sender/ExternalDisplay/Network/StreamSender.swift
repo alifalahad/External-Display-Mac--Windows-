@@ -1,7 +1,7 @@
 // =============================================================================
 // StreamSender.swift — Network sender for Mac → Windows streaming
 // =============================================================================
-// Manages TCP control channel, UDP data channel, and Bonjour service.
+// Manages the TCP connections, the UDP video channel and the Bonjour service.
 //
 // Connection flow (protocol v2):
 //   1. Start listening (TCP + Bonjour)
@@ -10,6 +10,12 @@
 //      approves after Windows entered the verification code)
 //   4. Everything after PAIR_ACCEPT is AES-GCM encrypted: START_STREAM,
 //      video over UDP (fragmented if needed), input, clipboard, statistics
+//
+// Several connections at once (DEVICES.md D4): every connection is a Peer
+// with its own handshake, session and heartbeat. One authenticated PC is the
+// active one: it gets the video, and only its input, clipboard and feedback
+// are taken. ConnectionPolicy decides who may wait and who is turned away;
+// a connection that has not proven who it is never touches the active one.
 //
 // Uses Apple's Network.framework (NWConnection/NWListener).
 // =============================================================================
@@ -20,7 +26,7 @@ import Combine
 import QuartzCore
 import CryptoKit
 
-/// Connection state machine
+/// Connection state machine (the active PC's)
 enum SenderState: Equatable {
     case idle
     case listening
@@ -62,11 +68,92 @@ struct NetworkStats {
     var receiverLossPercent: Double = 0
 }
 
+/// The display moved from one PC to another (D4): the Mac shows a short notice
+struct HandoffNotice: Equatable {
+    let from: String
+    let to: String
+    let canMoveBack: Bool     // the PC it came from still waits, connected
+    let id: Int
+}
+
+/// Pairing new PCs, as the Mac app shows it (DEVICES.md D5)
+struct PairingStatus: Equatable {
+    var open = false
+    var until: Date?                          // open: when it closes; nil = until a PC is paired
+    var closed: PairingWindow.Closed = .never // why it closed last
+    var closedAt: Date?
+}
+
+/// An unknown PC tried to connect while pairing was closed (D5): a quiet line, no dialog
+struct UnknownAttempt: Equatable {
+    let name: String
+    let address: String
+    var at: Date
+    var count: Int
+}
+
+/// A handshake in progress, until it is accepted
+fileprivate struct Handshake {
+    var hello: HelloPayload
+    var helloBytes: Data              // exactly as received, extension included: part of the transcript
+    var mode: HandshakeMode
+    var ephemeral: P256.KeyAgreement.PrivateKey
+    var keyExchangeBytes: Data
+    var keys: SessionKeys? = nil      // after KEY_REVEAL
+    var windowsConfirmed = false      // new pairing: Windows entered the code
+}
+
+/// One TCP connection from a receiver, from its first byte until it closes
+/// (networkQueue only)
+fileprivate final class Peer {
+    let id: Int
+    let connection: NWConnection
+    let host: NWEndpoint.Host?
+    let address: String                // for the limits and the pairing request
+    let openedAt: Double
+    var sawHello = false
+    var handshake: Handshake?
+    var session: SecureSession?        // after PAIR_ACCEPT: everything is encrypted
+    var name = "Receiver"
+    var deviceId = ""
+    var canWait = false                // HELLO feature: display handoff (D4)
+    var udpPort: UInt16 = ProtocolConstants.udpPort
+    var sequence: UInt32 = 0           // control messages sent to it
+    var lastHeard: Double
+    var lastPing: Double = 0
+    var caps: ReceiverCapsPayload?     // its last RECEIVER_CAPS
+    var rejected = false               // PAIR_REJECT sent: nothing more is read from it
+
+    var authenticated: Bool { session != nil }
+    /// A new pairing whose code is shown on the Mac: the user takes time
+    var waitingForUser: Bool { handshake?.mode == .newPairing && handshake?.keys != nil }
+
+    init(id: Int, connection: NWConnection, now: Double) {
+        self.id = id
+        self.connection = connection
+        if case .hostPort(let host, _) = connection.endpoint {
+            self.host = host
+            address = "\(host)"
+        } else {
+            host = nil
+            address = "\(connection.endpoint)"
+        }
+        openedAt = now
+        lastHeard = now
+    }
+}
+
 final class StreamSender: ObservableObject {
 
-    // ── Published state ─────────────────────────────────────────────────────
+    // ── Published state (main thread) ───────────────────────────────────────
 
     @Published var state: SenderState = .idle
+    /// The display just moved to another PC (D4); nil after a while
+    @Published private(set) var handoff: HandoffNotice?
+    /// Whether unknown PCs may pair now (D5)
+    @Published private(set) var pairingStatus = PairingStatus()
+    /// The last unknown PC that tried to connect while pairing was closed (D5)
+    @Published private(set) var unknownAttempt: UnknownAttempt?
 
     /// Counters are updated per packet on the network queue and read by the UI
     /// through statsSnapshot() — never published per packet (that was ~3,600
@@ -76,23 +163,36 @@ final class StreamSender: ObservableObject {
     private var sendLatencies = RollingWindow(capacity: 120)
     private let countersLock = NSLock()
 
-    // ── Network objects ─────────────────────────────────────────────────────
+    // ── Network objects (networkQueue) ──────────────────────────────────────
 
     private var tcpListener: NWListener?
-    private var tcpConnection: NWConnection?
-    private var udpConnection: NWConnection?
+    private var udpConnection: NWConnection?       // to the active PC while streaming
 
     private let networkQueue = DispatchQueue(
         label: "com.externaldisplay.network",
         qos: .userInteractive
     )
 
-    // ── Heartbeat (Phase 15) ────────────────────────────────────────────────
+    // ── Connections (D4; networkQueue) ──────────────────────────────────────
 
-    private var heartbeatTimer: DispatchSourceTimer?
-    private var lastPongReceived: Double = 0
+    private var peers: [Int: Peer] = [:]
+    private var nextPeerId = 1
+    private var activeId: Int?                     // the PC that shows the display
+    private var active: Peer? { activeId.flatMap { peers[$0] } }
+    private var pairingPeerId: Int?                // the one new PC pairing: from its HELLO (its request shows after KEY_REVEAL)
+    private var pairingWindow = PairingWindow()    // D5: unknown PCs pair only while it is open
+    private var pairingQueue = PairingQueue()      // D5: and one at a time, in order of arrival
+    private var pairingClosedAt: Date?
+    private var pairingOpenUntil: Date?            // for the UI's countdown, fixed when it opens
+    private var policy = ConnectionPolicy()
+    private var lastHandoff: (fromPeer: Int, notice: HandoffNotice)?
+    private var nextNoticeId = 1
+
+    // ── Heartbeat (Phase 15) and deadlines (D4) ─────────────────────────────
+
+    private var housekeepingTimer: DispatchSourceTimer?
     private let heartbeatInterval: TimeInterval = 5.0   // Send Ping every 5s
-    private let heartbeatTimeout: TimeInterval = 15.0    // Dead if no Pong in 15s
+    private let heartbeatTimeout: TimeInterval = 15.0    // Dead if nothing heard in 15s
 
     /// Called when the receiver needs a keyframe (stream start, packet loss,
     /// decoder reset). Invoked on the network queue.
@@ -101,12 +201,11 @@ final class StreamSender: ObservableObject {
     /// Largest control payload accepted (clipboard text is the biggest, ≤ 1 MB).
     /// Anything larger means a corrupted or hostile stream.
     private let maxControlPayload = 4 * 1024 * 1024
+    /// Before authentication only the handshake: a few hundred bytes (D4)
+    private let maxHandshakePayload = 4096
 
-    // ── Stream state ────────────────────────────────────────────────────────
+    // ── Stream state (the active PC's; networkQueue) ────────────────────────
 
-    private var remoteHost: NWEndpoint.Host?
-    private var remoteUDPPort: UInt16 = ProtocolConstants.udpPort
-    private var sequenceNumber: UInt32 = 0          // TCP control messages
     private var udpPacketSequence: UInt32 = 0       // UDP video packets — gaps = loss
     private var frameSequenceNumber: UInt32 = 0
     private var streamStartTime: Double = 0
@@ -126,9 +225,8 @@ final class StreamSender: ObservableObject {
     /// Called when clipboard data is received from the Windows receiver
     var onClipboardData: ((Data) -> Void)?
 
-    /// Called when the receiver announces what it can do (RECEIVER_CAPS: flags
-    /// and its screen's refresh rate, after authentication). Invoked on the
-    /// network queue.
+    /// Called when the active receiver announces what it can do
+    /// (RECEIVER_CAPS: flags and its screen's refresh rate). Network queue.
     var onReceiverCaps: ((ReceiverCapsPayload) -> Void)?
 
     /// Queuing delay and received rate, every 100 ms (step 6). Network queue.
@@ -144,29 +242,8 @@ final class StreamSender: ObservableObject {
     private var macId: Data? = nil
     private var macName = DeviceName.sanitized(Host.current().localizedName ?? "Mac")
 
-    // ── Security (protocol v2, networkQueue only) ───────────────────────────
-
-    /// Handshake of the current connection, until it is accepted
-    private struct Handshake {
-        var hello: HelloPayload
-        var helloBytes: Data              // exactly as received, extension included: part of the transcript
-        var peerAddress: String           // shown with the pairing request
-        var mode: HandshakeMode
-        var ephemeral: P256.KeyAgreement.PrivateKey
-        var keyExchangeBytes: Data
-        var keys: SessionKeys? = nil      // after KEY_REVEAL
-        var windowsConfirmed = false      // new pairing: Windows entered the code
-    }
-    private var handshake: Handshake?
-
-    /// Encryption keys and counters; set when PAIR_ACCEPT is sent.
-    /// Nothing except the handshake is accepted or sent before this.
-    private var session: SecureSession?
-    private var isAuthenticated: Bool { session != nil }
-    private var peerName = "Receiver"
-
     // ── Loss repair and pacing (docs/SMOOTHNESS.md, step 5; networkQueue) ──
-    /// Asked for by the receiver in RECEIVER_CAPS, per connection
+    /// Asked for by the active receiver in RECEIVER_CAPS
     private var sendParity = false
     private var pacePackets = false
     private let pacer = PacketPacer()
@@ -231,45 +308,29 @@ final class StreamSender: ObservableObject {
                 switch state {
                 case .ready:
                     Log.info(.net, "TCP listener ready on port \(AppInstance.tcpPort)")
-                    DispatchQueue.main.async {
-                        self?.state = .listening
-                    }
+                    self?.publishIdleState()
                 case .failed(let error):
                     Log.error(.net, "Listener failed: \(error)")
-                    DispatchQueue.main.async {
-                        self?.state = .error("Listener: \(error.localizedDescription)")
-                    }
+                    self?.publishState(.error("Listener: \(error.localizedDescription)"))
                     self?.scheduleListenerRestart()
                 default:
                     break
                 }
             }
 
+            // D4: a new connection never drops the PC that shows the display;
+            // ConnectionPolicy decides once it has proven who it is
             listener.newConnectionHandler = { [weak self] connection in
                 guard let self = self else { connection.cancel(); return }
-
-                // Phase 15: If a client is already connected, check if it's still alive.
-                // If the old connection is stale (e.g. Wi-Fi dropout), drop it and accept the new one.
-                if self.tcpConnection != nil {
-                    Log.warning(.net, "New connection while already connected — dropping old connection for reconnect")
-                    self.stopHeartbeat()
-                    self.stopStreaming()
-                    self.tcpConnection?.cancel()
-                    self.tcpConnection = nil
-                    self.udpConnection?.cancel()
-                    self.udpConnection = nil
-                    self.remoteHost = nil
-                }
-                self.handleNewTCPConnection(connection)
+                self.admit(connection)
             }
 
             listener.start(queue: networkQueue)
             tcpListener = listener
+            startHousekeeping()
 
         } catch {
-            DispatchQueue.main.async { [weak self] in
-                self?.state = .error("Listen failed: \(error.localizedDescription)")
-            }
+            publishState(.error("Listen failed: \(error.localizedDescription)"))
             scheduleListenerRestart()
         }
     }
@@ -294,31 +355,18 @@ final class StreamSender: ObservableObject {
         return prefix + DeviceName.sanitized(name, maxBytes: 63 - prefix.utf8.count)
     }
 
-    /// Stop streaming and disconnect client, but keep listener alive for reconnects.
-    /// Runs on the network queue: the session's nonce counters live there.
+    /// Stop streaming and disconnect every receiver, but keep the listener for reconnects.
+    /// Runs on the network queue: the sessions' nonce counters live there.
     func stop() {
         networkQueue.sync { self.stopOnNetworkQueue() }
     }
 
     private func stopOnNetworkQueue() {
-        stopStreaming()
-        tcpConnection?.cancel()
-        tcpConnection = nil
-        udpConnection?.cancel()
-        udpConnection = nil
-        remoteHost = nil
-        resetAuthentication()
-        sequenceNumber = 0
+        stopStreamingOnNetworkQueue()
+        for peer in Array(peers.values) { closeQuietly(peer) }
+        activeId = nil
         frameSequenceNumber = 0
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            // Go back to listening if listener is still active
-            if self.tcpListener != nil {
-                self.state = .listening
-            } else {
-                self.state = .idle
-            }
-        }
+        publishState(tcpListener != nil ? .listening : .idle)
         resetCounters()
     }
 
@@ -329,124 +377,172 @@ final class StreamSender: ObservableObject {
 
     private func shutdownOnNetworkQueue() {
         listenerWanted = false
-        stopStreaming()
-        tcpConnection?.cancel()
-        tcpConnection = nil
-        udpConnection?.cancel()
-        udpConnection = nil
-        remoteHost = nil
+        stopStreamingOnNetworkQueue()
+        for peer in Array(peers.values) { closeQuietly(peer) }
+        activeId = nil
         tcpListener?.cancel()
         tcpListener = nil
-        sequenceNumber = 0
+        housekeepingTimer?.cancel()
+        housekeepingTimer = nil
         frameSequenceNumber = 0
-        DispatchQueue.main.async { [weak self] in
-            self?.state = .idle
-        }
+        publishState(.idle)
         resetCounters()
     }
 
-    // ── TCP Connection Handling ─────────────────────────────────────────────
-
-    private func handleNewTCPConnection(_ connection: NWConnection) {
-        Log.info(.net, "New TCP connection from \(connection.endpoint)")
-        tcpConnection = connection
-        resetAuthentication()
-
-        // Extract remote host for UDP
-        if case .hostPort(let host, _) = connection.endpoint {
-            remoteHost = host
+    /// The app's state follows the active PC; with none, a handshake in progress.
+    /// Network queue: published in order, and only when it changes.
+    private func publishState(_ newState: SenderState) {
+        guard newState != publishedState else { return }
+        publishedState = newState
+        DispatchQueue.main.async { [weak self] in
+            self?.state = newState
         }
+    }
 
-        connection.stateUpdateHandler = { [weak self] state in
+    private var publishedState: SenderState = .idle
+
+    private func publishIdleState() {
+        guard activeId == nil else { return }
+        if let pairing = peers.values.first(where: { $0.sawHello && !$0.authenticated }) {
+            publishState(.pairing(pairing.name))
+        } else {
+            publishState(tcpListener != nil ? .listening : .idle)
+        }
+    }
+
+    // ── Connections (D4) ────────────────────────────────────────────────────
+
+    private func admit(_ connection: NWConnection) {
+        let now = CACurrentMediaTime()
+        let peer = Peer(id: nextPeerId, connection: connection, now: now)
+        nextPeerId += 1
+        let pending = peers.values.filter { !$0.authenticated }.map {
+            ConnectionPolicy.Pending(id: $0.id, address: $0.address, openedAt: $0.openedAt, sawHello: $0.sawHello)
+        }
+        switch policy.admit(address: peer.address, now: now, pending: pending) {
+        case .accept:
+            break
+        case .acceptEvicting(let id):
+            if let silent = peers[id] { close(silent, "made room: it sent nothing") }
+        case .refuse(let why):
+            Log.every(5, key: "refused-\(peer.address)", .warning, .net, "Refused a connection from \(peer.address): \(why)")
+            connection.cancel()
+            return
+        }
+        Log.info(.net, "New TCP connection #\(peer.id) from \(connection.endpoint)")
+        peers[peer.id] = peer
+        connection.stateUpdateHandler = { [weak self, weak peer] state in
+            guard let self, let peer else { return }
             switch state {
             case .ready:
-                Log.info(.net, "TCP connection ready")
-                self?.lastPongReceived = CACurrentMediaTime()
-                self?.startHeartbeat()
-                self?.receiveTCPMessages()
+                Log.debug(.net, "TCP connection #\(peer.id) ready")
+                self.receiveTCPMessages(from: peer)
             case .failed(let error):
-                Log.error(.net, "TCP connection failed: \(error)")
-                self?.stopHeartbeat()
-                self?.handleDisconnect(for: connection)
-            case .cancelled:
-                Log.debug(.net, "TCP connection cancelled")
-                self?.stopHeartbeat()
-                break
+                Log.error(.net, "TCP connection #\(peer.id) failed: \(error)")
+                self.close(peer, "connection failed")
             default:
                 break
             }
         }
-
         connection.start(queue: networkQueue)
     }
 
-    private func receiveTCPMessages() {
-        guard let connection = tcpConnection else { return }
+    /// Ends a connection. failure: a handshake that went wrong (counts against its address).
+    private func close(_ peer: Peer, _ reason: String, failure: Bool = false) {
+        guard peers[peer.id] === peer else { return }
+        let wasActive = activeId == peer.id
+        closeQuietly(peer)
+        if failure { policy.recordFailure(address: peer.address, now: CACurrentMediaTime()) }
+        if peer.authenticated || peer.sawHello {
+            Log.info(.net, "Connection #\(peer.id) ('\(peer.name)') closed: \(reason)")
+        } else {
+            Log.debug(.net, "Connection #\(peer.id) from \(peer.address) closed: \(reason)")
+        }
+        guard wasActive else {
+            publishIdleState()
+            return
+        }
+        // The PC that showed the display is gone: the others may take it
+        stopStreamingOnNetworkQueue(sendStop: false)
+        activeId = nil
+        frameSequenceNumber = 0
+        for other in peers.values where other.authenticated && other.canWait {
+            send(other, .displayState, DisplayStatePayload(state: .free).serialize())
+        }
+        Log.info(.net, "Client disconnected — waiting for reconnection...")
+        publishIdleState()
+    }
 
+    /// Ends a connection without consequences for the others
+    private func closeQuietly(_ peer: Peer) {
+        peers.removeValue(forKey: peer.id)
+        peer.connection.cancel()
+        dropHandoff(ifFrom: peer)
+        if pairingPeerId == peer.id { pairingAttemptFailed(by: peer) }
+        if activeId == peer.id {
+            stopStreamingOnNetworkQueue(sendStop: false)
+            activeId = nil
+        }
+    }
+
+    private func receiveTCPMessages(from peer: Peer) {
         // Step 1: Read exactly the 28-byte header
-        connection.receive(
+        peer.connection.receive(
             minimumIncompleteLength: ProtocolConstants.headerSize,
             maximumLength: ProtocolConstants.headerSize
-        ) { [weak self] headerData, _, isComplete, error in
-            guard let self = self else { return }
+        ) { [weak self, weak peer] headerData, _, isComplete, error in
+            guard let self, let peer, self.peers[peer.id] === peer else { return }
 
             if let error = error {
-                Log.error(.net, "TCP receive error: \(error)")
-                self.handleDisconnect(for: connection)
+                self.close(peer, "receive error: \(error)")
                 return
             }
-
             if isComplete {
-                Log.info(.net, "TCP connection closed by peer")
-                self.handleDisconnect(for: connection)
+                self.close(peer, "closed by the receiver")
                 return
             }
-
             guard let headerData = headerData, headerData.count >= ProtocolConstants.headerSize,
                   let header = ProtocolHeader.deserialize(from: headerData) else {
-                // Continue receiving if we didn't get a full header
-                self.receiveTCPMessages()
+                // Not our protocol: whatever follows cannot be read either
+                self.close(peer, "not a protocol message", failure: !peer.authenticated)
                 return
             }
 
             let payloadLen = Int(header.payloadLength)
-            guard payloadLen <= self.maxControlPayload else {
-                Log.warning(.net, "Control payload too large (\(payloadLen) bytes) — dropping connection")
-                self.handleDisconnect(for: connection)
+            let limit = peer.authenticated ? self.maxControlPayload : self.maxHandshakePayload
+            guard payloadLen <= limit else {
+                Log.warning(.net, "Payload too large (\(payloadLen) bytes) from #\(peer.id) — dropping connection")
+                self.close(peer, "payload too large", failure: !peer.authenticated)
                 return
             }
 
             if payloadLen == 0 {
                 // No payload — dispatch immediately
-                self.processMessage(header: header, rawHeader: headerData, payload: Data(),
-                                    connection: connection)
-                self.receiveTCPMessages()
+                self.processMessage(header: header, rawHeader: headerData, payload: Data(), from: peer)
+                if self.peers[peer.id] === peer { self.receiveTCPMessages(from: peer) }
             } else {
                 // Step 2: Read exactly payloadLength bytes
-                self.readTCPPayload(connection: connection, header: header, rawHeader: headerData,
-                                     remaining: payloadLen, accumulated: Data())
+                self.readTCPPayload(from: peer, header: header, rawHeader: headerData,
+                                    remaining: payloadLen, accumulated: Data())
             }
         }
     }
 
     /// Read exactly `remaining` bytes of payload from TCP, accumulating chunks
-    private func readTCPPayload(connection: NWConnection, header: ProtocolHeader, rawHeader: Data,
-                                 remaining: Int, accumulated: Data) {
-        connection.receive(
+    private func readTCPPayload(from peer: Peer, header: ProtocolHeader, rawHeader: Data,
+                                remaining: Int, accumulated: Data) {
+        peer.connection.receive(
             minimumIncompleteLength: remaining,
             maximumLength: remaining
-        ) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+        ) { [weak self, weak peer] data, _, isComplete, error in
+            guard let self, let peer, self.peers[peer.id] === peer else { return }
 
             if let error = error {
-                Log.error(.net, "TCP payload read error: \(error)")
-                self.handleDisconnect(for: connection)
+                self.close(peer, "payload read error: \(error)")
                 return
             }
-
             if isComplete && (data == nil || data!.isEmpty) {
-                Log.info(.net, "TCP connection closed during payload read")
-                self.handleDisconnect(for: connection)
+                self.close(peer, "closed during a message")
                 return
             }
 
@@ -458,57 +554,54 @@ final class StreamSender: ObservableObject {
             let left = remaining - (data?.count ?? 0)
             if left > 0 {
                 // Need more data
-                self.readTCPPayload(connection: connection, header: header, rawHeader: rawHeader,
-                                     remaining: left, accumulated: acc)
+                self.readTCPPayload(from: peer, header: header, rawHeader: rawHeader,
+                                    remaining: left, accumulated: acc)
             } else {
                 // Full payload received
-                self.processMessage(header: header, rawHeader: rawHeader, payload: acc,
-                                    connection: connection)
-                self.receiveTCPMessages()
+                self.processMessage(header: header, rawHeader: rawHeader, payload: acc, from: peer)
+                if self.peers[peer.id] === peer { self.receiveTCPMessages(from: peer) }
             }
         }
     }
 
     /// Version check and decryption, then dispatch
-    private func processMessage(header: ProtocolHeader, rawHeader: Data, payload: Data,
-                                connection: NWConnection) {
+    private func processMessage(header: ProtocolHeader, rawHeader: Data, payload: Data, from peer: Peer) {
+        guard !peer.rejected else { return }   // turned away: closed in a moment
         guard header.version == ProtocolConstants.version else {
             Log.error(.net, "Receiver speaks protocol v\(header.version), this Mac app v\(ProtocolConstants.version) — update both apps")
-            reject(.versionMismatch)
+            reject(peer, .versionMismatch)
             return
         }
+        peer.lastHeard = CACurrentMediaTime()
 
         if MessageFlags(rawValue: header.flags).contains(.encrypted) {
-            guard let session else {
+            guard let session = peer.session else {
                 Log.warning(.net, "Encrypted message before the handshake finished — dropping connection")
-                handleDisconnect(for: connection)
+                close(peer, "encrypted before the handshake", failure: true)
                 return
             }
             do {
                 let plaintext = try session.openControl(payload, aad: Data(rawHeader.prefix(ProtocolConstants.headerSize)))
-                dispatchMessage(header: header, payload: plaintext, connection: connection)
+                dispatchMessage(header: header, payload: plaintext, from: peer)
             } catch {
                 Log.error(.net, "Control message failed authentication — dropping connection")
-                handleDisconnect(for: connection)
+                close(peer, "a message failed authentication")
             }
             return
         }
 
-        if isAuthenticated {
+        if peer.authenticated {
             // Only a PONG the receiver sent before it saw PAIR_ACCEPT may still be plaintext
-            if header.type == MessageType.pong.rawValue {
-                lastPongReceived = CACurrentMediaTime()
-                return
-            }
+            if header.type == MessageType.pong.rawValue { return }
             Log.warning(.net, "Unencrypted message type \(header.type) after authentication — dropping connection")
-            handleDisconnect(for: connection)
+            close(peer, "unencrypted after authentication")
             return
         }
-        dispatchMessage(header: header, payload: payload, connection: connection)
+        dispatchMessage(header: header, payload: payload, from: peer)
     }
 
     /// Dispatch a fully-received TCP message to the appropriate handler
-    private func dispatchMessage(header: ProtocolHeader, payload: Data, connection: NWConnection) {
+    private func dispatchMessage(header: ProtocolHeader, payload: Data, from peer: Peer) {
         guard let msgType = MessageType(rawValue: header.type) else {
             Log.warning(.net, "Unknown message type: \(header.type)")
             return
@@ -516,52 +609,60 @@ final class StreamSender: ObservableObject {
 
         // Before authentication only the handshake and keepalives are allowed —
         // never inject input or clipboard data from an unverified peer.
-        if !isAuthenticated {
+        if !peer.authenticated {
             switch msgType {
             case .hello, .keyReveal, .pairConfirm, .ping, .pong, .disconnect:
                 break
             default:
-                Log.warning(.net, "Dropping \(msgType) from unauthenticated peer")
+                Log.warning(.net, "Dropping \(msgType) from unauthenticated peer #\(peer.id)")
                 return
             }
         }
 
+        // D4: only the PC that shows the display controls the Mac and steers the stream
+        let isActive = activeId == peer.id
         switch msgType {
         case .hello:
-            handleHello(payload)
+            handleHello(payload, from: peer)
         case .ping:
-            sendPong(sequence: header.sequence, echoTimestamp: header.timestamp)
+            sendPong(to: peer, sequence: header.sequence, echoTimestamp: header.timestamp)
         case .pong:
-            // Phase 15: Update heartbeat timestamp
-            lastPongReceived = CACurrentMediaTime()
+            break   // lastHeard is updated for every message
         case .keyframeReq:
-            onKeyframeRequest?()
+            if isActive { onKeyframeRequest?() }
         case .qualityReport:
-            handleQualityReport(payload)
+            if isActive { handleQualityReport(payload) }
         case .rateFeedback:
-            if let feedback = RateFeedbackPayload.deserialize(from: payload) { onRateFeedback?(feedback) }
+            if isActive, let feedback = RateFeedbackPayload.deserialize(from: payload) { onRateFeedback?(feedback) }
         case .inputEvent:
-            handleInputEvent(payload)
+            if isActive { handleInputEvent(payload) }
         case .clipboardData:
-            handleClipboardData(payload)
+            if isActive { handleClipboardData(payload) }
         case .receiverCaps:
             if let caps = ReceiverCapsPayload.deserialize(from: payload) {
-                sendParity = caps.flags & ReceiverCapsPayload.parity != 0
-                pacePackets = caps.flags & ReceiverCapsPayload.pacing != 0
-                Log.info(.net, "Receiver capabilities: 0x\(String(caps.flags, radix: 16)) — parity "
-                         + (sendParity ? "on" : "off") + ", pacing " + (pacePackets ? "on" : "off")
-                         + ", screen \(caps.refreshHz) Hz")
-                onReceiverCaps?(caps)
+                peer.caps = caps
+                if isActive { applyCaps(caps) }
             }
+        case .takeDisplay:
+            if !isActive { moveDisplay(to: peer, askedOnTheMac: false) }
         case .keyReveal:
-            handleKeyReveal(payload)
+            handleKeyReveal(payload, from: peer)
         case .pairConfirm:
-            handlePairConfirm(payload)
+            handlePairConfirm(payload, from: peer)
         case .disconnect:
-            handleDisconnect(for: connection)
+            close(peer, "it said goodbye")
         default:
             Log.warning(.net, "Unhandled message type: \(msgType)")
         }
+    }
+
+    private func applyCaps(_ caps: ReceiverCapsPayload) {
+        sendParity = caps.flags & ReceiverCapsPayload.parity != 0
+        pacePackets = caps.flags & ReceiverCapsPayload.pacing != 0
+        Log.info(.net, "Receiver capabilities: 0x\(String(caps.flags, radix: 16)) — parity "
+                 + (sendParity ? "on" : "off") + ", pacing " + (pacePackets ? "on" : "off")
+                 + ", screen \(caps.refreshHz) Hz")
+        onReceiverCaps?(caps)
     }
 
     private func handleInputEvent(_ payload: Data) {
@@ -591,15 +692,15 @@ final class StreamSender: ObservableObject {
 
     // ── Handshake (protocol v2, see SecureChannel.swift) ────────────────────
 
-    private func handleHello(_ payload: Data) {
-        guard handshake == nil, !isAuthenticated else {
+    private func handleHello(_ payload: Data, from peer: Peer) {
+        guard peer.handshake == nil, !peer.authenticated, !peer.sawHello else {
             Log.warning(.net, "Ignoring repeated HELLO")
             return
         }
         // Every receiver authenticates; a missing device ID is a broken receiver
         guard let hello = HelloPayload.deserialize(from: payload), !hello.deviceId.isEmpty else {
             Log.warning(.pairing, "Malformed HELLO — rejecting")
-            reject(.badHandshake)
+            reject(peer, .badHandshake)
             return
         }
         // D2: a PC that reads extensions says so after the 162 bytes
@@ -608,18 +709,55 @@ final class StreamSender: ObservableObject {
         if !hello.extensionData.isEmpty {
             guard let ext = HandshakeExtension.parseHello(hello.extensionData) else {
                 Log.warning(.pairing, "Malformed HELLO extension — rejecting")
-                reject(.badHandshake)
+                reject(peer, .badHandshake)
                 return
             }
             wantsIdentity = ext.features & HandshakeExtension.featureMacIdentity != 0
+            peer.canWait = ext.features & HandshakeExtension.featureDisplayHandoff != 0   // D4
             receiverApp = ext.appVersion.isEmpty ? "unknown" : ext.appVersion
         }
-        remoteUDPPort = hello.udpPort
+        peer.sawHello = true
+        peer.udpPort = hello.udpPort
+        peer.deviceId = hello.deviceId
         let name = DeviceName.sanitized(hello.receiverName)
-        peerName = name.isEmpty ? "Windows PC" : name
-        let peerAddress = remoteHost.map { "\($0)" } ?? "unknown address"
+        peer.name = name.isEmpty ? "Windows PC" : name
 
         let mode: HandshakeMode = pairingManager?.pairingKey(for: hello.deviceId) != nil ? .paired : .newPairing
+        if mode == .newPairing {
+            // All decided here, before any code exists: a PC that may not pair
+            // now never opens its code prompt.
+            let now = CACurrentMediaTime()
+            if pairingWindow.expire(now: now) { pairingClosed() }
+            // D5: only while the user opened pairing (or none is paired yet)
+            guard pairingWindow.isOpen(now: now) else {
+                noteUnknownAttempt(peer)
+                reject(peer, .pairingClosed)
+                return
+            }
+            // A PC before D4 could not wait once paired: no pairing for it while
+            // another PC shows the display (it retries quietly)
+            if let showing = active, !peer.canWait {
+                Log.info(.pairing, "'\(peer.name)' must wait: the display is shown on '\(showing.name)' (busy)")
+                reject(peer, .busy)
+                return
+            }
+            // One pairing at a time, in order of arrival: the others hear "busy" and come back
+            let slotFree = pairingPeerId.map { peers[$0] == nil } ?? true
+            switch pairingQueue.arrive(deviceId: hello.deviceId, address: peer.address, now: now, slotFree: slotFree) {
+            case .proceed:
+                pairingPeerId = peer.id   // the pairing slot: this PC's until it pairs, fails or goes
+            case .wait(let position):
+                Log.every(10, key: "pairing-wait-\(peer.address)", .info, .pairing,
+                          "'\(peer.name)' waits its turn to pair (\(position) in line)")
+                reject(peer, .busy)
+                return
+            case .full:
+                Log.every(10, key: "pairing-full-\(peer.address)", .info, .pairing,
+                          "'\(peer.name)' must wait: \(PairingQueue.maxWaiting) PCs already wait to pair")
+                reject(peer, .busy)
+                return
+            }
+        }
         let ephemeral = P256.KeyAgreement.PrivateKey()
         var keyExchange = KeyExchangePayload()
         keyExchange.mode = mode
@@ -631,28 +769,25 @@ final class StreamSender: ObservableObject {
         let keyExchangeBytes = keyExchange.serialize()
 
         // The whole HELLO is hashed: a receiver's extension cannot be removed unnoticed
-        handshake = Handshake(hello: hello, helloBytes: Data(payload), peerAddress: peerAddress,
-                              mode: mode, ephemeral: ephemeral, keyExchangeBytes: keyExchangeBytes)
-        sendControlMessage(type: .keyExchange, payload: keyExchangeBytes)
-        Log.info(.pairing, "HELLO from '\(peerName)' at \(peerAddress) (UDP port \(hello.udpPort), app \(receiverApp)) — "
+        peer.handshake = Handshake(hello: hello, helloBytes: Data(payload), mode: mode, ephemeral: ephemeral,
+                                   keyExchangeBytes: keyExchangeBytes)
+        send(peer, .keyExchange, keyExchangeBytes)
+        Log.info(.pairing, "HELLO from '\(peer.name)' at \(peer.address) (UDP port \(hello.udpPort), app \(receiverApp)) — "
                  + (mode == .paired ? "paired receiver, authenticating" : "new receiver, pairing"))
 
-        let shownName = peerName
-        DispatchQueue.main.async { [weak self] in
-            self?.state = .pairing(shownName)
-        }
+        if activeId == nil { publishState(.pairing(peer.name)) }   // never over a PC that shows the display
     }
 
-    private func handleKeyReveal(_ payload: Data) {
-        guard var hs = handshake, hs.keys == nil,
+    private func handleKeyReveal(_ payload: Data, from peer: Peer) {
+        guard var hs = peer.handshake, hs.keys == nil,
               let reveal = KeyRevealPayload.deserialize(from: payload) else {
-            reject(.badHandshake)
+            reject(peer, .badHandshake)
             return
         }
         // The key must be the one committed to in HELLO (prevents code searching)
         guard KeySchedule.commitment(publicKey: reveal.publicKey) == hs.hello.commitment else {
             Log.warning(.pairing, "Receiver's key does not match its commitment — rejecting")
-            reject(.badHandshake)
+            reject(peer, .badHandshake)
             return
         }
         do {
@@ -662,40 +797,40 @@ final class StreamSender: ObservableObject {
             let pairingKey = hs.mode == .paired ? pairingManager?.pairingKey(for: hs.hello.deviceId) : nil
             let keys = KeySchedule.derive(sharedSecret: shared, pairingKey: pairingKey, transcriptHash: transcript)
             hs.keys = keys
-            handshake = hs
+            peer.handshake = hs
             if hs.mode == .newPairing {
-                pairingManager?.beginRequest(deviceId: hs.hello.deviceId, deviceName: peerName,
-                                             address: hs.peerAddress, verificationCode: keys.verificationCode)
+                pairingManager?.beginRequest(deviceId: hs.hello.deviceId, deviceName: peer.name,
+                                             address: peer.address, verificationCode: keys.verificationCode)
             }
         } catch {
             Log.warning(.pairing, "Invalid public key from receiver — rejecting")
-            reject(.badHandshake)
+            reject(peer, .badHandshake)
         }
     }
 
-    private func handlePairConfirm(_ payload: Data) {
-        guard var hs = handshake, let keys = hs.keys,
+    private func handlePairConfirm(_ payload: Data, from peer: Peer) {
+        guard var hs = peer.handshake, let keys = hs.keys,
               let confirm = PairConfirmPayload.deserialize(from: payload) else {
-            reject(.badHandshake)
+            reject(peer, .badHandshake)
             return
         }
         guard KeySchedule.verify(confirm.mac, key: keys.confirmWin, transcriptHash: keys.transcriptHash) else {
             if hs.mode == .paired {
                 // Its key differs from ours (it reset, or it is not who it claims): pair again
-                Log.warning(.pairing, "'\(peerName)' failed authentication — it has to pair again")
-                reject(.unknownDevice)
+                Log.warning(.pairing, "'\(peer.name)' failed authentication — it has to pair again")
+                reject(peer, .unknownDevice)
             } else {
-                Log.warning(.pairing, "Invalid pairing confirmation from '\(peerName)'")
-                reject(.badHandshake)
+                Log.warning(.pairing, "Invalid pairing confirmation from '\(peer.name)'")
+                reject(peer, .badHandshake)
             }
             return
         }
 
         if hs.mode == .paired {
-            accept(newlyPaired: false)
+            accept(peer, newlyPaired: false)
         } else {
             hs.windowsConfirmed = true
-            handshake = hs
+            peer.handshake = hs
             pairingManager?.markWindowsConfirmed(deviceId: hs.hello.deviceId)
         }
     }
@@ -703,118 +838,291 @@ final class StreamSender: ObservableObject {
     /// The user approved or rejected a new pairing (called from the main thread)
     func resolvePairing(deviceId: String, approved: Bool) {
         networkQueue.async { [weak self] in
-            guard let self, let hs = self.handshake, hs.hello.deviceId == deviceId,
-                  hs.mode == .newPairing else { return }
+            guard let self, let id = self.pairingPeerId, let peer = self.peers[id],
+                  let hs = peer.handshake, hs.hello.deviceId == deviceId, hs.mode == .newPairing else { return }
             if approved, hs.windowsConfirmed, let keys = hs.keys {
-                self.pairingManager?.savePairing(deviceId: deviceId, deviceName: self.peerName,
+                self.pairingPeerId = nil
+                guard self.accept(peer, newlyPaired: true) else { return }   // turned away: nothing stored
+                self.pairingManager?.savePairing(deviceId: deviceId, deviceName: peer.name,
                                                  pairingKey: keys.pairingKey)
-                self.accept(newlyPaired: true)
+                // D5: one PC paired; the next one needs "Pair a new PC…" again
+                self.pairingWindow.paired(name: peer.name)
+                self.pairingClosed()
             } else {
-                Log.info(.pairing, "Pairing with '\(self.peerName)' rejected on the Mac")
-                self.reject(.userRejected)
+                Log.info(.pairing, "Pairing with '\(peer.name)' rejected on the Mac")
+                self.reject(peer, .userRejected)
             }
         }
     }
 
-    /// Prove the transcript to the receiver and switch to encryption
-    private func accept(newlyPaired: Bool) {
-        guard let hs = handshake, let keys = hs.keys else { return }
+    /// The receiver proved who it is: ConnectionPolicy decides what it gets (D4).
+    /// False when it was turned away ("busy").
+    @discardableResult
+    private func accept(_ peer: Peer, newlyPaired: Bool) -> Bool {
+        guard let hs = peer.handshake, let keys = hs.keys else { return false }
+        let decision = ConnectionPolicy.afterProof(newcomerDevice: peer.deviceId, newcomerCanWait: peer.canWait,
+                                                   activeDevice: active?.deviceId)
+        if decision == .busy {
+            // A PC before D4 cannot wait: turned away in a way it understands, it retries quietly
+            Log.info(.net, "'\(peer.name)' must wait: the display is shown on '\(active?.name ?? "?")' (busy)")
+            reject(peer, .busy)
+            return false
+        }
+
+        // Prove the transcript to the receiver and switch to encryption
         var acceptPayload = PairAcceptPayload()
         acceptPayload.newlyPaired = newlyPaired
         acceptPayload.mac = KeySchedule.confirmation(keys.confirmMac, transcriptHash: keys.transcriptHash)
-        sendControlMessage(type: .pairAccept, payload: acceptPayload.serialize())   // last plaintext message
+        send(peer, .pairAccept, acceptPayload.serialize())   // last plaintext message
 
-        session = SecureSession(keys: keys)
-        handshake = nil
+        peer.session = SecureSession(keys: keys)
+        peer.handshake = nil
+        if pairingPeerId == peer.id { pairingPeerId = nil }
         // Authenticated: a paired PC that was renamed is listed under its new name
-        if !newlyPaired { pairingManager?.updateName(deviceId: hs.hello.deviceId, name: peerName) }
-        sendControlMessage(type: .welcome, payload: Data())
-        markAuthenticated(peerName)
-        Log.info(.pairing, "'\(peerName)' authenticated — session encrypted")
+        if !newlyPaired { pairingManager?.updateName(deviceId: hs.hello.deviceId, name: peer.name) }
+        send(peer, .welcome, Data())
+        Log.info(.pairing, "'\(peer.name)' authenticated — session encrypted")
+
+        switch decision {
+        case .show:
+            activate(peer)
+        case .replaceActive:
+            // The same PC again (a network drop): the new connection takes over at once
+            if let old = active {
+                Log.info(.net, "'\(peer.name)' connected again: connection #\(peer.id) replaces #\(old.id)")
+                closeQuietly(old)
+            }
+            activate(peer)
+        case .standby:
+            let showing = active?.name ?? "another PC"
+            send(peer, .displayState, DisplayStatePayload(state: .inUse, otherName: showing).serialize())
+            Log.info(.net, "'\(peer.name)' waits: the display is shown on '\(showing)'")
+        case .busy:
+            break
+        }
+        return true
+    }
+
+    /// This PC shows the display now: the engine starts streaming on .connected.
+    /// Every other PC that waits learns where it is (`movedFrom` was told already).
+    private func activate(_ peer: Peer, movedFrom: Peer? = nil) {
+        activeId = peer.id
+        frameSequenceNumber = 0
+        for other in peers.values where other.authenticated && other.canWait && other.id != peer.id
+            && other.id != movedFrom?.id {
+            send(other, .displayState, DisplayStatePayload(state: .inUse, otherName: peer.name).serialize())
+        }
+        // Its own pointer mode, refresh rate, parity and pacing; nothing known
+        // yet until it says (RECEIVER_CAPS follows PAIR_ACCEPT)
+        if let caps = peer.caps {
+            applyCaps(caps)
+        } else {
+            sendParity = false
+            pacePackets = false
+            onReceiverCaps?(ReceiverCapsPayload())
+        }
+        publishState(.connected(peer.name))
+    }
+
+    /// Moves the display to another authenticated PC (its user pressed Enter,
+    /// or the Mac's "Move back"). The PC that had it keeps its connection.
+    private func moveDisplay(to peer: Peer, askedOnTheMac: Bool) {
+        guard peers[peer.id] === peer, peer.authenticated, activeId != peer.id else { return }
+        let old = active
+        if let old {
+            stopStreamingOnNetworkQueue()
+            activeId = nil
+            if old.canWait {
+                send(old, .displayState, DisplayStatePayload(state: .movedTo, otherName: peer.name).serialize())
+            } else {
+                // A PC before D4 cannot wait: it reconnects, and is turned away while the other shows
+                closeQuietly(old)
+            }
+        }
+        Log.info(.net, "The display moves to '\(peer.name)'" + (old.map { " from '\($0.name)'" } ?? "")
+                 + (askedOnTheMac ? " (Move back on the Mac)" : " (asked on that PC)"))
+        activate(peer, movedFrom: old)
+        // A short notice on the Mac, with "Move back" while the other PC waits
+        guard let old, !askedOnTheMac else { return }
+        let notice = HandoffNotice(from: old.name, to: peer.name, canMoveBack: peers[old.id] != nil, id: nextNoticeId)
+        nextNoticeId += 1
+        lastHandoff = notice.canMoveBack ? (fromPeer: old.id, notice: notice) : nil
+        DispatchQueue.main.async { [weak self] in
+            self?.handoff = notice
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                if self?.handoff == notice { self?.handoff = nil }
+            }
+        }
+    }
+
+    /// The Mac's "Move back" on the notice (main thread)
+    func moveDisplayBack() {
+        handoff = nil
+        networkQueue.async { [weak self] in
+            guard let self, let back = self.lastHandoff else { return }
+            self.lastHandoff = nil
+            guard let peer = self.peers[back.fromPeer] else { return }
+            self.moveDisplay(to: peer, askedOnTheMac: true)
+        }
+    }
+
+    /// Hides the notice (main thread)
+    func dismissHandoff() {
+        handoff = nil
+    }
+
+    /// The PC the display could move back to has gone: the notice goes too
+    private func dropHandoff(ifFrom peer: Peer) {
+        guard let back = lastHandoff, back.fromPeer == peer.id else { return }
+        lastHandoff = nil
+        DispatchQueue.main.async { [weak self] in
+            if self?.handoff == back.notice { self?.handoff = nil }
+        }
     }
 
     /// Refuse the handshake and close the connection once the reason is out
-    private func reject(_ reason: PairRejectReason) {
-        sendControlMessage(type: .pairReject, payload: PairRejectPayload(reason: reason).serialize())
+    private func reject(_ peer: Peer, _ reason: PairRejectReason) {
+        guard !peer.rejected else { return }
+        peer.rejected = true
+        send(peer, .pairReject, PairRejectPayload(reason: reason).serialize())
+        if pairingPeerId == peer.id { pairingAttemptFailed(by: peer) }
+        // Only a handshake that went wrong counts against the address: at once,
+        // since a peer that hangs up on PAIR_REJECT is gone before the close below
+        if reason == .badHandshake || reason == .unknownDevice {
+            policy.recordFailure(address: peer.address, now: CACurrentMediaTime())
+        }
+        networkQueue.asyncAfter(deadline: .now() + 0.2) { [weak self, weak peer] in
+            guard let self, let peer else { return }
+            self.close(peer, "rejected (\(reason))")
+        }
+    }
+
+    // ── Pairing only when the user asks for it (DEVICES.md D5) ───────────────
+
+    /// "Pair a new PC…": unknown PCs may pair for `seconds`, until one is paired. Any thread.
+    func openPairing(for seconds: Double = PairingWindow.duration) {
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            self.pairingWindow.open(now: CACurrentMediaTime(), for: seconds)
+            self.pairingOpenUntil = Date().addingTimeInterval(seconds)
+            Log.info(.pairing, "Pairing open for \(Int(seconds)) s, until a PC is paired")
+            self.publishPairingStatus()
+        }
+        DispatchQueue.main.async { [weak self] in self?.unknownAttempt = nil }   // the user acted on it
+    }
+
+    /// No PC paired yet (the first start): open until one is. Any thread.
+    func openPairingUntilPaired() {
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            self.pairingWindow.openUntilPaired()
+            self.pairingOpenUntil = nil
+            Log.info(.pairing, "No PC paired yet: pairing is open until one is")
+            self.publishPairingStatus()
+        }
+    }
+
+    /// Close pairing now (any thread). A pairing on screen may still finish.
+    func closePairing() {
+        networkQueue.async { [weak self] in
+            guard let self, self.pairingWindow.isOpen(now: CACurrentMediaTime()) else { return }
+            self.pairingWindow.close()
+            self.pairingClosed()
+        }
+    }
+
+    /// Hides the "unknown PC" line (main thread)
+    func dismissUnknownAttempt() {
+        unknownAttempt = nil
+    }
+
+    /// The pairing on screen ended without a pairing (wrong code, cancelled,
+    /// timed out, "Not my PC"): five of them close pairing
+    private func pairingAttemptFailed(by peer: Peer) {
+        pairingPeerId = nil
         pairingManager?.cancelRequest()
-        guard let connection = tcpConnection else { return }
-        networkQueue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.handleDisconnect(for: connection)
+        if pairingWindow.attemptFailed() {
+            pairingClosed()
+        } else if pairingWindow.isOpen(now: CACurrentMediaTime()) {
+            Log.info(.pairing, "Pairing with '\(peer.name)' did not finish (\(pairingWindow.failures) of "
+                     + "\(PairingWindow.maxFailures) failed attempts)")
+            publishPairingStatus()
         }
     }
 
-    /// Peer verified — switch to .connected, which the engine observes to start streaming
-    private func markAuthenticated(_ peerName: String) {
+    /// The window just closed: whoever waits hears so when it comes back
+    private func pairingClosed() {
+        pairingQueue.clear()
+        pairingClosedAt = Date()
+        switch pairingWindow.lastClosed {
+        case .paired(let name): Log.info(.pairing, "Pairing closed: '\(name)' is paired")
+        case .failures: Log.warning(.pairing, "Pairing closed after \(PairingWindow.maxFailures) failed attempts")
+        case .timeUp: Log.info(.pairing, "Pairing closed: its time is up")
+        case .byUser: Log.info(.pairing, "Pairing closed on the Mac")
+        case .never: break
+        }
+        publishPairingStatus()
+    }
+
+    private func publishPairingStatus() {
+        let now = CACurrentMediaTime()
+        let open = pairingWindow.isOpen(now: now)
+        let status = PairingStatus(open: open,
+                                   until: open ? pairingOpenUntil : nil,
+                                   closed: pairingWindow.lastClosed,
+                                   closedAt: open ? nil : pairingClosedAt)
+        DispatchQueue.main.async { [weak self] in self?.pairingStatus = status }
+    }
+
+    /// An unknown PC while pairing is closed: a quiet line on the Mac, no dialog
+    private func noteUnknownAttempt(_ peer: Peer) {
+        Log.every(30, key: "unknown-\(peer.address)", .info, .pairing,
+                  "An unknown PC ('\(peer.name)' at \(peer.address)) tried to connect: pairing is closed")
+        let name = peer.name, address = peer.address
         DispatchQueue.main.async { [weak self] in
-            self?.state = .connected(peerName)
-        }
-    }
-
-    /// Forget the previous peer's keys and hide any pairing request still on screen
-    private func resetAuthentication() {
-        handshake = nil
-        session = nil
-        sendParity = false   // the next receiver says what it wants
-        pacePackets = false
-        pairingManager?.cancelRequest()
-    }
-
-    /// Handle client disconnect — only if the disconnected connection is still current
-    private func handleDisconnect(for connection: NWConnection) {
-        // Guard: only clean up if this is still the active connection
-        // Prevents a stale callback from killing a new reconnection
-        guard tcpConnection === connection else {
-            Log.debug(.net, "Ignoring stale disconnect callback")
-            return
-        }
-        stopHeartbeat()
-        stopStreaming()
-        tcpConnection?.cancel()
-        tcpConnection = nil
-        udpConnection?.cancel()
-        udpConnection = nil
-        remoteHost = nil
-        resetAuthentication()
-        Log.info(.net, "Client disconnected — waiting for reconnection...")
-        DispatchQueue.main.async { [weak self] in
-            self?.state = .listening
-        }
-    }
-
-    // ── Heartbeat (Phase 15) ─────────────────────────────────────────────────
-
-    /// Start sending periodic Pings to detect dead connections
-    private func startHeartbeat() {
-        stopHeartbeat()
-        let timer = DispatchSource.makeTimerSource(queue: networkQueue)
-        timer.schedule(deadline: .now() + heartbeatInterval, repeating: heartbeatInterval)
-        timer.setEventHandler { [weak self] in
-            guard let self = self, self.tcpConnection != nil else { return }
-
-            // Check if the peer has responded recently
-            let now = CACurrentMediaTime()
-            if now - self.lastPongReceived > self.heartbeatTimeout {
-                Log.warning(.net, "Heartbeat timeout — peer not responding (\(Int(now - self.lastPongReceived))s)")
-                if let conn = self.tcpConnection {
-                    self.handleDisconnect(for: conn)
-                }
-                return
+            guard let self else { return }
+            if var last = self.unknownAttempt, last.name == name, last.address == address {
+                last.count += 1
+                last.at = Date()
+                self.unknownAttempt = last
+            } else {
+                self.unknownAttempt = UnknownAttempt(name: name, address: address, at: Date(), count: 1)
             }
-
-            // Send Ping
-            self.sendControlMessage(type: .ping, payload: Data())
         }
+    }
+
+    // ── Heartbeat (Phase 15) and deadlines (D4) ─────────────────────────────
+
+    /// Once a second: pings for authenticated PCs, deadlines for the others
+    private func startHousekeeping() {
+        guard housekeepingTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: networkQueue)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in self?.housekeeping() }
         timer.resume()
-        heartbeatTimer = timer
+        housekeepingTimer = timer
     }
 
-    /// Stop the heartbeat timer
-    private func stopHeartbeat() {
-        heartbeatTimer?.cancel()
-        heartbeatTimer = nil
+    private func housekeeping() {
+        let now = CACurrentMediaTime()
+        if pairingWindow.expire(now: now) { pairingClosed() }   // D5: its two minutes are up
+        for peer in Array(peers.values) {
+            if peer.authenticated {
+                if now - peer.lastHeard > heartbeatTimeout {
+                    Log.warning(.net, "Heartbeat timeout — '\(peer.name)' not responding (\(Int(now - peer.lastHeard))s)")
+                    close(peer, "no answer")
+                } else if now - peer.lastPing >= heartbeatInterval {
+                    peer.lastPing = now
+                    send(peer, .ping, Data())
+                }
+            } else if case .expired(let why) = ConnectionPolicy.deadline(openedAt: peer.openedAt, sawHello: peer.sawHello,
+                                                                         waitingForUser: peer.waitingForUser, now: now) {
+                close(peer, why, failure: peer.sawHello)
+            }
+        }
     }
 
-    // ── Streaming Control ───────────────────────────────────────────────────
+    // ── Streaming Control (the active PC) ───────────────────────────────────
 
     /// Begin streaming: open UDP channel and send START_STREAM.
     /// Called from the main thread; connection state lives on networkQueue.
@@ -825,11 +1133,11 @@ final class StreamSender: ObservableObject {
     }
 
     private func startStreamingOnNetworkQueue() {
-        guard tcpConnection != nil, let host = remoteHost else {
+        guard let peer = active, let host = peer.host else {
             Log.error(.net, "Cannot start streaming — not connected")
             return
         }
-        guard isAuthenticated else {
+        guard peer.authenticated else {
             Log.error(.net, "Cannot start streaming — peer not authenticated")
             return
         }
@@ -838,14 +1146,15 @@ final class StreamSender: ObservableObject {
         // Open UDP connection to receiver
         let udpParams = NWParameters.udp
         udpParams.allowLocalEndpointReuse = true
+        let port = peer.udpPort
         let udp = NWConnection(
             host: host,
-            port: NWEndpoint.Port(rawValue: remoteUDPPort)!,
+            port: NWEndpoint.Port(rawValue: port)!,
             using: udpParams
         )
         udp.stateUpdateHandler = { state in
             if case .ready = state {
-                Log.info(.net, "UDP channel ready → \(host):\(self.remoteUDPPort)")
+                Log.info(.net, "UDP channel ready → \(host):\(port)")
             }
         }
         udp.start(queue: networkQueue)
@@ -857,52 +1166,37 @@ final class StreamSender: ObservableObject {
         startPayload.height = streamHeight
         startPayload.fps = streamFPS
         startPayload.bitrate = streamBitrate
-        sendControlMessage(type: .startStream, payload: startPayload.serialize())
+        send(peer, .startStream, startPayload.serialize())
 
         streamStartTime = CACurrentMediaTime()
         frameSequenceNumber = 0
         udpPacketSequence = 0
 
-        let name = peerName
-        DispatchQueue.main.async { [weak self] in
-            self?.state = .streaming(name)
-        }
-
-        Log.info(.net, "Streaming started: \(streamWidth)×\(streamHeight) @ \(streamFPS) FPS")
+        publishState(.streaming(peer.name))
+        Log.info(.net, "Streaming started: \(streamWidth)×\(streamHeight) @ \(streamFPS) FPS to '\(peer.name)'")
     }
 
     /// Phase 15: capture restarted (possibly at a new resolution) — tell the
     /// receiver so it rebuilds its decoder, then it requests a keyframe.
     func restartStreamIfActive() {
         networkQueue.async { [weak self] in
-            guard let self = self, self.isAuthenticated, self.udpConnection != nil else { return }
+            guard let self = self, let peer = self.active, peer.authenticated, self.udpConnection != nil else { return }
             var startPayload = StartStreamPayload()
             startPayload.width = self.streamWidth
             startPayload.height = self.streamHeight
             startPayload.fps = self.streamFPS
             startPayload.bitrate = self.streamBitrate
-            self.sendControlMessage(type: .startStream, payload: startPayload.serialize())
+            self.send(peer, .startStream, startPayload.serialize())
             Log.info(.net, "Stream parameters re-sent: \(self.streamWidth)×\(self.streamHeight)")
         }
     }
 
-    func stopStreaming() {
-        guard state.isStreaming else { return }
-        sendControlMessage(type: .stopStream, payload: Data())
-        udpConnection?.cancel()
+    /// Stops the video to the active PC (it stays connected)
+    private func stopStreamingOnNetworkQueue(sendStop: Bool = true) {
+        guard let udp = udpConnection else { return }
+        if sendStop, let peer = active, peer.authenticated { send(peer, .stopStream, Data()) }
+        udp.cancel()
         udpConnection = nil
-
-        if remoteHost != nil {
-            let peerName: String
-            if case .streaming(let name) = state {
-                peerName = name
-            } else {
-                peerName = "Receiver"
-            }
-            DispatchQueue.main.async { [weak self] in
-                self?.state = .connected(peerName)
-            }
-        }
     }
 
     // ── Send Video Frame ────────────────────────────────────────────────────
@@ -919,7 +1213,7 @@ final class StreamSender: ObservableObject {
     }
 
     private func sendVideoFrameOnNetworkQueue(_ frameData: Data, isKeyframe: Bool, timing: FrameTiming) {
-        guard let udp = udpConnection, let session, frameData.count > FrameTimingPrefix.size else { return }
+        guard let udp = udpConnection, let session = active?.session, frameData.count > FrameTimingPrefix.size else { return }
 
         let frameSeq = frameSequenceNumber
         frameSequenceNumber &+= 1
@@ -1053,8 +1347,8 @@ final class StreamSender: ObservableObject {
     /// Phase 16: sender-side performance for the receiver's diagnostics overlay
     func sendSenderStats(_ stats: SenderStatsPayload) {
         networkQueue.async { [weak self] in
-            guard let self = self, self.isAuthenticated, self.udpConnection != nil else { return }
-            self.sendControlMessage(type: .senderStats, payload: stats.serialize())
+            guard let self = self, let peer = self.active, peer.authenticated, self.udpConnection != nil else { return }
+            self.send(peer, .senderStats, stats.serialize())
         }
     }
 
@@ -1069,34 +1363,37 @@ final class StreamSender: ObservableObject {
     func sendCursorShape(_ shape: CursorShapePayload) {
         let payload = shape.serialize()
         networkQueue.async { [weak self] in
-            guard let self = self, self.isAuthenticated else { return }
-            self.sendControlMessage(type: .cursorShape, payload: payload)
+            guard let self = self, let peer = self.active, peer.authenticated else { return }
+            self.send(peer, .cursorShape, payload)
         }
     }
 
     /// Pointer moved on the Mac. Any thread.
     func sendCursorPosition(_ position: CursorPositionPayload) {
         networkQueue.async { [weak self] in
-            guard let self = self, self.isAuthenticated else { return }
-            self.sendControlMessage(type: .cursorPosition, payload: position.serialize())
+            guard let self = self, let peer = self.active, peer.authenticated else { return }
+            self.send(peer, .cursorPosition, position.serialize())
         }
     }
 
     // ── Control Messages ────────────────────────────────────────────────────
 
-    /// Send on the TCP control channel (network queue only: the encryption
+    /// Send on a PC's TCP control channel (network queue only: the encryption
     /// counter must advance in send order). Encrypted once authenticated;
     /// handshake messages are plaintext with a CRC.
-    private func sendControlMessage(type: MessageType, payload: Data, sequence: UInt32? = nil) {
-        guard let connection = tcpConnection else { return }
-
+    private func send(_ peer: Peer, _ type: MessageType, _ payload: Data, sequence: UInt32? = nil) {
         var header = ProtocolHeader()
         header.type = type.rawValue
-        header.sequence = sequence ?? nextSequence()
+        if let sequence {
+            header.sequence = sequence
+        } else {
+            peer.sequence += 1
+            header.sequence = peer.sequence
+        }
         header.timestamp = HostClock.nowUs()
 
         var data: Data
-        if let session {
+        if let session = peer.session {
             header.flags = MessageFlags.encrypted.rawValue
             header.payloadLength = UInt32(payload.count + PacketCipher.tagSize)
             data = header.serialize()   // CRC 0: the tag authenticates header + payload
@@ -1109,7 +1406,7 @@ final class StreamSender: ObservableObject {
             data.replaceSubrange(24..<28, with: withUnsafeBytes(of: crc.littleEndian) { Data($0) })
         }
 
-        connection.send(content: data, completion: .contentProcessed { error in
+        peer.connection.send(content: data, completion: .contentProcessed { error in
             if let error = error {
                 Log.every(5, key: "tcp-send-error", .warning, .net, "TCP send error: \(error)")
             }
@@ -1118,15 +1415,10 @@ final class StreamSender: ObservableObject {
 
     /// PONG carries our clock in the header and echoes the PING's timestamp
     /// in the payload — the receiver derives RTT and the Mac↔PC clock offset.
-    private func sendPong(sequence: UInt32, echoTimestamp: UInt64) {
+    private func sendPong(to peer: Peer, sequence: UInt32, echoTimestamp: UInt64) {
         var payload = Data()
         payload.appendLE(echoTimestamp)
-        sendControlMessage(type: .pong, payload: payload, sequence: sequence)
-    }
-
-    private func nextSequence() -> UInt32 {
-        sequenceNumber += 1
-        return sequenceNumber
+        send(peer, .pong, payload, sequence: sequence)
     }
 
     /// Consecutive per-packet counter on the UDP channel (network queue only)
@@ -1137,12 +1429,12 @@ final class StreamSender: ObservableObject {
 
     // ── Clipboard ───────────────────────────────────────────────────────────
 
-    /// Send clipboard text data to the Windows receiver
+    /// Send clipboard text data to the Windows receiver that shows the display
     func sendClipboardData(_ data: Data) {
         // Called from the main thread; connection state lives on networkQueue
         networkQueue.async { [weak self] in
-            guard let self = self, self.isAuthenticated, self.udpConnection != nil else { return }
-            self.sendControlMessage(type: .clipboardData, payload: data)
+            guard let self = self, let peer = self.active, peer.authenticated, self.udpConnection != nil else { return }
+            self.send(peer, .clipboardData, data)
         }
     }
 }

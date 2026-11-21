@@ -409,9 +409,9 @@ gets stuck when the receiver loses focus.
 
 **Build.**
 - **More than one receiver** at once, each with its own virtual display, session and bitrate,
-  sharing the encoder's capacity. It builds on the per-connection state that
-  [DEVICES.md](DEVICES.md) D4 introduces: today the Mac app has one connection, one handshake
-  and one session.
+  sharing the encoder's capacity. It builds on the per-connection state of
+  [DEVICES.md](DEVICES.md) D4: every connection already has its own handshake, session and
+  heartbeat; today only one of them, the active PC, gets the video.
 - **A PC with two monitors:** two windows, two streams.
 - **A mirror mode** that shows the Mac's own screen. Capturing a physical display already
   exists; it needs a switch in the UI.

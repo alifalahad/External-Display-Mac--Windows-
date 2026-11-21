@@ -39,6 +39,9 @@ enum ExtensionType : uint8_t {
 
 /// HELLO: send the Mac's ID and name in KEY_EXCHANGE
 constexpr uint32_t FEATURE_MAC_IDENTITY = 1u << 0;
+/// HELLO: this PC can wait, connected, while another PC shows the display,
+/// and take it when its user asks (DISPLAY_STATE, TAKE_DISPLAY; D4)
+constexpr uint32_t FEATURE_DISPLAY_HANDOFF = 1u << 1;
 
 constexpr size_t MAC_ID_SIZE = 16;
 constexpr size_t MAX_NAME_BYTES = 63;      // as HELLO's 64-byte name field
