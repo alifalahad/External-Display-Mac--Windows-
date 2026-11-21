@@ -9,6 +9,9 @@
 //            crashed, the Mac sleeps or left the network
 // A Mac's addresses come from the A records of its SRV record's host, in this
 // answer or an earlier one; without any, from the answer's sender.
+// From D2 on a Mac's TXT record says who it is: its ID, the name chosen on it
+// and its versions (ParseTxt). Only a hint for the list: the handshake proves
+// the ID. A 0.1.0 Mac has none and is known by its service name.
 // =============================================================================
 
 #include "Discovery/MdnsMessage.h"
@@ -18,6 +21,24 @@
 #include <string>
 #include <vector>
 
+/// What a Mac's TXT record says (DEVICES.md D2). Every field may be empty.
+struct TxtInfo {
+    std::string macId;        // id=: exactly 32 hex digits, kept in lower case
+    std::string name;         // name=: the name chosen on the Mac (SanitizeName)
+    std::string appVersion;   // app=
+    std::string protocol;     // proto=: digits
+
+    bool operator==(const TxtInfo& o) const {
+        return macId == o.macId && name == o.name && appVersion == o.appVersion && protocol == o.protocol;
+    }
+    bool operator!=(const TxtInfo& o) const { return !(*this == o); }
+};
+
+/// "key=value" strings (RFC 6763 §6): keys without case, only the first of a
+/// key counts, strings without a key or with unprintable keys are skipped,
+/// values that break the rules above are dropped
+TxtInfo ParseTxt(const std::vector<std::string>& strings);
+
 struct DiscoveredService {
     std::string name;                     // e.g. "ExternalDisplay-Alif's MacBook Air"
     std::string host;                     // e.g. "Alifs-MacBook-Air.local" (empty: not known yet)
@@ -25,6 +46,7 @@ struct DiscoveredService {
     std::vector<std::string> addresses;   // IPv4
     uint16_t port = 0;                    // 0: not announced yet
     bool resolved = false;                // has an address
+    TxtInfo txt;                          // empty until the TXT record arrived (and from a 0.1.0 Mac)
 };
 
 class ServiceTable {

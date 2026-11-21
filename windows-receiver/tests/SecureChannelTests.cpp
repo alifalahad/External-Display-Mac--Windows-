@@ -13,6 +13,13 @@
 #include "Security/SecureChannel.h"
 #include "Security/ReplayWindow.h"
 #include "Network/Protocol.h"
+#include "Network/HandshakeExtension.h"
+#include "Security/PairingManager.h"
+#include "App/Log.h"
+
+#include <Windows.h>
+#include <fstream>
+#include <iterator>
 
 #include <cstdio>
 #include <cstring>
@@ -142,6 +149,66 @@ static void TestKeyScheduleAgainstMac() {
     CHECK(!KeySchedule::Verify(winMac.data(), impostor.confirmWin, th));
 }
 
+static void TestKeyScheduleWithExtensions() {
+    std::printf("Handshake extensions (D2): the Mac's bytes, transcript and keys; a changed ID changes them\n");
+    const Bytes hello = Hex("544553542d5043000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000952630313233343536373839616263646566000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000899fbe8efaf514712bcaf48c01dbe8e465af5a531595ce7c388a7d55c4b44f4c");
+    const Bytes winPub = Hex("041ccbe91c075fc7f4f033bfa248db8fccd3565de94bbfb12f3c59ff46c271bf83ce4014c68811f9a21a1fdb2c0e6113e06db7ca93b7404e78dc7ccd5ca89a4ca9");
+    const Bytes shared = Hex("874cc88baf56772eba61b4ccb240ed93d96f2345b346d0e7f9d58a3a555535d0");
+
+    // HELLO as this receiver sends it: the 162 bytes, then its extension
+    exdp::HelloExtension ext;
+    ext.appVersion = "0.2.0";
+    ext.features = exdp::FEATURE_MAC_IDENTITY;
+    const std::vector<uint8_t> records = exdp::EncodeHelloExtension(ext);
+    Bytes helloD2 = hello;
+    helloD2.insert(helloD2.end(), records.begin(), records.end());
+    CHECK_HEX(Bytes(records.begin(), records.end()), "0105302e322e30020401000000");
+
+    // KEY_EXCHANGE as a Mac of D2 on sends it: the flag, then its ID and name
+    const Bytes kxD2 = Hex("01010000000000000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d44622990105302e322e300310000102030405060708090a0b0c0d0e0f040c416c6966e2809973204d6163");
+    exdp::KeyExchangePayload kx;
+    std::memcpy(&kx, kxD2.data(), sizeof(kx));
+    CHECK((kx.reserved[0] & exdp::KX_FLAG_EXTENSIONS) != 0);
+    exdp::MacIdentity mac;
+    CHECK(exdp::ParseKeyExchangeExtension(kxD2.data() + sizeof(kx), kxD2.size() - sizeof(kx), mac));
+    CHECK(mac.hasId && mac.name == "Alif\xE2\x80\x99s Mac");
+
+    const Bytes th = KeySchedule::TranscriptHash(helloD2, kxD2, winPub);
+    CHECK_HEX(th, "f4ae921817da9a87bb42ef33d122099d701f714e55440aa6971c9823525e20f1");
+    SessionKeys fresh = KeySchedule::Derive(shared, nullptr, th);
+    CHECK(fresh.verificationCode == "606871");
+    CHECK_HEX(fresh.confirmWin, "f267222119808a0f38b57ae76f4cd8930c1f79203932b95040a4fe55c5338e67");
+    CHECK_HEX(fresh.confirmMac, "3f4376676a7d1be3674254c4a8dc3c17f68f9187de3d0ff1879b0966a6dbf32f");
+    CHECK_HEX(fresh.controlMacToWin, "2c3958a103214cf4f1fb4b1355f2cfdd37fc55cffcc1f36394b8f1d84a470974");
+    CHECK_HEX(fresh.controlWinToMac, "d9f3dd91ab53708de4745307f310cb90faf88a1285d4024ebe1052ced9e3affa");
+    CHECK_HEX(fresh.videoMacToWin, "5c9013336f76e12169534781e7e989fba792e96233253a80dcc4de495ce2f6ac");
+    CHECK_HEX(fresh.pairingKey, "7ba49f9570a2dae686fd576ef80c86eec5574f32241e344a2ec3e765952dad47");
+    CHECK_HEX(KeySchedule::Confirmation(fresh.confirmWin, th),
+              "9f9016bf295e60785486997740e553b2e7206652c204ade2cb008c34a4682594");
+    const Bytes pk = Hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    SessionKeys paired = KeySchedule::Derive(shared, &pk, th);
+    CHECK(paired.verificationCode == "971929");
+    CHECK_HEX(paired.confirmWin, "88ac5276974f847ca3b54b8faa141dc91a5ec2deed2dfbb520bc788f10cadc4a");
+    CHECK_HEX(paired.confirmMac, "dac8b0932b1420ec43cd1f947ba8b112980d2f0bac6b828c4f899f678155f97b");
+
+    // A new Mac answering a 0.1.0 PC: no extensions, the flag still hashed
+    const Bytes kxFlagOnly(kxD2.begin(), kxD2.begin() + sizeof(exdp::KeyExchangePayload));
+    const Bytes legacy = KeySchedule::TranscriptHash(hello, kxFlagOnly, winPub);
+    CHECK_HEX(legacy, "bde2be1bd8d930e62848e5bca4fc9619e296586b16f51e17b8fd71a3577a21b8");
+    CHECK(KeySchedule::Derive(shared, nullptr, legacy).verificationCode == "041485");
+
+    // One bit of the Mac's ID changed on the way: other keys, so the Mac's
+    // proof (PAIR_ACCEPT) cannot verify and the codes on the screens differ
+    Bytes tampered = kxD2;
+    tampered[sizeof(exdp::KeyExchangePayload) + 7 + 2] ^= 0x01;   // inside the ID record
+    const Bytes thTampered = KeySchedule::TranscriptHash(helloD2, tampered, winPub);
+    CHECK(thTampered != th);
+    SessionKeys wrong = KeySchedule::Derive(shared, nullptr, thTampered);
+    const Bytes macProof = KeySchedule::Confirmation(fresh.confirmMac, th);
+    CHECK(!KeySchedule::Verify(macProof.data(), wrong.confirmMac, thTampered));
+    CHECK(wrong.verificationCode != fresh.verificationCode);
+}
+
 static void TestAesGcmAgainstMac() {
     std::printf("AES-256-GCM: same ciphertext as CryptoKit, tampering rejected\n");
     Bytes key = Hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
@@ -225,6 +292,72 @@ static void TestVideoSessionRoundTrip() {
     CHECK(std::memcmp(plain, "ping", 4) == 0);
 }
 
+static void TestPairingFile() {
+    std::printf("pairings.dat (D3): the 0.1.0 pairing brought over, sealed with DPAPI, read back, forgotten\n");
+    Log::SetConsoleEnabled(false);
+    char temp[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, temp);
+    const std::string dir = std::string(temp) + "exdp-pairing-test-" + std::to_string(GetCurrentProcessId());
+    CreateDirectoryA(dir.c_str(), nullptr);
+    auto path = [&dir](const char* name) { return dir + "\\" + name; };
+    const std::string mainId = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
+    const std::string idA = "000102030405060708090a0b0c0d0e0f", idB = "ffeeddccbbaa99887766554433221100";
+    const std::string keyHex = "5bff0878890e156a7b02ea0ae1f61ae32d9780e7c1625e3861154acea9c9c807";
+
+    // What 0.1.0 left: device_id.dat and the sealed pairing.dat
+    { std::ofstream(path("device_id.dat")) << mainId; }
+    const std::string old = "SERVER=Mac at 192.168.1.5\nKEY=" + keyHex + "\n";
+    Bytes sealedOld;
+    CHECK(crypto::DpapiProtect(Bytes(old.begin(), old.end()), sealedOld));
+    { std::ofstream(path("pairing.dat"), std::ios::binary).write(reinterpret_cast<const char*>(sealedOld.data()),
+                                                                  static_cast<std::streamsize>(sealedOld.size())); }
+    {
+        PairingManager pm(dir);
+        pm.initialize("ExternalDisplay-Studio");
+        CHECK(pm.mainDeviceId() == mainId);
+        CHECK(pm.pairedMacs().size() == 1 && pm.isPaired("", "ExternalDisplay-Studio"));
+        CHECK(pm.deviceIdFor(idA, "ExternalDisplay-Studio") == mainId);      // nobody pairs again
+        CHECK(GetFileAttributesA(path("pairings.dat").c_str()) != INVALID_FILE_ATTRIBUTES);
+        CHECK(GetFileAttributesA(path("pairing.dat").c_str()) != INVALID_FILE_ATTRIBUTES);   // kept for 0.1.0
+        pm.confirmPaired("", idA, "Studio", "ExternalDisplay-Studio");      // A authenticated with it
+        CHECK(pm.isPaired(idA, "") && pm.pairedMacs().size() == 1);
+        PairedMac b;
+        b.macId = idB;
+        b.name = "Desk";
+        b.deviceId = mainId;
+        b.key = Bytes(32, 0xB2);
+        pm.savePairing(b);                                                   // a second Mac: A untouched
+        CHECK(pm.pairedMacs().size() == 2 && pm.isPaired(idA, "") && pm.isPaired(idB, ""));
+        pm.beginPairAgain(idA);                                              // its own device ID, A only
+        CHECK(pm.deviceIdFor(idA, "") != mainId && pm.deviceIdFor(idB, "") == mainId);
+        pm.cancelPairAgain();
+        CHECK(pm.deviceIdFor(idA, "") == mainId);
+    }
+    {
+        PairingManager again(dir);                                           // from the sealed file
+        again.initialize();
+        CHECK(again.pairedMacs().size() == 2 && again.isPaired(idA, "") && again.isPaired(idB, ""));
+        CHECK(again.forget(idB, "") && !again.isPaired(idB, "") && again.isPaired(idA, ""));
+    }
+    {
+        PairingManager third(dir);
+        third.initialize();
+        CHECK(third.pairedMacs().size() == 1 && third.isPaired(idA, ""));    // forgetting was saved
+        std::ifstream raw(path("pairings.dat"), std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(raw)), std::istreambuf_iterator<char>());
+        CHECK(!bytes.empty() && bytes.find("EXDP-PAIRINGS") == std::string::npos && bytes.find(keyHex) == std::string::npos);
+    }
+    // A damaged file: no crash, nothing paired, and a new pairing writes a good one
+    { std::ofstream(path("pairings.dat"), std::ios::binary | std::ios::trunc) << "garbage"; }
+    {
+        PairingManager damaged(dir);
+        damaged.initialize();
+        CHECK(damaged.pairedMacs().empty());
+    }
+    for (const char* name : { "pairings.dat", "pairing.dat", "device_id.dat", "pairings.dat.tmp" }) DeleteFileA(path(name).c_str());
+    RemoveDirectoryA(dir.c_str());
+}
+
 static void TestDpapi() {
     std::printf("DPAPI: pairing key at rest round-trips\n");
     Bytes secret(32, 0x5a), sealed, back;
@@ -242,10 +375,12 @@ int main() {
     TestHmacRfc4231();
     TestEcdhAgainstMac();
     TestKeyScheduleAgainstMac();
+    TestKeyScheduleWithExtensions();
     TestAesGcmAgainstMac();
     TestReplayWindow();
     TestVideoSessionRoundTrip();
     TestDpapi();
+    TestPairingFile();
     std::printf("\n%d checks, %d failed\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;
 }

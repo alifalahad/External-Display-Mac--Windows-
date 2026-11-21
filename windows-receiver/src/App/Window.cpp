@@ -358,6 +358,10 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             self->presentToggle_ = true;
             return 0;
         }
+        if (wp == VK_F7 && self) {   // DEVICES.md D2: the name Macs show for this PC
+            if ((lp & (1 << 30)) == 0) self->renameRequested_ = true;
+            return 0;
+        }
         // For the list of Macs: every key but the modifiers on their own
         // ("press any key" must not mean Shift or the Windows key)
         if (self && wp != VK_SHIFT && wp != VK_CONTROL && wp != VK_MENU && wp != VK_LWIN && wp != VK_RWIN &&

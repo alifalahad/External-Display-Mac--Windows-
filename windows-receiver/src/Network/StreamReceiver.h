@@ -26,10 +26,12 @@
 #pragma once
 
 #include "Protocol.h"
+#include "HandshakeExtension.h"
 #include "DelayMonitor.h"
 #include "FrameAssembler.h"
 #include "NetworkSimulator.h"
 #include "../Security/PairingManager.h"
+#include "../Security/PairingPolicy.h"
 #include "../Security/SecureChannel.h"
 #include "../Performance/ClockSync.h"
 #include "../Performance/PipelineMetrics.h"
@@ -45,6 +47,10 @@
 #include <chrono>
 
 #pragma comment(lib, "ws2_32.lib")
+
+/// This PC's name as Windows' Settings show it ("Device name", case kept),
+/// UTF-8: what Macs show for this PC unless another was chosen (D2)
+std::string DefaultReceiverName();
 
 class StreamReceiver {
 public:
@@ -75,9 +81,44 @@ public:
     StreamReceiver();
     ~StreamReceiver();
 
-    /// Connect to the Mac sender at the given IP address.
-    /// Starts a background thread for networking.
-    bool connect(const std::string& hostIP);
+    /// Connect to the Mac sender at the given IP address and TCP port (the
+    /// port its Bonjour service announces; D2). Starts a background thread.
+    bool connect(const std::string& hostIP, uint16_t port = exdp::TCP_PORT);
+
+    /// The name Macs show for this PC (sent in HELLO). "" = the computer's
+    /// name. Any thread; a new name goes out with the next connection.
+    void setReceiverName(const std::string& name) {
+        std::lock_guard<std::mutex> lock(m_nameMutex);
+        m_receiverName = name;
+    }
+
+    /// What the Mac said about itself in this connection's handshake
+    /// (DEVICES.md D2): a claim until PAIR_ACCEPT verified it. Empty (no ID)
+    /// from a Mac app of before D2.
+    exdp::MacIdentity macIdentity() const;
+    bool macIdentityVerified() const;
+
+    /// The Mac chosen in the list (D3): its ID from the TXT record ("" unknown,
+    /// e.g. a typed address) and service name pick the device ID for HELLO.
+    /// Set before connect().
+    void setTargetMac(const std::string& macId, const std::string& serviceName);
+
+    // ── Pairing again (D3): asked, never decided by a Mac's word alone ──
+    enum class PairAgainReason {
+        MacForgotUs,   // it asks for a new pairing, though this PC holds its key
+        KeyRefused,    // it refused this PC's key ("unknown device")
+        NoKeyHere,     // it knows this PC, but this PC has no key for it (forgotten here)
+    };
+    struct PairAgainRequest {
+        PairAgainReason reason = PairAgainReason::MacForgotUs;
+        std::string macId;     // "" = a Mac app from before D2
+        std::string macName;   // as the Mac gave it (may be empty)
+    };
+    /// A question waiting for the user (the UI asks: Enter = yes, F6 = no)
+    bool pairAgainPending(PairAgainRequest& out) const;
+    /// The user said yes: pair again with that Mac (its old key goes only
+    /// when the new pairing succeeds). Any thread.
+    void pairAgain();
 
     /// Disconnect and clean up
     void disconnect();
@@ -290,6 +331,7 @@ private:
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_autoReconnect{true};
     std::atomic<bool> m_skipBackoff{false};     // set by forceReconnect()
+    std::atomic<bool> m_dropRequested{false};   // set by forceReconnect(), taken by recvExact()
     int m_reconnectAttempts = 0;                // backoff counter (network thread)
     int m_failedConnects = 0;                   // consecutive TCP connect failures
 
@@ -302,10 +344,35 @@ private:
 
     // Handshake of the current connection (network thread; keys also read by
     // the UI thread when the user submits the code → m_handshakeMutex)
-    std::mutex m_handshakeMutex;
+    mutable std::mutex m_handshakeMutex;
     std::unique_ptr<crypto::EcdhKeyPair> m_ephemeral;
-    crypto::Bytes m_helloBytes;
+    crypto::Bytes m_helloBytes;                 // as sent: 162 bytes and the extension (D2)
     std::unique_ptr<SessionKeys> m_handshakeKeys;
+    exdp::MacIdentity m_macIdentity;            // from KEY_EXCHANGE (D2)
+    bool m_macIdentityVerified = false;         // PAIR_ACCEPT proved the transcript
+    // Which pairing (D3; m_handshakeMutex): set per session, kept over reconnects
+    std::string m_targetMacId;                  // from the list (TXT record)
+    std::string m_targetService;
+    std::string m_learnedMacId;                 // from KEY_EXCHANGE: later HELLOs go to this Mac
+    std::string m_deviceIdOverride;             // PairingAction::Reconnect
+    bool m_reconnectedForDeviceId = false;
+    std::string m_sentDeviceId;                 // in this connection's HELLO
+    std::string m_usedRecordId;                 // whose key this connection used
+    crypto::Bytes m_pendingReveal;              // KEY_REVEAL held back while the user is asked
+    bool m_pairAgainPending = false;
+    bool m_pairAgainOnOpenConnection = false;   // MacForgotUs: this connection waits for the answer
+    uint32_t m_pairAgainConnection = 0;
+    PairAgainRequest m_pairAgain;
+    bool m_pairAgainConsent = false;            // the user said yes for m_pairAgainConsentMac
+    std::string m_pairAgainConsentMac;
+    std::atomic<bool> m_pairAgainAnswered{false};
+    void askPairAgain(PairAgainReason reason, const std::string& macId, bool connectionStaysOpen);   // with m_handshakeMutex held
+    bool consentFor(const std::string& macId) const;                                              // with m_handshakeMutex held
+    bool waitForPairAgainAnswer();
+
+    std::mutex m_nameMutex;                     // F7 renames from the UI thread
+    std::string m_receiverName;
+    uint16_t m_port = exdp::TCP_PORT;           // set by connect()
 
     // Set (under m_sendMutex) when PAIR_ACCEPT verified; read lock-free by the
     // UDP thread via std::atomic_load

@@ -47,7 +47,7 @@ final class PairingManagerTests: XCTestCase {
         var decisions: [(String, Bool)] = []
         pm.onDecision = { decisions.append(($0, $1)) }
 
-        pm.beginRequest(deviceId: "dev-2", deviceName: "PC", verificationCode: "123456")
+        pm.beginRequest(deviceId: "dev-2", deviceName: "PC", address: "192.0.2.20", verificationCode: "123456")
         drainMain()
         pm.approve()   // not confirmed yet: ignored
         XCTAssertTrue(decisions.isEmpty)
@@ -62,7 +62,7 @@ final class PairingManagerTests: XCTestCase {
         XCTAssertEqual(decisions.first?.1, true)
         XCTAssertNil(pm.request)
 
-        pm.beginRequest(deviceId: "dev-3", deviceName: "Other", verificationCode: "654321")
+        pm.beginRequest(deviceId: "dev-3", deviceName: "Other", address: "192.0.2.21", verificationCode: "654321")
         drainMain()
         pm.markWindowsConfirmed(deviceId: "dev-999")   // confirmation for another device
         drainMain()

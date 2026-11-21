@@ -72,7 +72,20 @@ Options ParseOptions(const std::string& commandLine) {
         } else if (arg.rfind("--", 0) == 0) {
             o.warnings.push_back("Ignoring unknown option: " + arg);
         } else if (o.macAddress.empty()) {
-            o.macAddress = arg;
+            // "192.168.1.5" or "192.168.1.5:9886" (DEVICES.md D2: a second copy of the Mac app)
+            const size_t colon = arg.find(':');
+            o.macAddress = arg.substr(0, colon);
+            if (colon != std::string::npos) {
+                const std::string port = arg.substr(colon + 1);
+                const int value = std::atoi(port.c_str());
+                const bool digits = !port.empty() && port.size() <= 5 &&
+                                    std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; });
+                if (digits && value >= 1 && value <= 65535) {
+                    o.macPort = static_cast<uint16_t>(value);
+                } else {
+                    o.warnings.push_back("Ignoring the port in " + arg + ": use address:port, e.g. 192.168.1.5:9886");
+                }
+            }
         } else {
             o.warnings.push_back("Ignoring extra argument: " + arg);
         }

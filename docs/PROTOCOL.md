@@ -10,9 +10,9 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 
 | Channel | Port | Direction | Carries |
 |---|---|---|---|
-| TCP | 9876 (Mac listens) | both | handshake, control, input, clipboard, statistics |
+| TCP | 9876 (Mac listens; a second copy of the app 9886, …) | both | handshake, control, input, clipboard, statistics. The PC connects to the port the Bonjour service announces (from D2 on; before, always 9876) |
 | UDP | 9877 (PC listens) | Mac → PC | video |
-| mDNS | 5353 | — | the Mac advertises `_externaldisplay._tcp` |
+| mDNS | 5353 | — | the Mac advertises `_externaldisplay._tcp` with a TXT record ([below](#bonjour-txt-record)) |
 
 ## Header (28 bytes, every message)
 
@@ -31,8 +31,8 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 
 | Type | Name | Direction | Payload | Encrypted |
 |---|---|---|---|---|
-| 0x01 | HELLO | PC → Mac | 162 bytes (below) | no |
-| 0x80 | KEY_EXCHANGE | Mac → PC | 73 bytes | no |
+| 0x01 | HELLO | PC → Mac | 162 bytes, then an extension from D2 on (below) | no |
+| 0x80 | KEY_EXCHANGE | Mac → PC | 73 bytes, then the Mac's identity when asked (below) | no |
 | 0x84 | KEY_REVEAL | PC → Mac | 65 bytes: PC's ephemeral public key | no |
 | 0x81 | PAIR_CONFIRM | PC → Mac | 32 bytes: HMAC(confirm-win, TH) | no |
 | 0x82 | PAIR_ACCEPT | Mac → PC | 40 bytes: newlyPaired u8, 7 reserved, HMAC(confirm-mac, TH) | no |
@@ -60,22 +60,82 @@ DISCONNECT, and the PC only the handshake messages, PING, PONG and DISCONNECT. A
 authentication anything unencrypted closes the connection. The one exception is a PONG that was
 already in flight.
 
-### HELLO (162 bytes)
+### HELLO (162 bytes, then the extension)
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 64 | receiver name, UTF-8, zero-padded |
+| 0 | 64 | receiver name, UTF-8, zero-padded: the name chosen on the PC (F7), else the computer's name. At most 63 bytes, whole characters |
 | 64 | 2 | UDP port |
 | 66 | 64 | device ID (random UUID, identifies a paired receiver) |
 | 130 | 32 | commitment = SHA-256(PC's ephemeral public key) |
+| 162 | … | extension records (from D2 on; [below](#handshake-extensions)) |
 
-### KEY_EXCHANGE (73 bytes)
+### KEY_EXCHANGE (73 bytes, then the Mac's identity)
 
 | Offset | Size | Field |
 |---:|---:|---|
 | 0 | 1 | mode: 0 = new pairing, 1 = paired |
-| 1 | 7 | reserved |
+| 1 | 1 | flags: bit 0 = this Mac reads handshake extensions (set by every Mac from D2 on). 0.1.0: reserved, 0 |
+| 2 | 6 | reserved |
 | 8 | 65 | Mac's ephemeral P-256 public key, X9.63 uncompressed (`04 | X | Y`) |
+| 73 | … | extension records: the Mac's ID and name, only when HELLO had an extension |
+
+### Handshake extensions
+
+Protocol 2 grew in [DEVICES.md](../DEVICES.md) D2 without a version bump: a 0.1.0 app and a
+newer one still connect and pair.
+
+An extension is a list of records: type (1 byte), length (1 byte), value. Unknown types are
+skipped, and still hashed. A record cut short, a type given twice, a known type with the wrong
+length, or text that is not UTF-8 make the extension invalid, and the handshake is refused.
+
+| Type | Name | In | Value |
+|---|---|---|---|
+| 0x01 | app version | HELLO, KEY_EXCHANGE | UTF-8, 1–32 bytes, e.g. "0.2.0" |
+| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name |
+| 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
+| 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
+
+**Which bytes are hashed.** Each side hashes exactly what crossed the network. The Mac hashes
+the whole HELLO it received and the whole KEY_EXCHANGE it sent. The PC hashes the whole
+KEY_EXCHANGE it received. If the flag (KEY_EXCHANGE byte 1, bit 0) is set, it also hashes the
+whole HELLO it sent. If the flag is clear (a 0.1.0 Mac), it hashes only the first 162 bytes of
+its HELLO, because that is all a 0.1.0 Mac hashes.
+
+| PC | Mac | What happens |
+|---|---|---|
+| D2 or newer | D2 or newer | HELLO carries the extension; KEY_EXCHANGE sets the flag and carries the Mac's ID and name |
+| D2 or newer | 0.1.0 | the Mac reads the first 162 bytes and sets no flag: no identity, the PC knows the Mac by its address and service name |
+| 0.1.0 | D2 or newer | no extension: the Mac sets the flag (a 0.1.0 PC ignores it and hashes it) and sends no identity |
+
+**Nothing can be removed unnoticed.** The flag is set even when the Mac sends no records. So a
+Mac from D2 on cannot be made to look like a 0.1.0 Mac: clearing the flag changes bytes the Mac
+hashed. A PC that sent an extension and gets the flag without a Mac ID stops at once. Any other
+change gives the two sides different transcripts. In a new pairing the codes on the two screens
+then differ; in a paired connection the Mac's proof (PAIR_ACCEPT) does not verify. The loopback
+test checks all three cases through a proxy that changes the bytes on the way
+([TESTING.md](TESTING.md)).
+
+The identity is a claim until PAIR_ACCEPT verifies. Before that the PC only shows the name in the
+code prompt; the code covers it. After that the PC stores the Mac's ID and name with the
+pairing.
+
+### Bonjour TXT record
+
+From D2 on the Mac's service carries a TXT record, so the PC can list the Mac by its chosen name
+before connecting:
+
+| Key | Value |
+|---|---|
+| `id` | the Mac ID: 32 hex digits |
+| `name` | the name chosen on the Mac (the service name holds it too, cut to fit 63 bytes with the `ExternalDisplay-` prefix) |
+| `app` | the app version |
+| `proto` | the protocol version, `2` |
+
+It is only a hint for the list: the handshake proves who the Mac is. The PC reads keys without
+regard to case, uses only the first occurrence of a key (RFC 6763), drops an `id` that is not
+32 hex digits, and shows names cleaned: no control or text-direction characters, at most
+63 bytes. A 0.1.0 Mac has no TXT keys and is listed by its service name.
 
 ### Loss repair (VIDEO_PARITY)
 
@@ -151,6 +211,7 @@ HELLO (name, port, device ID, SHA-256(eW))  ───────────▶
 KEY_REVEAL (eW)                             ───────────▶  check SHA-256(eW) = commitment
         both: Z  = ECDH(e, e')                           (32-byte x-coordinate, big-endian)
               TH = SHA-256("EXDP/2 handshake" | HELLO | KEY_EXCHANGE | KEY_REVEAL)
+                   (the payloads as they crossed, extensions included: see above)
               K(label) = HKDF-SHA256(IKM = Z [| pairing key], salt = TH, info = "EXDP/2 " + label)
 
  new pairing: user types the 6-digit code from K("sas") into the PC; PC checks it
@@ -163,6 +224,39 @@ PAIR_CONFIRM (HMAC(K("confirm win"), TH))   ───────────▶
   6 digits.
 - **Pairing key:** `K("pairing key")`. Both sides store it after a new pairing; it is never sent.
 - **Session keys:** `K("control m2w")`, `K("control w2m")`, `K("video m2w")`.
+
+### Device IDs, and which key for which Mac (DEVICES.md D3)
+
+A Mac decides "paired" or "new pairing" from the device ID in HELLO alone: that is all a 0.1.0
+Mac looks at. The PC keeps one record per Mac: name, ID, key, and the device ID it sends that
+Mac. Two designs were compared:
+
+| | (a) a device ID per Mac | (b) one device ID, plus a "no key for you" signal |
+|---|---|---|
+| Pair again with one Mac | that Mac gets a fresh device ID: it sees a new PC | needs a new HELLO record, which only Macs from D3 on would understand |
+| 0.1.0 Mac | works: it only looks at the device ID | "pair again" impossible without forgetting the PC on the Mac |
+| Typed address (no Mac ID before HELLO) | at most one more connection, with the right device ID | no extra connection |
+| Changes on the Mac | none | the signal, and a new storage rule |
+
+**Chosen: (a).** In its light form, the PC sends its main device ID (`device_id.dat`) to every
+Mac. Only a Mac it pairs with again gets a device ID of its own, so updating needs no new
+pairing. With a typed address the PC sends the main ID. If KEY_EXCHANGE then shows a Mac whose
+record has its own ID, the PC connects once more with that ID.
+
+**After KEY_EXCHANGE** (`PairingPolicy`, unit-tested):
+
+| The Mac says | This PC | Then |
+|---|---|---|
+| paired | holds its key under the device ID sent | the stored key |
+| paired | holds no key for it (it was forgotten here) | ask; on yes, a device ID of its own for that Mac and a new pairing |
+| new pairing | holds no key for it | the code, as always |
+| new pairing | holds its key | **ask first**: the Mac forgot this PC, or it is not that Mac. KEY_REVEAL is held back, so the Mac shows nothing until the user agrees |
+| refuses the key (PAIR_REJECT "unknown device") | — | ask; on yes, a device ID of its own and a new pairing |
+
+A record is never deleted on a Mac's word (DEVICES.md rule 5). The old key goes only when the new
+pairing with that Mac succeeds, or when the user forgets the Mac (Delete in the list). Macs
+without an ID (apps from before D2) share one record, as in 0.1.0. The 0.1.0 pairing carries
+over with the update: it is tried with the Mac used last and attached to the Mac it works with.
 
 ## Encryption (AES-256-GCM)
 
@@ -211,3 +305,6 @@ a keyframe.
 - Layout changes need a version bump and matching tests on both sides.
 - New message types do not: both sides ignore types they don't know, and a feature that needs
   new messages is only used once the other side asked for it (RECEIVER_CAPS).
+- New handshake records do not either ([handshake extensions](#handshake-extensions)): unknown
+  types are skipped and still hashed. A new record that matters for security needs its own
+  feature bit, so that a peer that cannot read it is not asked for it.

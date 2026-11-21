@@ -22,6 +22,7 @@ import Foundation
 struct PairingRequest: Equatable {
     let deviceId: String
     let deviceName: String
+    let deviceAddress: String        // where the request comes from (DEVICES.md D2)
     let verificationCode: String     // shown to the user only, never logged
     var windowsConfirmed: Bool       // Windows entered the right code
 }
@@ -40,6 +41,8 @@ final class PairingManager: ObservableObject {
         let id: String
         let name: String
         let pairedAt: Date
+        /// The name, with a short tag from the ID when two PCs share it
+        var label: String = ""
     }
 
     /// Called on the main thread when the user approves or rejects `request`
@@ -76,11 +79,11 @@ final class PairingManager: ObservableObject {
 
     // ── Pairing requests (network queue → main) ─────────────────────────────
 
-    func beginRequest(deviceId: String, deviceName: String, verificationCode: String) {
-        let request = PairingRequest(deviceId: deviceId, deviceName: deviceName,
+    func beginRequest(deviceId: String, deviceName: String, address: String, verificationCode: String) {
+        let request = PairingRequest(deviceId: deviceId, deviceName: deviceName, deviceAddress: address,
                                      verificationCode: verificationCode, windowsConfirmed: false)
         DispatchQueue.main.async { [weak self] in self?.request = request }
-        Log.info(.pairing, "Pairing request from '\(deviceName)' — waiting for the code on Windows")
+        Log.info(.pairing, "Pairing request from '\(deviceName)' at \(address) — waiting for the code on Windows")
     }
 
     func markWindowsConfirmed(deviceId: String) {
@@ -118,6 +121,19 @@ final class PairingManager: ObservableObject {
         lock.unlock()
         save()
         Log.info(.pairing, "Paired with '\(deviceName)'")
+    }
+
+    /// A paired PC connected with another name (only after it authenticated)
+    func updateName(deviceId: String, name: String) {
+        lock.lock()
+        guard let stored = devices[deviceId], stored.name != name, !name.isEmpty else {
+            lock.unlock()
+            return
+        }
+        devices[deviceId] = StoredDevice(name: name, pairingKey: stored.pairingKey, pairedAt: stored.pairedAt)
+        lock.unlock()
+        save()
+        Log.info(.pairing, "'\(stored.name)' is now called '\(name)'")
     }
 
     /// Forget a receiver: it must pair again
@@ -167,10 +183,24 @@ final class PairingManager: ObservableObject {
 
     private func publishDeviceList() {
         lock.lock()
-        let list = devices.map { PairedDeviceInfo(id: $0.key, name: $0.value.name, pairedAt: $0.value.pairedAt) }
+        let list = Self.labelled(devices.map { PairedDeviceInfo(id: $0.key, name: $0.value.name, pairedAt: $0.value.pairedAt) })
             .sorted { $0.pairedAt > $1.pairedAt }
         lock.unlock()
         DispatchQueue.main.async { [weak self] in self?.pairedDevices = list }
+    }
+
+    /// Two PCs with the same name get the first characters of their IDs
+    /// ("Office PC · 3f2a"), so the right one can be forgotten
+    static func labelled(_ list: [PairedDeviceInfo]) -> [PairedDeviceInfo] {
+        var count: [String: Int] = [:]
+        for device in list { count[device.name.lowercased(), default: 0] += 1 }
+        return list.map { device in
+            var labelled = device
+            let tag = String(device.id.filter { $0.isHexDigit }.prefix(4)).lowercased()
+            labelled.label = count[device.name.lowercased(), default: 0] > 1 && !tag.isEmpty
+                ? "\(device.name) · \(tag)" : device.name
+            return labelled
+        }
     }
 
     private func removeLegacyPairings() {

@@ -150,7 +150,8 @@ struct FragmentHeader {
 
 // ── Control Message Payloads ────────────────────────────────────────────────
 
-/// HELLO payload (Windows → Mac, 162 bytes)
+/// HELLO payload (Windows → Mac): 162 bytes, then an extension from PCs of
+/// DEVICES.md D2 on (HandshakeExtension)
 struct HelloPayload {
     static let size = 162
 
@@ -158,6 +159,7 @@ struct HelloPayload {
     var udpPort: UInt16 = ProtocolConstants.udpPort
     var deviceId: String = ""             // identifies a paired receiver
     var commitment = Data(count: 32)      // SHA256(Windows' ephemeral public key)
+    var extensionData = Data()            // after the 162 bytes; empty from a 0.1.0 PC
 
     func serialize() -> Data {
         var data = Data()
@@ -166,6 +168,7 @@ struct HelloPayload {
         data.append(Self.fixedField(deviceId, size: 64))
         data.append(commitment.prefix(32))
         data.append(Data(count: 32 - min(commitment.count, 32)))
+        data.append(extensionData)
         return data
     }
 
@@ -178,6 +181,7 @@ struct HelloPayload {
         h.udpPort = data.readLE(at: &offset)
         h.deviceId = data.subdata(in: base + 66..<base + 130).nullTerminatedUTF8String()
         h.commitment = data.subdata(in: base + 130..<base + 162)
+        h.extensionData = data.subdata(in: base + 162..<data.endIndex)
         return h
     }
 
@@ -202,18 +206,192 @@ enum HandshakeMode: UInt8 {
     case paired     = 1   // stored pairing key mixed into the keys
 }
 
-/// KEY_EXCHANGE payload (Mac → Windows, 73 bytes)
+/// KEY_EXCHANGE payload (Mac → Windows): 73 bytes, then this Mac's ID and
+/// name when the PC's HELLO asked for them (DEVICES.md D2)
 struct KeyExchangePayload {
     static let size = 8 + KeySchedule.publicKeySize
 
     var mode: HandshakeMode = .newPairing
+    /// The first reserved byte. A 0.1.0 PC ignores it but hashes it, so it
+    /// tells a new PC that this Mac reads HELLO extensions: a Mac that answers
+    /// without an extension although asked was changed on the way.
+    var flags: UInt8 = HandshakeExtension.keyExchangeFlagExtensions
     var publicKey = Data(count: KeySchedule.publicKeySize)
+    var extensionData = Data()
 
     func serialize() -> Data {
-        var data = Data([mode.rawValue])
-        data.append(Data(count: 7))
+        var data = Data([mode.rawValue, flags])
+        data.append(Data(count: 6))
         data.append(publicKey)
+        data.append(extensionData)
         return data
+    }
+}
+
+// ── Handshake extensions (DEVICES.md D2, docs/PROTOCOL.md) ──────────────────
+//
+// Protocol 2 grows without a version bump. A PC from D2 on appends records to
+// HELLO; this Mac then appends its ID and name to KEY_EXCHANGE, and always sets
+// keyExchangeFlagExtensions. Both sides hash exactly the bytes that crossed
+// the network, so a change or a removal on the way makes the handshake fail.
+// A 0.1.0 Mac hashes only the first 162 bytes of HELLO and sets no flag; a
+// 0.1.0 PC sends no records and gets none.
+//
+// A record: type (1 byte), length (1 byte), value. Unknown types are skipped
+// (still hashed). Cut short, a type twice, a known type with a wrong length or
+// text that is not UTF-8: the whole extension is invalid.
+
+enum HandshakeExtension {
+    static let keyExchangeFlagExtensions: UInt8 = 0x01
+
+    enum RecordType: UInt8 {
+        case appVersion = 0x01    // HELLO and KEY_EXCHANGE: UTF-8, 1–32 bytes
+        case features   = 0x02    // HELLO: u32 little-endian
+        case macId      = 0x03    // KEY_EXCHANGE: 16 bytes
+        case name       = 0x04    // KEY_EXCHANGE: UTF-8, 1–63 bytes
+    }
+
+    /// HELLO features: send the Mac's ID and name
+    static let featureMacIdentity: UInt32 = 1 << 0
+
+    static let macIdSize = 16
+    static let maxNameBytes = 63
+    static let maxVersionBytes = 32
+
+    struct Hello: Equatable {
+        var appVersion = ""
+        var features: UInt32 = 0
+    }
+
+    struct Mac: Equatable {
+        var id: Data? = nil       // 16 bytes
+        var name = ""
+        var appVersion = ""
+    }
+
+    static func encode(_ hello: Hello) -> Data {
+        var data = Data()
+        appendText(&data, .appVersion, hello.appVersion, maxBytes: maxVersionBytes)
+        var features = Data()
+        features.appendLE(hello.features)
+        appendRecord(&data, .features, features)
+        return data
+    }
+
+    static func encode(_ mac: Mac) -> Data {
+        var data = Data()
+        appendText(&data, .appVersion, mac.appVersion, maxBytes: maxVersionBytes)
+        if let id = mac.id, id.count == macIdSize { appendRecord(&data, .macId, id) }
+        appendText(&data, .name, mac.name, maxBytes: maxNameBytes)
+        return data
+    }
+
+    static func parseHello(_ data: Data) -> Hello? {
+        var hello = Hello()
+        let ok = forEachRecord(data) { type, value in
+            switch RecordType(rawValue: type) {
+            case .appVersion:
+                guard let text = text(value, maxBytes: maxVersionBytes) else { return false }
+                hello.appVersion = text
+            case .features:
+                guard value.count == 4 else { return false }
+                var offset = value.startIndex
+                hello.features = value.readLE(at: &offset)
+            default:
+                break   // a later version's record
+            }
+            return true
+        }
+        return ok ? hello : nil
+    }
+
+    static func parseMac(_ data: Data) -> Mac? {
+        var mac = Mac()
+        let ok = forEachRecord(data) { type, value in
+            switch RecordType(rawValue: type) {
+            case .appVersion:
+                guard let text = text(value, maxBytes: maxVersionBytes) else { return false }
+                mac.appVersion = text
+            case .macId:
+                guard value.count == macIdSize else { return false }
+                mac.id = Data(value)
+            case .name:
+                guard let text = text(value, maxBytes: maxNameBytes) else { return false }
+                mac.name = text
+            default:
+                break
+            }
+            return true
+        }
+        return ok ? mac : nil
+    }
+
+    // ── Records ──
+
+    private static func appendRecord(_ data: inout Data, _ type: RecordType, _ value: Data) {
+        data.append(type.rawValue)
+        data.append(UInt8(value.count))
+        data.append(value)
+    }
+
+    private static func appendText(_ data: inout Data, _ type: RecordType, _ text: String, maxBytes: Int) {
+        let bytes = Data(text.utf8)
+        guard !bytes.isEmpty, bytes.count <= maxBytes else { return }   // callers keep to the limits
+        appendRecord(&data, type, bytes)
+    }
+
+    /// False when a record is cut short, a type comes twice or visit refuses one
+    private static func forEachRecord(_ data: Data, _ visit: (UInt8, Data) -> Bool) -> Bool {
+        var seen = Set<UInt8>()
+        var pos = data.startIndex
+        while pos < data.endIndex {
+            guard data.endIndex - pos >= 2 else { return false }
+            let type = data[pos]
+            let size = Int(data[pos + 1])
+            pos += 2
+            guard data.endIndex - pos >= size, seen.insert(type).inserted else { return false }
+            guard visit(type, data.subdata(in: pos..<pos + size)) else { return false }
+            pos += size
+        }
+        return true
+    }
+
+    /// Strict UTF-8, 1…maxBytes long
+    private static func text(_ value: Data, maxBytes: Int) -> String? {
+        guard !value.isEmpty, value.count <= maxBytes else { return nil }
+        return String(bytes: value, encoding: .utf8)
+    }
+}
+
+// ── Names on screen (DEVICES.md D2) ─────────────────────────────────────────
+
+enum DeviceName {
+    /// A name for the screen, by the same rules as the PC's SanitizeName: tabs
+    /// and line breaks become spaces; control characters, writing-direction
+    /// controls and invisible characters are removed; no spaces at either end
+    /// and none twice; at most maxBytes of UTF-8, cut between characters.
+    static func sanitized(_ text: String, maxBytes: Int = HandshakeExtension.maxNameBytes) -> String {
+        var out = ""
+        var bytes = 0
+        for scalar in text.unicodeScalars {
+            var value = scalar.value
+            if value == 0x09 || value == 0x0A || value == 0x0D || value == 0x2028 || value == 0x2029 { value = 0x20 }
+            if hidden(value) { continue }
+            if value == 0x20 && (out.isEmpty || out.hasSuffix(" ")) { continue }
+            guard let kept = Unicode.Scalar(value) else { continue }
+            let size = String(kept).utf8.count
+            if bytes + size > maxBytes { break }
+            out.unicodeScalars.append(kept)
+            bytes += size
+        }
+        while out.hasSuffix(" ") { out.removeLast() }
+        return out
+    }
+
+    private static func hidden(_ v: UInt32) -> Bool {
+        v < 0x20 || (0x7F...0x9F).contains(v) || v == 0x061C || v == 0x200B || v == 0x200E || v == 0x200F
+            || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0xFEFF || v == 0xFFFE
+            || v == 0xFFFF
     }
 }
 

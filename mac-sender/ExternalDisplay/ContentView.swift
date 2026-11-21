@@ -22,6 +22,8 @@ struct ContentView: View {
         ("1920×1200", 1920, 1200),
     ]
     @State private var selectedResolution = 0
+    @State private var editingName = false     // "Name shown on PCs" (DEVICES.md D2)
+    @State private var nameDraft = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -109,12 +111,54 @@ struct ContentView: View {
                 .font(.caption)
                 .help("The preview copies frames from the GPU; leave it off to save CPU and battery")
 
+            Button {
+                nameDraft = engine.identity.chosenName.isEmpty ? engine.identity.computerName
+                                                               : engine.identity.chosenName
+                editingName = true
+            } label: {
+                Label(engine.identity.name, systemImage: "laptopcomputer")
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .help("The name PCs show for this Mac. Click to change it.")
+            .popover(isPresented: $editingName, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Name shown on PCs")
+                        .font(.headline)
+                    TextField(engine.identity.computerName, text: $nameDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 280)
+                        .onSubmit {
+                            engine.setMacName(nameDraft)
+                            editingName = false
+                        }
+                    Text("Empty: the computer's name. PCs tell two Macs with the same name apart by "
+                         + "this Mac's ID, \(engine.identity.shortTag)….")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 280, alignment: .leading)
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { editingName = false }
+                        Button("Save") {
+                            engine.setMacName(nameDraft)
+                            editingName = false
+                        }
+                        .keyboardShortcut(.defaultAction)
+                    }
+                }
+                .padding(14)
+            }
+
             Menu {
                 if engine.pairingManager.pairedDevices.isEmpty {
                     Text("No paired PCs yet")
                 } else {
                     ForEach(engine.pairingManager.pairedDevices) { device in
-                        Button("Forget “\(device.name)”") {
+                        Button("Forget “\(device.label)”") {
                             engine.pairingManager.unpair(deviceId: device.id)
                         }
                     }
@@ -223,7 +267,7 @@ struct ContentView: View {
                 .font(.title2)
                 .foregroundStyle(.secondary)
 
-            Text("External Display")
+            Text(AppInstance.number == 1 ? "External Display" : "External Display — copy \(AppInstance.number)")
                 .font(.headline)
 
             Spacer()

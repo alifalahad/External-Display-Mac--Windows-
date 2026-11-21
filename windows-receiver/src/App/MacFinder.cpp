@@ -7,11 +7,8 @@
 
 #include <Windows.h>
 #include <algorithm>
-#include <fstream>
 
-namespace {
-
-std::string SettingsPath() {
+std::string ReceiverSettingsPath() {
     char exePath[MAX_PATH];
     GetModuleFileNameA(nullptr, exePath, MAX_PATH);
     std::string path(exePath);
@@ -20,24 +17,29 @@ std::string SettingsPath() {
     return path + "receiver-settings.txt";
 }
 
-} // namespace
-
 MacFinder::MacFinder() {
     WSAStartup(MAKEWORD(2, 2), &wsa_);
     discovery_.setDiscoveryCallback([this](const DiscoveredService& svc) {
         if (svc.ipAddress.empty()) return;
+        const FoundMac mac{ svc.name, svc.ipAddress, svc.port, svc.txt.macId, svc.txt.name };
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& mac : found_) {
-            if (mac.name == svc.name) {
-                if (mac.address != svc.ipAddress) {
-                    LOG_INFO("Discovery") << FriendlyMacName(svc.name) << " moved to " << svc.ipAddress;
+        for (auto& known : found_) {
+            if (known.name == svc.name) {
+                if (known.address != mac.address) {
+                    LOG_INFO("Discovery") << MacDisplayName(mac) << " moved to " << mac.address;
                 }
-                mac.address = svc.ipAddress;
+                if (MacDisplayName(known) != MacDisplayName(mac)) {
+                    LOG_INFO("Discovery") << MacDisplayName(known) << " is now called " << MacDisplayName(mac);
+                }
+                known = mac;
                 return;
             }
         }
-        found_.push_back({ svc.name, svc.ipAddress });
-        LOG_INFO("Discovery") << "Found " << FriendlyMacName(svc.name) << " at " << svc.ipAddress;
+        found_.push_back(mac);
+        LOG_INFO("Discovery") << "Found " << MacDisplayName(mac) << " at " << mac.address << ":"
+                              << (mac.port ? mac.port : 9876)
+                              << (mac.id.empty() ? std::string(" (a Mac app from before D2)")
+                                                 : " (ID " + mac.id.substr(0, 4) + "…)");
     });
     // DEVICES.md D1: a Mac that quits (goodbye) or stops answering leaves the list
     discovery_.setServiceRemovedCallback([this](const std::string& name) {
@@ -60,26 +62,14 @@ std::vector<FoundMac> MacFinder::found() const {
     return found_;
 }
 
-std::string MacFinder::RememberedMac() {
-    std::ifstream file(SettingsPath());
-    std::string line;
-    while (std::getline(file, line)) {
-        if (line.rfind("last_mac=", 0) == 0) return line.substr(9);
-    }
-    return {};
-}
-
-void MacFinder::RememberMac(const std::string& serviceName) {
-    std::ofstream file(SettingsPath(), std::ios::trunc);
-    file << "last_mac=" << serviceName << "\n";
-}
-
-std::string FindMacAddress(const std::string& serviceName, int timeoutMs, const std::function<bool()>& keepGoing) {
+std::string FindMacAddress(const std::string& macId, const std::string& serviceName, int timeoutMs,
+                           const std::function<bool()>& keepGoing) {
+    if (macId.empty() && serviceName.empty()) return {};
     MacFinder finder;
     for (int waited = 0; waited < timeoutMs; waited += 100) {
         if (keepGoing && !keepGoing()) return {};
         for (const auto& mac : finder.found()) {
-            if (serviceName.empty() || mac.name == serviceName) return mac.address;
+            if (macId.empty() ? mac.name == serviceName : mac.id == macId) return mac.address;
         }
         Sleep(100);
     }

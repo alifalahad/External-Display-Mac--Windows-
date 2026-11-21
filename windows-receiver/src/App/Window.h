@@ -85,6 +85,8 @@ public:
     }
     // F4 pressed: pointer drawn here ↔ pointer in the video
     bool TakePointerToggle()     { bool t = pointerToggle_; pointerToggle_ = false; return t; }
+    // F7 pressed: change the name Macs show for this PC (DEVICES.md D2)
+    bool TakeRenameRequest()     { bool r = renameRequested_; renameRequested_ = false; return r; }
 
     // ── Display path (docs/SMOOTHNESS.md, step 3) ──────────────────────────────
     // DPI of the window's monitor (96 = 100 %): the receiver is per-monitor
@@ -124,6 +126,7 @@ private:
     bool mouseMoved_      = false;
     int  mouseX_ = -1, mouseY_ = -1;
     bool pointerToggle_   = false;
+    bool renameRequested_ = false;
 
     UINT dpi_             = 96;
     bool presentToggle_   = false;

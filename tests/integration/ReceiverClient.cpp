@@ -36,8 +36,28 @@
 // 120 Hz (step 7): every run tells the Mac its screen runs at 60 Hz, and the
 // stream must stay at ~60 FPS; except
 //   fps120        a 120 Hz screen: ~120 FPS, captured ~8.3 ms apart
+// Identity (DEVICES.md D2): after every session the Mac's ID and name must be
+// verified and stored with the pairing (EXDP_EXPECT_MAC_ID=0: a Mac app from
+// before D2, which has none). Through mitm-proxy.py nothing may work:
+//   tampered-id     one bit of the Mac's ID changed in KEY_EXCHANGE
+//   stripped        the Mac's ID and name removed, and its "I read extensions"
+//                   flag cleared: it looks like a 0.1.0 Mac
+//   stripped-hello  the receiver's HELLO extension removed: the Mac does not
+//                   send its ID, and the receiver notices
+// Every paired Mac (DEVICES.md D3), with run-loopback.sh starting the right
+// harness; EXDP_EXPECT_RECORDS checks how many Macs are paired afterwards:
+//   pretend-new     a Mac with A's ID and none of its keys asks for a new
+//                   pairing: the receiver asks the user (who says nothing);
+//                   no code, no session, A's key untouched
+//   pretend-key     the same Mac holding the wrong key refuses this PC's key:
+//                   asked again, nothing deleted
+//   forget-paired   the user forgets the Mac named EXDP_FORGET_NAME first,
+//                   then connects as in "paired"
+//   mac-forgot      the Mac forgot this PC: asked, the user says yes, the code,
+//                   a new key replaces the old one
+//   impostor        (above) now: the user is asked and says yes
 //
-//   ReceiverClient <host> <seconds> <code-file> <mode>
+//   ReceiverClient <host[:port]> <seconds> <code-file> <mode>
 // =============================================================================
 
 #include "Network/StreamReceiver.h"
@@ -51,6 +71,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
@@ -58,10 +79,24 @@
 
 int main(int argc, char** argv) {
     std::string host = argc > 1 ? argv[1] : "127.0.0.1";
+    uint16_t port = exdp::TCP_PORT;
+    if (host.find(':') != std::string::npos) {   // through the proxy (D2)
+        port = static_cast<uint16_t>(atoi(host.c_str() + host.find(':') + 1));
+        host = host.substr(0, host.find(':'));
+    }
     int seconds = argc > 2 ? atoi(argv[2]) : 15;
     std::string codeFile = argc > 3 ? argv[3] : "code.txt";
     const std::string mode = argc > 4 ? argv[4] : "pair";
-    const bool streams = mode != "rejected";
+    const bool tampered = mode == "tampered-id" || mode == "stripped" || mode == "stripped-hello";
+    const bool pretender = mode == "pretend-new" || mode == "pretend-key";   // D3
+    const bool sayYes = mode == "impostor" || mode == "mac-forgot";            // to "pair again?"
+    const char* expectIdEnv = std::getenv("EXDP_EXPECT_MAC_ID");
+    const bool expectMacId = !(expectIdEnv && std::string(expectIdEnv) == "0");
+    const char* nameEnv = std::getenv("EXDP_EXPECT_MAC_NAME");
+    const std::string expectedName = nameEnv ? nameEnv : "Loopback Mac";
+    const char* recordsEnv = std::getenv("EXDP_EXPECT_RECORDS");
+    const int expectedRecords = recordsEnv ? atoi(recordsEnv) : -1;
+    const bool streams = mode != "rejected" && !tampered && !pretender;
     const bool lossy = mode == "lossy" || mode == "lossy-nofec";
     const bool repair = mode != "lossy-nofec";             // parity + pacing asked for
     const bool narrow = mode == "narrow" || mode == "narrow-tiers";
@@ -73,7 +108,23 @@ int main(int argc, char** argv) {
 
     PairingManager pm;
     pm.initialize();
-    if (mode == "impostor") pm.savePairing("Mac", std::vector<uint8_t>(32, 0x42));   // wrong key
+    if (mode == "impostor") {
+        // A wrong key for every Mac this PC knows (the Mac knows the device ID)
+        for (PairedMac mac : pm.pairedMacs()) {
+            mac.key = std::vector<uint8_t>(32, 0x42);
+            pm.savePairing(mac);
+        }
+    }
+    if (mode == "forget-paired") {
+        const char* forgetName = std::getenv("EXDP_FORGET_NAME");
+        for (const PairedMac& mac : pm.pairedMacs()) {
+            if (forgetName && mac.name == forgetName) {
+                std::printf("[Client] forgetting %s\n", mac.name.c_str());
+                pm.forget(mac.macId, "");
+            }
+        }
+    }
+    const std::vector<PairedMac> recordsBefore = pm.pairedMacs();   // D3: what nobody may delete
     StreamReceiver rx;
     rx.setPairingManager(&pm);
 
@@ -140,13 +191,27 @@ int main(int argc, char** argv) {
             PointerPosition p;
             if (ParsePointerPosition(d, n, p)) positions.push_back(p); else malformedPointer++;
         });
-    rx.connect(host);
+    rx.connect(host, port);
 
     int codeRequests = 0;
+    int pairAgainQuestions = 0;
+    StreamReceiver::PairAgainReason lastReason = StreamReceiver::PairAgainReason::MacForgotUs;
     int64_t streamStartUs = 0;
     int pointerToggle = 0;
     int64_t end = PipelineClock::NowUs() + (int64_t)seconds * 1000000;
     while (PipelineClock::NowUs() < end) {
+        StreamReceiver::PairAgainRequest question;
+        if (rx.pairAgainPending(question)) {
+            if (pairAgainQuestions++ == 0) {
+                std::printf("[Client] asked to pair again (%s)%s\n",
+                            question.reason == StreamReceiver::PairAgainReason::MacForgotUs ? "the Mac does not know this PC"
+                            : question.reason == StreamReceiver::PairAgainReason::KeyRefused ? "the Mac refused the key"
+                                                                                              : "no key here",
+                            sayYes ? ": yes" : ": no answer");
+            }
+            lastReason = question.reason;
+            if (sayYes) rx.pairAgain();
+        }
         uint32_t req = 0;
         if (rx.takeCodeRequest(req)) {
             codeRequests++;
@@ -161,9 +226,11 @@ int main(int argc, char** argv) {
                 code[5] = code[5] == '9' ? '0' : static_cast<char>(code[5] + 1);   // one digit off
             }
             auto result = rx.submitVerificationCode(req, code);
-            std::printf("[Client] typed the code: %s\n",
-                        result == StreamReceiver::CodeResult::Sent ? "verified"
-                        : result == StreamReceiver::CodeResult::Mismatch ? "mismatch (refused)" : "expired");
+            if (codeRequests <= 3) {   // through the tampering proxy it repeats all run long
+                std::printf("[Client] typed the code: %s\n",
+                            result == StreamReceiver::CodeResult::Sent ? "verified"
+                            : result == StreamReceiver::CodeResult::Mismatch ? "mismatch (refused)" : "expired");
+            }
         }
         // What the Mac aims for and how long the queue is, every 100 ms
         if (streamStartUs && PipelineClock::NowUs() - lastRateSampleUs >= 100'000) {
@@ -215,7 +282,7 @@ int main(int argc, char** argv) {
     std::printf("[Client] RESULT frames=%zu timing=%zu keyframes=%zu badStartCodes=%zu expected=%llu "
                 "lost=%llu codeRequests=%d secure=%d paired=%d\n",
                 frames.size(), withTiming, keyframes, badStartCodes, (unsigned long long)st.framesExpected,
-                (unsigned long long)st.packetsLost, codeRequests, secure, pm.isPaired());
+                (unsigned long long)st.packetsLost, codeRequests, secure, !pm.pairedMacs().empty());
     std::printf("[Client] encode avg %.2f ms, network avg %.2f ms, RTT %.2f ms, clock +/-%.2f ms, "
                 "Mac stats %s (encode %.0f FPS, HW %d)\n",
                 encode.summary().avgMs, network.summary().avgMs, sync.smoothedRttMs, sync.errorBoundMs,
@@ -228,11 +295,20 @@ int main(int argc, char** argv) {
         const float t = static_cast<float>(i) / 99.0f;
         scriptedPath = p.visible && std::fabs(p.x - t) < 1e-6f && std::fabs(p.y - t) < 1e-6f;
     }
+    // The scripted arrow (the last image) must arrive with its opaque body. The
+    // real pointer's image shows whatever the Mac's pointer looks like at that
+    // moment (hidden while someone types, an app's own cursor): only noted.
     bool shapesDrawable = !shapes.empty();
-    for (const PointerShape& s : shapes) {
+    for (size_t n = 0; n < shapes.size(); n++) {
+        const PointerShape& s = shapes[n];
         bool opaque = false;
         for (size_t i = 3; i < s.bgra.size(); i += 4) opaque = opaque || s.bgra[i] == 255;
-        shapesDrawable = shapesDrawable && opaque && s.scale > 0;
+        if (n + 1 == shapes.size()) {
+            shapesDrawable = shapesDrawable && opaque && s.scale > 0;
+        } else {
+            shapesDrawable = shapesDrawable && s.scale > 0;
+            if (!opaque) std::printf("[Client] note: the real pointer's image %zu has no opaque pixel (hidden or faint)\n", n + 1);
+        }
     }
     if (!shapes.empty()) {
         const PointerShape& last = shapes.back();
@@ -325,6 +401,48 @@ int main(int argc, char** argv) {
 
     int failures = 0;
     auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
+    const exdp::MacIdentity macIdentity = rx.macIdentity();
+    std::printf("[Client] Mac identity: %s, %s, name '%s', Macs paired: %s\n",
+                macIdentity.hasId ? ("ID " + exdp::MacIdToHex(macIdentity.id).substr(0, 8) + "…").c_str() : "no ID",
+                rx.macIdentityVerified() ? "verified" : "not verified", macIdentity.name.c_str(),
+                std::to_string(pm.pairedMacs().size()).c_str());
+    if (expectedRecords >= 0) {
+        expect(static_cast<int>(pm.pairedMacs().size()) == expectedRecords, "the number of paired Macs afterwards");
+    }
+    auto keyOf = [](const std::vector<PairedMac>& macs, const std::string& id) {
+        for (const PairedMac& mac : macs) if (mac.macId == id) return mac.key;
+        return std::vector<uint8_t>();
+    };
+    const std::string claimedId = macIdentity.hasId ? exdp::MacIdToHex(macIdentity.id) : std::string();
+    if (pretender) {
+        // D3: a pretender with A's ID gets nothing, and A's record stays
+        expect(!secure && frames.empty(), "no session for a Mac with A's ID but not A's key");
+        expect(codeRequests == 0, "no code asked: the user was asked first, and said nothing");
+        expect(pairAgainQuestions > 0, "the user was asked whether to pair again");
+        expect(lastReason == (mode == "pretend-new" ? StreamReceiver::PairAgainReason::MacForgotUs
+                                                    : StreamReceiver::PairAgainReason::KeyRefused),
+               "the right question");
+        expect(!claimedId.empty() && !keyOf(recordsBefore, claimedId).empty() &&
+               keyOf(pm.pairedMacs(), claimedId) == keyOf(recordsBefore, claimedId),
+               "A's record and key are still there");
+        std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+        return failures ? 1 : 0;
+    }
+    if (tampered) {
+        // D2: changed on the way, so the two sides hashed different bytes
+        std::printf("[Client] %d code(s) asked through the proxy, none accepted\n", codeRequests);
+        expect(!secure, "no session through the tampering proxy");
+        expect(frames.empty(), "no video without authentication");
+        expect(!rx.macIdentityVerified(), "the Mac's identity was never verified");
+        if (mode == "stripped-hello") {
+            expect(codeRequests == 0, "no code asked: the missing ID is noticed before");
+        } else {
+            expect(codeRequests >= 1, "codes asked, and each refused (they differ on the two screens)");
+            expect(pm.pairedMacs().empty(), "nothing paired");
+        }
+        std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+        return failures ? 1 : 0;
+    }
     if (mode == "rejected") {
         expect(!secure, "no session after the Mac rejected");
         expect(frames.empty(), "no video without authentication");
@@ -335,9 +453,24 @@ int main(int argc, char** argv) {
         return failures ? 1 : 0;
     }
     expect(secure, "session authenticated and encrypted");
-    expect(pm.isPaired(), "pairing key stored");
-    if (mode == "pair" || mode == "impostor") expect(codeRequests == 1, "exactly one verification code asked");
-    if (mode == "paired") expect(codeRequests == 0, "no code asked (already paired)");
+    expect(!pm.pairedMacs().empty(), "pairing key stored");
+    if (expectMacId) {   // D2
+        expect(macIdentity.hasId && rx.macIdentityVerified(), "the Mac's ID came in the handshake and is verified");
+        expect(macIdentity.name == expectedName, "the Mac's chosen name came with it");
+        expect(macIdentity.hasId && !keyOf(pm.pairedMacs(), claimedId).empty(), "the Mac's ID is stored with the pairing");
+    } else {
+        expect(!macIdentity.hasId && !keyOf(pm.pairedMacs(), "").empty(), "a Mac app from before D2: no ID, still connects");
+    }
+    if (mode == "mac-forgot") {   // D3
+        expect(pairAgainQuestions > 0 && lastReason == StreamReceiver::PairAgainReason::MacForgotUs,
+               "asked first: the Mac no longer knows this PC");
+        expect(keyOf(pm.pairedMacs(), claimedId) != keyOf(recordsBefore, claimedId), "the new pairing replaced the old key");
+    }
+    if (mode == "impostor") expect(pairAgainQuestions > 0, "asked before pairing again (the key was refused)");
+    if (mode == "pair" || mode == "impostor" || mode == "mac-forgot") {
+        expect(codeRequests == 1, "exactly one verification code asked");
+    }
+    if (mode == "paired" || mode == "forget-paired") expect(codeRequests == 0, "no code asked (already paired)");
     if (mode == "wrongcode") expect(codeRequests == 2, "wrong code refused, a new code issued");
     // A drowning link delivers few frames, and keyframes (the largest) rarely complete
     if (!drowning && !pauses) {

@@ -31,6 +31,11 @@ xcodebuild -scheme ExternalDisplay -configuration Release -destination 'platform
 3. Create the virtual display, arrange it in System Settings → Displays, then click
    **Start Capture**.
 
+**A second copy, as "another Mac" for testing** ([DEVICES.md](../DEVICES.md) D2):
+`tools/second-mac.sh` builds `dist/External Display.app` the first time (again with `--build`
+after code changes) and starts it with `--instance=2`. The copy has its own ID, name ("… (copy
+2)"), pairings, TCP port 9886 and log (`sender-2.log`).
+
 ## Windows
 
 Use **"x64 Native Tools Command Prompt for VS"**. The plain "Developer Command Prompt" builds
@@ -51,8 +56,9 @@ cmake --build build --config Release
 ### Command line
 
 ```
-ExternalDisplayReceiver.exe [mac-ip] [options]
+ExternalDisplayReceiver.exe [mac-ip[:port]] [options]
   (no IP)                         find the Mac on the network (remembers the last one)
+  mac-ip:port                     a Mac app on another port, e.g. a second copy: 192.168.1.5:9886
   --gpu=high|low|default          GPU on hybrid laptops (also used for decoding)
   --renderer=full|compatible|software
                                   start lower in the renderer fallback chain
@@ -93,6 +99,8 @@ For people who don't have Xcode or Visual Studio ([INSTALL.md](INSTALL.md) is th
 ```bash
 # Mac → dist/ExternalDisplay-<version>.dmg (Apple Silicon and Intel)
 packaging/mac/make-app.sh
+# Only the app, for tools/second-mac.sh → dist/External Display.app
+packaging/mac/make-app.sh --app-only
 ```
 ```bat
 :: Windows, in the x64 Native Tools Command Prompt → dist\ExternalDisplayReceiver-<version>-win64.zip
@@ -121,11 +129,11 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
 See [TESTING.md](TESTING.md).
 
 ```bash
-# Mac (65 tests)
+# Mac (73 tests)
 cd mac-sender && xcodebuild test -scheme ExternalDisplay -destination 'platform=macOS'
 ```
 ```bat
-:: Windows (7 suites, 614 checks)
+:: Windows (9 suites, 814 checks)
 cmake -B build -DEXDP_BUILD_TESTS=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release

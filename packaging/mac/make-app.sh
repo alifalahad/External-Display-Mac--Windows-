@@ -6,13 +6,17 @@
 # bundle (External Display.app, with its Info.plist), signs it ad hoc, and packs
 # it with a link to Applications and the install guide into a disk image:
 #
-#   packaging/mac/make-app.sh      →  dist/ExternalDisplay-<version>.dmg
+#   packaging/mac/make-app.sh             →  dist/ExternalDisplay-<version>.dmg
+#   packaging/mac/make-app.sh --app-only  →  dist/External Display.app (for
+#                                            tools/second-mac.sh; no .dmg)
 #
 # Ad hoc, not notarized: the first start needs "Open Anyway" in System
 # Settings → Privacy & Security (docs/INSTALL.md). A Developer ID certificate
 # would remove that step (docs/SMOOTHNESS.md, N5).
 # =============================================================================
 set -euo pipefail
+APP_ONLY=0
+[ "${1:-}" = "--app-only" ] && APP_ONLY=1
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 VERSION=$(sed -n 's/^project(ExternalDisplayReceiver VERSION \([0-9.]*\).*/\1/p' "$ROOT/windows-receiver/CMakeLists.txt")
 BUILD_NUMBER=$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)
@@ -61,6 +65,15 @@ EOF
 plutil -lint "$APP/Contents/Info.plist" > /dev/null
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
+
+if [ $APP_ONLY -eq 1 ]; then
+    mkdir -p "$ROOT/dist"
+    rm -rf "$ROOT/dist/External Display.app"
+    ditto "$APP" "$ROOT/dist/External Display.app"
+    rm -rf "$WORK"
+    echo "Done: $ROOT/dist/External Display.app (for $ARCHS)"
+    exit 0
+fi
 
 cp "$ROOT/docs/INSTALL.md" "$STAGE/Read me first.txt"
 ln -s /Applications "$STAGE/Applications"

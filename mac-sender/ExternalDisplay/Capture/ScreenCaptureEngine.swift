@@ -74,13 +74,17 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     let virtualDisplayManager = VirtualDisplayManager()
 
     /// Pairing manager — handles secure device authentication
-    let pairingManager = PairingManager()
+    let pairingManager = PairingManager(directory: AppInstance.dataDirectory)
+
+    /// This Mac's ID and name as PCs see them (DEVICES.md D2)
+    let identity = MacIdentity(directory: AppInstance.dataDirectory, computerName: AppInstance.computerName)
 
     override init() {
         super.init()
         // Wire pairing manager to sender immediately so it's ready
         // before any connections arrive
         sender.pairingManager = pairingManager
+        sender.setIdentity(id: identity.id, name: identity.name)
         pairingManager.onDecision = { [weak self] deviceId, approved in
             self?.sender.resolvePairing(deviceId: deviceId, approved: approved)
         }
@@ -98,9 +102,20 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         pairingCancellable = pairingManager.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
+        identityCancellable = identity.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     private var pairingCancellable: AnyCancellable?
+    private var identityCancellable: AnyCancellable?
+
+    /// "Name shown on PCs" (main thread): announced at once, sent from the
+    /// next connection on. Empty: the computer's name.
+    func setMacName(_ text: String) {
+        let name = identity.setName(text)
+        sender.setIdentity(id: identity.id, name: name)
+    }
 
     // ── Internals ───────────────────────────────────────────────────────────
 

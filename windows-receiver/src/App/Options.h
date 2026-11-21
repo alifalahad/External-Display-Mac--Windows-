@@ -31,6 +31,7 @@
 
 struct Options {
     std::string   macAddress;                   // empty = find the Mac on the network
+    uint16_t      macPort = 0;                  // "address:port" (a second copy of the Mac app, D2); 0 = 9876
     GpuPreference gpu = GpuPreference::Default;
     RendererMode  renderer = RendererMode::Full;
     int           benchSeconds = 0;

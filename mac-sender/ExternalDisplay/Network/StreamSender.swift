@@ -32,7 +32,7 @@ enum SenderState: Equatable {
     var displayText: String {
         switch self {
         case .idle:             return "Idle"
-        case .listening:        return "Listening on port \(ProtocolConstants.tcpPort)…"
+        case .listening:        return "Listening on port \(AppInstance.tcpPort)…"
         case .pairing(let p):   return "Authenticating \(p)…"
         case .connected(let p): return "Connected: \(p)"
         case .streaming(let p): return "Streaming to \(p)"
@@ -137,12 +137,20 @@ final class StreamSender: ObservableObject {
     /// Pairing manager for secure authentication
     var pairingManager: PairingManager?
 
+    /// False in tests: nothing is announced on the network
+    var advertise = true
+
+    // ── This Mac as PCs see it (DEVICES.md D2; networkQueue) ────────────────
+    private var macId: Data? = nil
+    private var macName = DeviceName.sanitized(Host.current().localizedName ?? "Mac")
+
     // ── Security (protocol v2, networkQueue only) ───────────────────────────
 
     /// Handshake of the current connection, until it is accepted
     private struct Handshake {
         var hello: HelloPayload
-        var helloBytes: Data              // exactly as received: part of the transcript
+        var helloBytes: Data              // exactly as received, extension included: part of the transcript
+        var peerAddress: String           // shown with the pairing request
         var mode: HandshakeMode
         var ephemeral: P256.KeyAgreement.PrivateKey
         var keyExchangeBytes: Data
@@ -164,6 +172,21 @@ final class StreamSender: ObservableObject {
     private let pacer = PacketPacer()
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
+
+    /// This Mac's ID and name (D2): announced in the Bonjour TXT record and
+    /// sent in KEY_EXCHANGE. Call from any thread; a new name is announced at once.
+    func setIdentity(id: Data, name: String) {
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            let changed = self.macId != id || self.macName != name
+            self.macId = id
+            self.macName = name
+            if changed, let listener = self.tcpListener {
+                listener.service = self.makeService()
+                Log.info(.net, "Announcing this Mac as '\(name)'")
+            }
+        }
+    }
 
     /// Start listening for incoming connections
     func startListening() {
@@ -199,18 +222,15 @@ final class StreamSender: ObservableObject {
             params.acceptLocalOnly = false
             params.allowLocalEndpointReuse = true
 
-            let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: ProtocolConstants.tcpPort)!)
+            let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: AppInstance.tcpPort)!)
 
-            // Publish via Bonjour
-            listener.service = NWListener.Service(
-                name: "ExternalDisplay-\(Host.current().localizedName ?? "Mac")",
-                type: ProtocolConstants.bonjourType
-            )
+            // Publish via Bonjour: the name, and in the TXT record the ID and versions (D2)
+            listener.service = makeService()
 
             listener.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
-                    Log.info(.net, "TCP listener ready on port \(ProtocolConstants.tcpPort)")
+                    Log.info(.net, "TCP listener ready on port \(AppInstance.tcpPort)")
                     DispatchQueue.main.async {
                         self?.state = .listening
                     }
@@ -252,6 +272,26 @@ final class StreamSender: ObservableObject {
             }
             scheduleListenerRestart()
         }
+    }
+
+    /// The Bonjour service: "ExternalDisplay-<name>" (what a 0.1.0 PC shows),
+    /// and a TXT record a PC from D2 on reads: id, name, app, proto
+    private func makeService() -> NWListener.Service? {
+        guard advertise else { return nil }
+        var txt = NWTXTRecord()
+        txt["proto"] = String(ProtocolConstants.version)
+        txt["app"] = AppInstance.appVersion
+        if let macId { txt["id"] = macId.map { String(format: "%02x", $0) }.joined() }
+        txt["name"] = macName
+        return NWListener.Service(name: Self.serviceName(for: macName), type: ProtocolConstants.bonjourType,
+                                  txtRecord: txt)
+    }
+
+    /// One DNS label holds at most 63 bytes: the name is cut to fit (the TXT
+    /// record has it whole)
+    static func serviceName(for name: String) -> String {
+        let prefix = "ExternalDisplay-"
+        return prefix + DeviceName.sanitized(name, maxBytes: 63 - prefix.utf8.count)
     }
 
     /// Stop streaming and disconnect client, but keep listener alive for reconnects.
@@ -562,24 +602,44 @@ final class StreamSender: ObservableObject {
             reject(.badHandshake)
             return
         }
+        // D2: a PC that reads extensions says so after the 162 bytes
+        var wantsIdentity = false
+        var receiverApp = "0.1.0 or older"
+        if !hello.extensionData.isEmpty {
+            guard let ext = HandshakeExtension.parseHello(hello.extensionData) else {
+                Log.warning(.pairing, "Malformed HELLO extension — rejecting")
+                reject(.badHandshake)
+                return
+            }
+            wantsIdentity = ext.features & HandshakeExtension.featureMacIdentity != 0
+            receiverApp = ext.appVersion.isEmpty ? "unknown" : ext.appVersion
+        }
         remoteUDPPort = hello.udpPort
-        peerName = hello.receiverName
+        let name = DeviceName.sanitized(hello.receiverName)
+        peerName = name.isEmpty ? "Windows PC" : name
+        let peerAddress = remoteHost.map { "\($0)" } ?? "unknown address"
 
         let mode: HandshakeMode = pairingManager?.pairingKey(for: hello.deviceId) != nil ? .paired : .newPairing
         let ephemeral = P256.KeyAgreement.PrivateKey()
         var keyExchange = KeyExchangePayload()
         keyExchange.mode = mode
         keyExchange.publicKey = ephemeral.publicKey.x963Representation
+        if wantsIdentity {
+            keyExchange.extensionData = HandshakeExtension.encode(
+                HandshakeExtension.Mac(id: macId, name: macName, appVersion: AppInstance.appVersion))
+        }
         let keyExchangeBytes = keyExchange.serialize()
 
-        handshake = Handshake(hello: hello, helloBytes: Data(payload.prefix(HelloPayload.size)),
+        // The whole HELLO is hashed: a receiver's extension cannot be removed unnoticed
+        handshake = Handshake(hello: hello, helloBytes: Data(payload), peerAddress: peerAddress,
                               mode: mode, ephemeral: ephemeral, keyExchangeBytes: keyExchangeBytes)
         sendControlMessage(type: .keyExchange, payload: keyExchangeBytes)
-        Log.info(.pairing, "HELLO from '\(hello.receiverName)' (UDP port \(hello.udpPort)) — "
+        Log.info(.pairing, "HELLO from '\(peerName)' at \(peerAddress) (UDP port \(hello.udpPort), app \(receiverApp)) — "
                  + (mode == .paired ? "paired receiver, authenticating" : "new receiver, pairing"))
 
+        let shownName = peerName
         DispatchQueue.main.async { [weak self] in
-            self?.state = .pairing(hello.receiverName)
+            self?.state = .pairing(shownName)
         }
     }
 
@@ -604,8 +664,8 @@ final class StreamSender: ObservableObject {
             hs.keys = keys
             handshake = hs
             if hs.mode == .newPairing {
-                pairingManager?.beginRequest(deviceId: hs.hello.deviceId, deviceName: hs.hello.receiverName,
-                                             verificationCode: keys.verificationCode)
+                pairingManager?.beginRequest(deviceId: hs.hello.deviceId, deviceName: peerName,
+                                             address: hs.peerAddress, verificationCode: keys.verificationCode)
             }
         } catch {
             Log.warning(.pairing, "Invalid public key from receiver — rejecting")
@@ -622,10 +682,10 @@ final class StreamSender: ObservableObject {
         guard KeySchedule.verify(confirm.mac, key: keys.confirmWin, transcriptHash: keys.transcriptHash) else {
             if hs.mode == .paired {
                 // Its key differs from ours (it reset, or it is not who it claims): pair again
-                Log.warning(.pairing, "'\(hs.hello.receiverName)' failed authentication — it has to pair again")
+                Log.warning(.pairing, "'\(peerName)' failed authentication — it has to pair again")
                 reject(.unknownDevice)
             } else {
-                Log.warning(.pairing, "Invalid pairing confirmation from '\(hs.hello.receiverName)'")
+                Log.warning(.pairing, "Invalid pairing confirmation from '\(peerName)'")
                 reject(.badHandshake)
             }
             return
@@ -646,11 +706,11 @@ final class StreamSender: ObservableObject {
             guard let self, let hs = self.handshake, hs.hello.deviceId == deviceId,
                   hs.mode == .newPairing else { return }
             if approved, hs.windowsConfirmed, let keys = hs.keys {
-                self.pairingManager?.savePairing(deviceId: deviceId, deviceName: hs.hello.receiverName,
+                self.pairingManager?.savePairing(deviceId: deviceId, deviceName: self.peerName,
                                                  pairingKey: keys.pairingKey)
                 self.accept(newlyPaired: true)
             } else {
-                Log.info(.pairing, "Pairing with '\(hs.hello.receiverName)' rejected on the Mac")
+                Log.info(.pairing, "Pairing with '\(self.peerName)' rejected on the Mac")
                 self.reject(.userRejected)
             }
         }
@@ -666,6 +726,8 @@ final class StreamSender: ObservableObject {
 
         session = SecureSession(keys: keys)
         handshake = nil
+        // Authenticated: a paired PC that was renamed is listed under its new name
+        if !newlyPaired { pairingManager?.updateName(deviceId: hs.hello.deviceId, name: peerName) }
         sendControlMessage(type: .welcome, payload: Data())
         markAuthenticated(peerName)
         Log.info(.pairing, "'\(peerName)' authenticated — session encrypted")

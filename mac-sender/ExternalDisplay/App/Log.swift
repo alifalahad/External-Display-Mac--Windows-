@@ -108,7 +108,7 @@ private final class LogState: @unchecked Sendable {
         _level = UserDefaults.standard.bool(forKey: "diagnosticsLogging") ? .debug : .info
         let logs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs/ExternalDisplay", isDirectory: true)
-        fileURL = logs.appendingPathComponent("sender.log")
+        fileURL = logs.appendingPathComponent(AppInstance.logFileName)   // sender-2.log for a second copy
         formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         openFile(directory: logs)

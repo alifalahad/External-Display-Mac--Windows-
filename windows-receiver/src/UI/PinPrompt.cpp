@@ -1,9 +1,10 @@
 // =============================================================================
-// PinPrompt.cpp — Modal PIN entry dialog (plain Win32, no resource file)
+// PinPrompt.cpp — Modal dialogs (plain Win32, no resource file)
 // =============================================================================
 
 #include "UI/PinPrompt.h"
 #include "App/Dpi.h"
+#include "App/Utf8.h"
 
 namespace {
 
@@ -12,29 +13,46 @@ constexpr int kIdEdit = 100;
 constexpr UINT_PTR kValidityTimer = 1;
 constexpr size_t kPinLength = 6;
 
+/// What one dialog shows
+struct PromptLayout {
+    std::wstring title;
+    std::wstring message;      // above the box
+    std::wstring initial;      // in the box
+    std::wstring hint;         // below the box (may be empty)
+    std::wstring okText;
+    bool code = false;         // the pairing code: big digits, centred, exactly 6
+    int limit = 0;             // characters
+};
+
 struct PromptState {
     HWND edit = nullptr;
     std::function<bool()> stillValid;
+    bool code = false;
     bool done = false;
     bool accepted = false;
-    std::string pin;
+    std::wstring text;
 };
 
-// Closes the dialog. Returns false (and keeps it open) if an accepted PIN is malformed.
+// Closes the dialog. Returns false (and keeps it open) if an accepted code is malformed.
 bool Finish(HWND hwnd, PromptState* st, bool accept) {
     if (accept) {
-        wchar_t buf[16] = {};
-        GetWindowTextW(st->edit, buf, 16);
-        std::string pin;
-        for (const wchar_t* p = buf; *p; ++p) {
-            if (*p >= L'0' && *p <= L'9') pin.push_back(static_cast<char>(*p));
+        const int length = GetWindowTextLengthW(st->edit);
+        std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+        GetWindowTextW(st->edit, &text[0], length + 1);
+        text.resize(static_cast<size_t>(length));
+        if (st->code) {
+            std::wstring digits;
+            for (wchar_t c : text) {
+                if (c >= L'0' && c <= L'9') digits.push_back(c);
+            }
+            if (digits.size() != kPinLength) {
+                MessageBeep(MB_ICONWARNING);
+                SetFocus(st->edit);
+                return false;
+            }
+            text = digits;
         }
-        if (pin.size() != kPinLength) {
-            MessageBeep(MB_ICONWARNING);
-            SetFocus(st->edit);
-            return false;
-        }
-        st->pin = pin;
+        st->text = text;
     }
     st->accepted = accept;
     st->done = true;
@@ -91,10 +109,8 @@ HWND CreateChild(const wchar_t* cls, const wchar_t* text, DWORD style,
     return child;
 }
 
-} // namespace
-
-bool PromptForPIN(HWND owner, std::string& outPIN,
-                  const std::function<bool()>& stillValid) {
+bool RunPrompt(HWND owner, const PromptLayout& layout, const std::function<bool()>& stillValid,
+               std::wstring& out) {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     RegisterPromptClass(hInst);
 
@@ -108,7 +124,7 @@ bool PromptForPIN(HWND owner, std::string& outPIN,
     LOGFONTW bigLf = messageLf;
     bigLf.lfHeight *= 2;
     bigLf.lfWeight = FW_BOLD;
-    HFONT pinFont = CreateFontIndirectW(&bigLf);
+    HFONT boxFont = layout.code ? CreateFontIndirectW(&bigLf) : uiFont;
 
     // Client area 360×170, centered on the owner's monitor
     const DWORD style   = WS_POPUP | WS_CAPTION | WS_SYSMENU;
@@ -125,28 +141,39 @@ bool PromptForPIN(HWND owner, std::string& outPIN,
 
     PromptState st;
     st.stillValid = stillValid;
+    st.code = layout.code;
 
-    HWND dlg = CreateWindowExW(exStyle, kClassName, L"Pair with Mac", style,
+    HWND dlg = CreateWindowExW(exStyle, kClassName, layout.title.c_str(), style,
                                x, y, winW, winH, owner, nullptr, hInst, &st);
     if (!dlg) {
+        if (boxFont != uiFont) DeleteObject(boxFont);
         DeleteObject(uiFont);
-        DeleteObject(pinFont);
         return false;
     }
 
-    CreateChild(L"STATIC",
-                L"Type the 6-digit code shown in the Mac app.\nIt proves no one is in between.",
-                SS_LEFT, S(20), S(14), S(320), S(40), dlg, -1, uiFont);
-    st.edit = CreateChild(L"EDIT", L"",
-                          WS_BORDER | WS_TABSTOP | ES_CENTER | ES_NUMBER,
-                          S(20), S(62), S(320), S(44), dlg, kIdEdit, pinFont);
-    SendMessageW(st.edit, EM_LIMITTEXT, kPinLength, 0);
-    CreateChild(L"BUTTON", L"Verify", WS_TABSTOP | BS_DEFPUSHBUTTON,
+    if (layout.code) {
+        CreateChild(L"STATIC", layout.message.c_str(), SS_LEFT | SS_NOPREFIX, S(20), S(14), S(320), S(40),
+                    dlg, -1, uiFont);
+        st.edit = CreateChild(L"EDIT", layout.initial.c_str(), WS_BORDER | WS_TABSTOP | ES_CENTER | ES_NUMBER,
+                              S(20), S(62), S(320), S(44), dlg, kIdEdit, boxFont);
+    } else {
+        CreateChild(L"STATIC", layout.message.c_str(), SS_LEFT | SS_NOPREFIX, S(20), S(14), S(320), S(22),
+                    dlg, -1, uiFont);
+        st.edit = CreateChild(L"EDIT", layout.initial.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+                              S(20), S(40), S(320), S(28), dlg, kIdEdit, boxFont);
+        if (!layout.hint.empty()) {
+            CreateChild(L"STATIC", layout.hint.c_str(), SS_LEFT | SS_NOPREFIX, S(20), S(76), S(320), S(40),
+                        dlg, -1, uiFont);
+        }
+    }
+    SendMessageW(st.edit, EM_LIMITTEXT, static_cast<WPARAM>(layout.limit), 0);
+    SendMessageW(st.edit, EM_SETSEL, 0, -1);
+    CreateChild(L"BUTTON", layout.okText.c_str(), WS_TABSTOP | BS_DEFPUSHBUTTON,
                 S(150), S(124), S(90), S(30), dlg, IDOK, uiFont);
     CreateChild(L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON,
                 S(250), S(124), S(90), S(30), dlg, IDCANCEL, uiFont);
 
-    SetTimer(dlg, kValidityTimer, 250, nullptr);
+    if (stillValid) SetTimer(dlg, kValidityTimer, 250, nullptr);
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(st.edit);
@@ -175,9 +202,42 @@ bool PromptForPIN(HWND owner, std::string& outPIN,
     SetForegroundWindow(owner);
     if (!st.done && IsWindow(dlg)) DestroyWindow(dlg);
 
+    if (boxFont != uiFont) DeleteObject(boxFont);
     DeleteObject(uiFont);
-    DeleteObject(pinFont);
 
-    if (st.accepted) outPIN = st.pin;
+    if (st.accepted) out = st.text;
     return st.accepted;
+}
+
+} // namespace
+
+bool PromptForPIN(HWND owner, const std::string& macName, std::string& outPIN,
+                  const std::function<bool()>& stillValid) {
+    const std::wstring mac = Utf8ToWide(macName.empty() ? std::string("the Mac") : macName);
+    PromptLayout layout;
+    layout.title = L"Pair with " + mac;
+    layout.message = L"Type the 6-digit code shown on " + mac + L".\nIt proves no one is in between.";
+    layout.okText = L"Verify";
+    layout.code = true;
+    layout.limit = static_cast<int>(kPinLength);
+    std::wstring pin;
+    if (!RunPrompt(owner, layout, stillValid, pin)) return false;
+    outPIN = WideToUtf8(pin);
+    return true;
+}
+
+bool PromptForPcName(HWND owner, const std::string& current, const std::string& computerName,
+                     std::string& outName) {
+    PromptLayout layout;
+    layout.title = L"Name of this PC";
+    layout.message = L"Macs show this PC as:";
+    layout.initial = Utf8ToWide(current.empty() ? computerName : current);
+    layout.hint = L"Leave it empty for the computer's name, " + Utf8ToWide(computerName) +
+                  L". Macs see a new name when this PC connects again.";
+    layout.okText = L"Save";
+    layout.limit = 63;
+    std::wstring name;
+    if (!RunPrompt(owner, layout, {}, name)) return false;
+    outName = WideToUtf8(name);
+    return true;
 }

@@ -78,6 +78,17 @@ static const DiscoveredService* Find(const std::vector<ServiceTable::Event>& eve
     return nullptr;
 }
 
+// A Mac of D2 on (DEVICES.md D2), recorded the same way: dns-sd -P "ExternalDisplay-Studio"
+// on port 9886, studio-mac.local 192.0.2.30, with the TXT record a Mac app announces:
+// proto=2 app=0.2.0 id=00112233445566778899aabbccddeeff name=Studio ’s Mac
+static const char* kAnswerD2 =
+    "000084000000000100000005105f65787465726e616c646973706c6179045f746370056c6f63616c00000c0001000011"
+    "9400191645787465726e616c446973706c61792d53747564696fc00cc0330010800100001194004b0770726f746f3d32"
+    "096170703d302e322e302369643d3030313132323333343435353636373738383939616162626363646465656666146e"
+    "616d653d53747564696f20e2809973204d61630a73747564696f2d6d6163c02200018001000000f00004c000021ec033"
+    "0021800100001194000800000000269ec0a3c033002f8001000011940009c03300050000800040c0a3002f8001000000"
+    "f00005c0a3000140";
+
 // ── Constructed packets ─────────────────────────────────────────────────────
 
 struct Builder {
@@ -122,6 +133,16 @@ struct Builder {
     }
     void A(const mdns::Name& host, uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint32_t ttl = 120) {
         Record(host, mdns::kTypeA, ttl, { a, b, c, d });
+    }
+    void Txt(const std::string& service, const std::vector<std::string>& strings, uint32_t ttl = 4500) {
+        mdns::Name owner = kType;
+        owner.insert(owner.begin(), service);
+        std::vector<uint8_t> rdata;
+        for (const std::string& text : strings) {
+            rdata.push_back(static_cast<uint8_t>(text.size()));
+            rdata.insert(rdata.end(), text.begin(), text.end());
+        }
+        Record(owner, mdns::kTypeTxt, ttl, rdata);
     }
 };
 
@@ -257,6 +278,56 @@ static void TestConstructedAnswers() {
     CHECK(!mdns::ParseResponse(query.data(), query.size(), none));   // a query is not an answer
 }
 
+static void TestTxtRecords() {
+    std::printf("TXT records (D2): ID, name, versions, the announced port; hostile values\n");
+    // The rules (RFC 6763 §6)
+    TxtInfo info = ParseTxt({ "id=000102030405060708090A0B0C0D0E0F", "name=Studio", "app=0.2.0", "proto=2" });
+    CHECK(info.macId == "000102030405060708090a0b0c0d0e0f" && info.name == "Studio" && info.appVersion == "0.2.0" &&
+          info.protocol == "2");
+    CHECK(ParseTxt({}) == TxtInfo{} && ParseTxt({ "" }) == TxtInfo{});           // missing; dns-sd's empty record
+    CHECK(ParseTxt({ "name=First", "NAME=Second" }).name == "First");             // keys without case, first wins
+    CHECK(ParseTxt({ "id=xyz", "id=000102030405060708090a0b0c0d0e0f" }).macId.empty());   // the first counts
+    CHECK(ParseTxt({ "name", "name=Late" }).name.empty());                        // a flag is the first "name"
+    CHECK(ParseTxt({ "=Studio" }).name.empty() && ParseTxt({ "na\x01me=X" }).name.empty());
+    CHECK(ParseTxt({ "name=caf\xC3" }).name == "caf\xEF\xBF\xBD");                // bad UTF-8 shown as U+FFFD
+    CHECK(ParseTxt({ "name=Studio\nEvil\xE2\x80\xAE" }).name == "Studio Evil");    // line breaks, direction tricks
+    CHECK(ParseTxt({ "name=" + std::string(200, 'a') }).name == std::string(63, 'a'));
+    CHECK(ParseTxt({ "id=000102030405060708090a0b0c0d0e" }).macId.empty());       // 30 digits
+    CHECK(ParseTxt({ "proto=two" }).protocol.empty() && ParseTxt({ "proto=1234" }).protocol.empty());
+
+    // Recorded from mDNSResponder: everything arrives, with the announced port
+    ServiceTable table(kType);
+    std::vector<ServiceTable::Event> events = table.apply(Parse(FromHex(kAnswerD2)), "192.0.2.1", 0.0);
+    CHECK(events.size() == 1 && events[0].change == ServiceTable::Change::Added);
+    const DiscoveredService* studio = Find(events, "ExternalDisplay-Studio");
+    CHECK(studio && studio->port == 9886 && studio->ipAddress == "192.0.2.30");
+    CHECK(studio && studio->txt.macId == "00112233445566778899aabbccddeeff" &&
+          studio->txt.name == "Studio \xE2\x80\x99s Mac" && studio->txt.appVersion == "0.2.0" &&
+          studio->txt.protocol == "2");
+    CHECK(table.apply(Parse(FromHex(kAnswerD2)), "192.0.2.1", 1.0).empty());     // nothing new
+
+    // Renamed on the Mac: the same service answers with another name (an update)
+    Builder renamed;
+    renamed.Ptr("ExternalDisplay-Studio");
+    renamed.Txt("ExternalDisplay-Studio", { "proto=2", "id=00112233445566778899aabbccddeeff", "name=Desk" });
+    events = table.apply(Parse(renamed.bytes), "192.0.2.30", 2.0);
+    CHECK(events.size() == 1 && events[0].change == ServiceTable::Change::Updated && events[0].service.txt.name == "Desk");
+    CHECK(events.size() == 1 && events[0].service.port == 9886);                   // the SRV from before still counts
+
+    // A TXT record alone: an update for a known Mac, nothing for an unknown one
+    Builder txtOnly;
+    txtOnly.Txt("ExternalDisplay-Studio", { "id=00112233445566778899aabbccddeeff", "name=Desk 2" });
+    txtOnly.Txt("ExternalDisplay-Stranger", { "id=ffeeddccbbaa99887766554433221100", "name=Stranger" });
+    events = table.apply(Parse(txtOnly.bytes), "192.0.2.30", 3.0);
+    CHECK(events.size() == 1 && events[0].service.txt.name == "Desk 2");
+    CHECK(table.services().size() == 1);
+    // Its goodbye takes the TXT record with it
+    Builder goodbye;
+    goodbye.Ptr("ExternalDisplay-Studio", 0);
+    events = table.apply(Parse(goodbye.bytes), "192.0.2.30", 4.0);
+    CHECK(events.size() == 1 && events[0].change == ServiceTable::Change::Removed && table.services().empty());
+}
+
 static void TestDamagedPackets() {
     std::printf("Damaged and hostile packets: no crash, no loop, nothing invented\n");
     std::vector<mdns::Record> records;
@@ -334,6 +405,7 @@ int main() {
     TestRecordedAnswers();
     TestSilence();
     TestConstructedAnswers();
+    TestTxtRecords();
     TestDamagedPackets();
     std::printf("\n%d checks, %d failed\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;

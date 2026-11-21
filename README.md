@@ -96,11 +96,19 @@ by itself after 3 seconds unless you press a key. **F6** comes back to the list 
 2. Type it on Windows.
 3. Click **Pair** on the Mac.
 
-From then on they connect without asking.
+From then on they connect without asking. The PC remembers every Mac it paired with: switching
+with F6 needs no code. The list says "paired" or "new", and **Delete** forgets a paired Mac.
+If a Mac no longer accepts the PC, the PC asks before pairing again; it never forgets a Mac by
+itself.
 
-Controls on Windows: **Esc** quit · **F6** choose another Mac · **F11** full screen / window ·
-**F2** diagnostics · **F3** mouse & keyboard to the Mac · **F4** pointer drawn on the PC / in
-the video · **F5** present at once / on the refresh.
+**Names.** Each side shows the other under a name you can choose, the computer's name until then.
+On the Mac, click its name in the bar under the preview ("Name shown on PCs"). On the PC, press
+**F7** ("Name shown on Macs"). Two Macs with the same name are told apart by a short tag, and a
+renamed Mac stays the one used last.
+
+Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of this PC ·
+**F11** full screen / window · **F2** diagnostics · **F3** mouse & keyboard to the Mac ·
+**F4** pointer drawn on the PC / in the video · **F5** present at once / on the refresh.
 
 ## Documentation
 
@@ -111,7 +119,7 @@ the video · **F5** present at once / on the refresh.
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire format, messages, handshake, encryption |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, pairing, encryption, limitations |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | What is measured, benchmarks, results |
-| [DEVICES.md](DEVICES.md) | Next: several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9 (D1 done; next `Start D2`) |
+| [DEVICES.md](DEVICES.md) | Next: several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9 (D1–D3 done; next `Start D4`) |
 | [ROADMAP.md](ROADMAP.md) | After that: steps R1–R23, to give one at a time (`Start R1`) |
 | [docs/SMOOTHNESS.md](docs/SMOOTHNESS.md) | Roadmap to lower latency: the steps, their status, how each is checked |
 | [docs/INSTALL.md](docs/INSTALL.md) | Install and first start for people who only use the app (the .dmg and the .zip) |
@@ -121,9 +129,9 @@ the video · **F5** present at once / on the refresh.
 
 ## Status and limitations
 
-- One receiver at a time, and one pairing on each PC: pairing with a second Mac replaces the
-  first one's. The PC lists every Mac it finds and F6 switches (DEVICES.md D1); the rest of
-  several Macs and PCs on one network comes in [DEVICES.md](DEVICES.md) D2–D9.
+- One receiver at a time. The PC keeps a pairing for every Mac, lists them and forgets them
+  (Delete); a PC that connects to a Mac can still push out the PC showing it, and every paired
+  PC may control the Mac: [DEVICES.md](DEVICES.md) D4–D9.
 - Text clipboard only; no images or files yet.
 - The virtual display uses `CGVirtualDisplay`, a private macOS API: there is no public API for
   virtual displays (see [ARCHITECTURE.md](docs/ARCHITECTURE.md#virtual-display)).

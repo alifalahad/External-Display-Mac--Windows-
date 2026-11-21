@@ -34,22 +34,22 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 | `Capture/` | `ScreenCaptureEngine`: capture, encoder wiring, preview, quality presets, recovery, diagnostics tick |
 | `Display/` | `VirtualDisplayManager`: creates and removes the virtual monitor |
 | `Encoder/` | `VideoEncoder` (VideoToolbox), `H264Converter`, `FrameRate` and `EncoderLoad` (60 or 120 FPS, and whether the encoder keeps up), `DelayRateController` and `BitrateGovernor` (bitrate from the PC's delay reports), `AdaptiveQuality` (loss/RTT tiers), `QualityPreset`, `EncoderConfig` |
-| `Network/` | `Protocol` (wire format), `StreamSender` (listener, handshake, encryption, video packets), `FrameParity` (parity packets, pacing) |
-| `Security/` | `SecureChannel` (key agreement, AES-GCM), `PairingManager` (pairings, approval) |
+| `Network/` | `Protocol` (wire format, handshake extensions, names), `StreamSender` (listener and Bonjour TXT record, handshake, encryption, video packets), `FrameParity` (parity packets, pacing) |
+| `Security/` | `SecureChannel` (key agreement, AES-GCM), `PairingManager` (pairings, approval), `MacIdentity` (this Mac's ID and chosen name) |
 | `Input/`, `Clipboard/` | Injecting Windows input with CGEvent; pasteboard sync |
 | `Performance/` | Clock, rolling statistics, process CPU and memory |
-| `App/`, `UI/` | Logging; SwiftUI views |
+| `App/`, `UI/` | Logging, `AppInstance` (a second copy's folder, port and log); SwiftUI views |
 
 **Windows** (`windows-receiver/src/`)
 
 | Folder | Responsibility |
 |---|---|
-| `App/` | `ReceiverApp` (main loop, phases), `MacFinder` and `MacChooser` (the list of Macs), `Options`, `StatusText`, `Window`, `Log`, `CrashHandler` |
-| `Network/` | `Protocol.h`, `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
-| `Security/` | `Crypto` (CNG wrappers, DPAPI), `SecureChannel` (key schedule, session ciphers), `ReplayWindow`, `PairingManager` |
+| `App/` | `ReceiverApp` (main loop, phases), `MacFinder` and `MacChooser` (the list of Macs), `Options`, `Settings` (`receiver-settings.txt`), `StatusText`, `Window`, `Log`, `CrashHandler` |
+| `Network/` | `Protocol.h`, `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync), `HandshakeExtension` (who the Mac is: records after HELLO and KEY_EXCHANGE, names, IDs), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
+| `Security/` | `Crypto` (CNG wrappers, DPAPI), `SecureChannel` (key schedule, session ciphers), `ReplayWindow`, `PairingManager` (`pairings.dat`: every paired Mac, sealed with DPAPI; the device IDs), `PairingStore` (its records and versioned text, the update from `pairing.dat`), `PairingPolicy` (which key after KEY_EXCHANGE, when to ask), `PairingRecord` (the old one-pairing text) |
 | `Decoder/` | `H264Decoder` (Media Foundation; D3D11 hardware or software) |
 | `Renderer/` | `D3D11Renderer` (swap chain, NV12 shader, status card, overlay, frame statistics) |
-| `Input/`, `Clipboard/`, `Discovery/`, `UI/` | Input capture and mapping, clipboard, mDNS (`MdnsMessage` reads answers, `ServiceTable` keeps the Macs that answer, `ServiceDiscovery` the socket), code entry dialog |
+| `Input/`, `Clipboard/`, `Discovery/`, `UI/` | Input capture and mapping, clipboard, mDNS (`MdnsMessage` reads answers, `ServiceTable` keeps the Macs that answer and their TXT records, `ServiceDiscovery` the socket), the code and PC-name dialogs |
 | `Performance/` | Pipeline metrics, clock sync, benchmark recorder, system monitor |
 
 ## Threads and queues

@@ -81,6 +81,14 @@ static void TestOptions() {
     o = ParseOptions("--max-fps=10 --max-fps=fast");
     CHECK(o.maxFps == 0 && o.warnings.size() == 2);
 
+    // A second copy of the Mac app listens on another port (D2): address:port
+    o = ParseOptions("192.168.1.5:9886");
+    CHECK(o.macAddress == "192.168.1.5" && o.macPort == 9886 && o.warnings.empty());
+    CHECK(ParseOptions("192.168.1.5").macPort == 0);
+    o = ParseOptions("10.0.0.1:x");
+    CHECK(o.macAddress == "10.0.0.1" && o.macPort == 0 && o.warnings.size() == 1);
+    CHECK(ParseOptions("10.0.0.1:70000").warnings.size() == 1 && ParseOptions("10.0.0.1:").warnings.size() == 1);
+
     o = ParseOptions("--bench=abc --log=loud --frobnicate 10.0.0.1 10.0.0.2");
     CHECK(o.benchSeconds == 0);
     CHECK(o.macAddress == "10.0.0.1");
@@ -89,9 +97,10 @@ static void TestOptions() {
 
 static void TestMacChooser() {
     std::printf("Mac list: order, highlight, choosing by itself, keys, mouse (DEVICES.md D1)\n");
-    const FoundMac air{ "ExternalDisplay-Air", "10.0.0.2" };
-    const FoundMac pro{ "ExternalDisplay-Pro", "10.0.0.3" };
-    const FoundMac studio{ "ExternalDisplay-studio", "10.0.0.4" };   // sorted ignoring case
+    const FoundMac air{ "ExternalDisplay-Air", "10.0.0.2", 0, "", "" };
+    const FoundMac pro{ "ExternalDisplay-Pro", "10.0.0.3", 0, "", "" };
+    const FoundMac proPaired{ "ExternalDisplay-Pro", "10.0.0.3", 0, "", "", true };   // D3: counted down only when paired
+    const FoundMac studio{ "ExternalDisplay-studio", "10.0.0.4", 0, "", "" };   // sorted ignoring case
     FoundMac mac;
 
     // Nobody answers yet
@@ -120,33 +129,33 @@ static void TestMacChooser() {
 
     // Several with the last used: it comes first, highlighted, and is chosen after 3 s
     MacChooser countdown(pro.name);
-    countdown.update({ air, studio, pro }, 100.0);
+    countdown.update({ air, studio, proPaired }, 100.0);
     CHECK(countdown.rows()[0].mac.name == pro.name && countdown.rows()[0].lastUsed);
     CHECK(countdown.rows()[1].mac.name == air.name && countdown.rows()[2].mac.name == studio.name);
     CHECK(countdown.highlighted() == 0 && countdown.countdownLeft(100.0) == 3.0);
-    countdown.update({ air, studio, pro }, 102.0);
+    countdown.update({ air, studio, proPaired }, 102.0);
     CHECK(!countdown.takeChoice(mac) && countdown.countdownLeft(102.0) == 1.0);
-    countdown.update({ air, studio, pro }, 103.0);
+    countdown.update({ air, studio, proPaired }, 103.0);
     CHECK(countdown.takeChoice(mac) && mac.name == pro.name);
 
     // Any key stops the countdown; down and Enter choose another Mac
     MacChooser cancelled(pro.name);
-    cancelled.update({ air, pro }, 0.0);
+    cancelled.update({ air, proPaired }, 0.0);
     cancelled.key(MacChooser::Key::Down);
     CHECK(!cancelled.automatic() && cancelled.countdownLeft(1.0) == 0 && cancelled.highlighted() == 1);
-    cancelled.update({ air, pro }, 30.0);
+    cancelled.update({ air, proPaired }, 30.0);
     CHECK(!cancelled.takeChoice(mac));
     cancelled.key(MacChooser::Key::Enter);
     CHECK(cancelled.takeChoice(mac) && mac.name == air.name);
     MacChooser other(pro.name);
-    other.update({ air, pro }, 0.0);
+    other.update({ air, proPaired }, 0.0);
     other.key(MacChooser::Key::Other);
-    other.update({ air, pro }, 10.0);
+    other.update({ air, proPaired }, 10.0);
     CHECK(!other.takeChoice(mac) && other.highlighted() == 0);
 
     // The last used Mac leaves during its countdown: no countdown, no choice
     MacChooser gone(pro.name);
-    gone.update({ air, studio, pro }, 0.0);
+    gone.update({ air, studio, proPaired }, 0.0);
     gone.update({ air, studio }, 1.0);
     CHECK(gone.countdownLeft(1.0) == 0);
     gone.update({ air, studio }, 10.0);
@@ -155,7 +164,7 @@ static void TestMacChooser() {
     // The mouse passing over a row does not stop a countdown; a click
     // beside the rows does nothing; a click on a row chooses it
     MacChooser mouse(pro.name);
-    mouse.update({ air, pro }, 0.0);
+    mouse.update({ air, proPaired }, 0.0);
     mouse.pointAt(1);
     CHECK(mouse.highlighted() == 0 && mouse.countdownLeft(0.5) > 0);
     mouse.click(-1);
@@ -213,7 +222,7 @@ static void TestMacChooser() {
         char name[48], address[16];
         std::snprintf(name, sizeof(name), "ExternalDisplay-Mac %02d", i);
         std::snprintf(address, sizeof(address), "10.0.1.%d", i);
-        many.push_back({ name, address });
+        many.push_back({ name, address, 0, "", "" });
     }
     MacChooser scroll;
     scroll.update(many, 0.0);
@@ -242,6 +251,143 @@ static void TestMacChooser() {
     CHECK(FriendlyMacName("Other") == "Other");
 }
 
+static void TestMacIdentityInList() {
+    std::printf("Mac list (D2): names chosen on the Mac, IDs, tags, a renamed Mac, a pretender\n");
+    FoundMac mac;
+    const FoundMac studio{ "ExternalDisplay-Studio", "10.0.0.2", 9886, "00112233445566778899aabbccddeeff", "Studio" };
+    const FoundMac studio2{ "ExternalDisplay-Studio (2)", "10.0.0.3", 9876, "ffeeddccbbaa99887766554433221100", "Studio" };
+    const FoundMac oldMac{ "ExternalDisplay-Air", "10.0.0.4", 0, "", "" };   // a Mac app from before D2
+
+    CHECK(MacDisplayName(studio) == "Studio" && MacDisplayName(oldMac) == "Air");
+
+    // Two Macs with the same name: tagged with the start of their IDs
+    MacChooser two;
+    two.update({ studio, studio2, oldMac }, 0.0);
+    CHECK(two.rows().size() == 3 && two.rows()[0].label == "Air");
+    CHECK(two.rows()[1].label == "Studio  ·  0011" && two.rows()[2].label == "Studio  ·  ffee");
+
+    // The Mac used last was renamed (another service name and name): found by its ID
+    FoundMac renamed = studio;
+    renamed.name = "ExternalDisplay-Desk";
+    renamed.displayName = "Desk";
+    renamed.paired = true;   // D3: counted down only when paired
+    MacChooser byId(LastUsedMac("ExternalDisplay-Studio", studio.id));
+    byId.update({ oldMac, renamed }, 0.0);
+    CHECK(byId.rows()[0].mac.name == "ExternalDisplay-Desk" && byId.rows()[0].lastUsed && byId.countdownLeft(0.0) > 0);
+    byId.update({ oldMac, renamed }, 3.0);
+    CHECK(byId.takeChoice(mac) && mac.id == studio.id && mac.port == 9886);
+
+    // Remembered before D2 (a service name only): found by that name
+    MacChooser byName(LastUsedMac("ExternalDisplay-Studio"));
+    byName.update({ studio, oldMac }, 0.0);
+    CHECK(byName.rows()[0].mac.name == studio.name && byName.rows()[0].lastUsed);
+
+    // Another Mac with the remembered service name but another ID is not the one
+    FoundMac sameServiceName = studio2;
+    sameServiceName.name = "ExternalDisplay-Studio";
+    MacChooser notThisOne(LastUsedMac("ExternalDisplay-Studio", studio.id));
+    notThisOne.update({ sameServiceName, oldMac }, 0.0);
+    CHECK(!notThisOne.rows()[0].lastUsed && !notThisOne.rows()[1].lastUsed && notThisOne.countdownLeft(0.0) == 0);
+
+    // Two answers claiming the last-used Mac's ID: both shown, tagged with their
+    // addresses, neither chosen by itself
+    FoundMac pretender = studio;
+    pretender.name = "ExternalDisplay-Studio (2)";
+    pretender.address = "10.0.0.66";
+    MacChooser unclear(LastUsedMac("ExternalDisplay-Studio", studio.id));
+    unclear.update({ studio, pretender }, 0.0);
+    CHECK(unclear.rows()[0].lastUsed && unclear.rows()[1].lastUsed);
+    CHECK(unclear.rows()[0].label == "Studio  ·  10.0.0.2" && unclear.rows()[1].label == "Studio  ·  10.0.0.66");
+    CHECK(unclear.countdownLeft(0.0) == 0);
+    unclear.update({ studio, pretender }, 10.0);
+    CHECK(!unclear.takeChoice(mac));
+
+    // The highlight follows a Mac that was renamed while the list was open
+    MacChooser follow;
+    follow.update({ oldMac, studio }, 0.0);
+    follow.key(MacChooser::Key::Down);
+    CHECK(follow.rows()[static_cast<size_t>(follow.highlighted())].mac.name == studio.name);
+    follow.update({ oldMac, renamed }, 1.0);
+    CHECK(follow.rows()[static_cast<size_t>(follow.highlighted())].mac.id == studio.id);
+
+    // The card shows the label
+    StatusInputs in;
+    in.phase = AppPhase::Choosing;
+    in.rows = two.rows();
+    StatusStrings s = BuildStatus(in);
+    CHECK(s.rows.size() == 3 && s.rows[1].label == "Studio  ·  0011" && s.rows[1].detail == "10.0.0.2  ·  new");
+    CHECK(Contains(s.footer, "F7"));
+}
+
+static void TestPairedInList() {
+    std::printf("Mac list (D3): paired Macs first, never by itself to a new Mac while a paired one is there, Delete\n");
+    FoundMac mac;
+    const FoundMac studio{ "ExternalDisplay-Studio", "10.0.0.2", 0, "00112233445566778899aabbccddeeff", "Studio", true };
+    const FoundMac air{ "ExternalDisplay-Air", "10.0.0.3", 0, "ffeeddccbbaa99887766554433221100", "Air", false };
+    const FoundMac zeta{ "ExternalDisplay-Zeta", "10.0.0.4", 0, "aaaabbbbccccddddeeeeffff00001111", "Zeta", true };
+
+    // Paired first (by name), then the new ones; the card says which
+    MacChooser order;
+    order.update({ air, zeta, studio }, 0.0);
+    CHECK(order.rows()[0].mac.name == studio.name && order.rows()[1].mac.name == zeta.name &&
+          order.rows()[2].mac.name == air.name);
+    StatusInputs in;
+    in.phase = AppPhase::Choosing;
+    in.rows = order.rows();
+    StatusStrings s = BuildStatus(in);
+    CHECK(Contains(s.rows[0].detail, "paired") && Contains(s.rows[2].detail, "new") && Contains(s.footer, "Del"));
+    // Several, none used last: nobody is chosen by itself, paired or not
+    order.update({ air, zeta, studio }, 30.0);
+    CHECK(!order.takeChoice(mac));
+
+    // The Mac used last, but no longer paired (forgotten here): no countdown
+    FoundMac forgotten = studio;
+    forgotten.paired = false;
+    MacChooser noCountdown(LastUsedMac(studio.name, studio.id));
+    noCountdown.update({ forgotten, zeta }, 0.0);
+    CHECK(noCountdown.rows()[0].lastUsed && noCountdown.countdownLeft(0.0) == 0);
+    noCountdown.update({ forgotten, zeta }, 10.0);
+    CHECK(!noCountdown.takeChoice(mac));
+    // Paired: counted down and chosen
+    MacChooser countdown(LastUsedMac(studio.name, studio.id));
+    countdown.update({ air, studio }, 0.0);
+    CHECK(countdown.countdownLeft(0.0) > 0);
+    countdown.update({ air, studio }, 3.0);
+    CHECK(countdown.takeChoice(mac) && mac.name == studio.name);
+    // One new Mac alone (nothing paired there): connected after a second, as in D1
+    MacChooser alone;
+    alone.update({ air }, 0.0);
+    alone.update({ air }, 1.0);
+    CHECK(alone.takeChoice(mac) && mac.name == air.name);
+
+    // Delete forgets only a paired Mac, and only after the app asks
+    MacChooser forget;
+    forget.update({ studio, air }, 0.0);
+    forget.key(MacChooser::Key::Delete);                    // Studio, highlighted first
+    CHECK(forget.takeForgetRequest(mac) && mac.name == studio.name && !forget.takeForgetRequest(mac));
+    forget.key(MacChooser::Key::Down);
+    forget.key(MacChooser::Key::Delete);                    // Air is new: nothing to forget
+    CHECK(!forget.takeForgetRequest(mac) && !forget.takeChoice(mac));
+
+    // The two questions
+    in = StatusInputs{};
+    in.macName = "Studio";
+    in.phase = AppPhase::PairAgain;
+    in.pairAgainWhy = PairAgainWhy::MacForgotUs;
+    s = BuildStatus(in);
+    CHECK(s.title == "Studio no longer recognises this PC" && Contains(s.body, "Enter = yes") &&
+          Contains(s.body, "F6") && Contains(s.body, "pretending") && Contains(s.footer, "F6"));
+    in.pairAgainWhy = PairAgainWhy::KeyRefused;
+    CHECK(BuildStatus(in).title == "Studio no longer recognises this PC");
+    in.pairAgainWhy = PairAgainWhy::NoKeyHere;
+    s = BuildStatus(in);
+    CHECK(s.title == "This PC has no pairing with Studio" && Contains(s.body, "forgotten here") &&
+          Contains(s.body, "Enter = yes"));
+    in.phase = AppPhase::ConfirmForget;
+    s = BuildStatus(in);
+    CHECK(s.title == "Forget Studio?" && Contains(s.body, "Other Macs stay paired") && Contains(s.body, "Enter = forget"));
+}
+
 static void TestStatusTexts() {
     std::printf("Status card: every phase has the right message\n");
     StatusInputs in;
@@ -258,7 +404,8 @@ static void TestStatusTexts() {
 
     // The list (DEVICES.md D1): number, name, address, "last used", highlight
     in.phase = AppPhase::Choosing;
-    in.rows = { { { "ExternalDisplay-Pro", "10.0.0.3" }, true }, { { "ExternalDisplay-Air", "10.0.0.2" }, false } };
+    in.rows = { { { "ExternalDisplay-Pro", "10.0.0.3", 0, "", "" }, true, "" },
+                { { "ExternalDisplay-Air", "10.0.0.2", 0, "", "" }, false, "" } };
     in.highlighted = 1;
     s = BuildStatus(in);
     CHECK(s.title == "Choose a Mac" && Contains(s.body, "Enter") && s.rows.size() == 2 && s.firstRow == 0);
@@ -279,7 +426,7 @@ static void TestStatusTexts() {
     // More than nine: the rows shown; numbers for the first nine only
     in.rows.clear();
     for (int i = 1; i <= 12; i++) {
-        in.rows.push_back({ { "ExternalDisplay-Mac " + std::to_string(i), "10.0.1." + std::to_string(i) }, false });
+        in.rows.push_back({ { "ExternalDisplay-Mac " + std::to_string(i), "10.0.1." + std::to_string(i), 0, "", "" }, false, "" });
     }
     in.firstVisible = 3;
     in.highlighted = 11;
@@ -457,6 +604,8 @@ int main() {
     TestVideoViewport();
     TestOptions();
     TestMacChooser();
+    TestMacIdentityInList();
+    TestPairedInList();
     TestStatusTexts();
     TestWiden();
     TestLogging();

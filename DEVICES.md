@@ -27,13 +27,13 @@ Checked in the code of version 0.1.0. "Mac list" means the *Choose a Mac* screen
 | 2 | Two Macs, neither used before | A text list appears. Only the number keys 1–9 work: no arrow keys, no mouse, no tenth Mac | D1 (done) |
 | 3 | A Mac quits the app | It stays in the Mac list. Choosing it connects to nothing | D1 (done) |
 | 4 | You chose the wrong Mac, or the Mac user clicked Reject | No way back: the PC keeps trying, or says "restart the receiver" | D1 (done) |
-| 5 | Two Macs have the same name ("MacBook Air") | The list shows only the computer's name and address, so they can only be told apart by the address | D2 |
-| 6 | The PC is paired with Mac A, then pairs with Mac B | The PC keeps **one** pairing. B's replaces A's, so going back to A needs the code again, at every switch | D3 |
-| 7 | A device pretends to be your Mac and answers "I don't know you" | The PC **deletes its pairing** and asks for a code again. The pretender sees and controls nothing, but can do this as often as it likes | D3 |
+| 5 | Two Macs have the same name ("MacBook Air") | The list shows only the computer's name and address, so they can only be told apart by the address | D2 (done) |
+| 6 | The PC is paired with Mac A, then pairs with Mac B | The PC keeps **one** pairing. B's replaces A's, so going back to A needs the code again, at every switch | D3 (done) |
+| 7 | A device pretends to be your Mac and answers "I don't know you" | The PC **deletes its pairing** and asks for a code again. The pretender sees and controls nothing, but can do this as often as it likes | D3 (done) |
 | 8 | A PC is showing the display, and any other device opens a connection to the Mac (a second PC choosing this Mac by mistake is enough) | The Mac **drops the PC that was showing**, before it knows who the newcomer is | D4 |
 | 9 | Any device on the network connects to the Mac | A pairing request pops up on the Mac, with a name that device chose itself. It can do so again and again | D5 |
 | 10 | You click *Forget* for a PC on the Mac while it is connected | It stays connected until it disconnects by itself | D6 |
-| 11 | You want to see or remove the PC's pairings | The PC has no list. Removing one means deleting a file by hand | D3, D6 |
+| 11 | You want to see or remove the PC's pairings | The PC has no list. Removing one means deleting a file by hand | D3 (done: "paired" in the list, Delete forgets), D6 |
 | 12 | A paired PC should only show the picture | Every paired PC may use the Mac's mouse, keyboard and clipboard. There is no "view only" | D6 |
 | 13 | The network blocks discovery (many office and guest networks, Windows networks set to *Public*) | The PC finds nothing. The only way is to start it from a terminal with the Mac's address | D7 |
 | 14 | The app is started twice on one machine (the Xcode build and the installed app) | The copies fight over the same port or connection and keep retrying. At most a cryptic network error shows it | D8 |
@@ -84,9 +84,9 @@ give the git and build commands. I never commit or push. On top of those:
 | # | Step | Status | What you get | Effort | To test it you need |
 |---|---|---|---|---|---|
 | D1 | Choose a Mac: a real list on the PC | **done here, to test on the PC** | pick any Mac with keys or mouse; F6 comes back | S–M | 1 Mac, 1 PC, pretend Macs (below) |
-| D2 | Names and identities | next | names you choose; the same Mac is recognised for sure | M | 1 Mac, 1 PC |
-| D3 | The PC remembers every Mac it paired with | | switch Macs without a code; forget one Mac only | M | 1 Mac (plus a second copy of the app), 1 PC |
-| D4 | A connected PC cannot be pushed out | | no interruptions; moving the display is deliberate | M–L | 1 Mac, 2 PCs |
+| D2 | Names and identities | **done here, to test on the Mac and the PC** | names you choose; the same Mac is recognised for sure | M | 1 Mac, 1 PC |
+| D3 | The PC remembers every Mac it paired with | **done here, to test on the PC** | switch Macs without a code; forget one Mac only | M | 1 Mac (plus a second copy of the app), 1 PC |
+| D4 | A connected PC cannot be pushed out | next | no interruptions; moving the display is deliberate | M–L | 1 Mac, 2 PCs |
 | D5 | Pairing only when you ask for it | | no pairing pop-ups from strangers | M | 1 Mac, 2 PCs |
 | D6 | Manage devices and what each may do | | lists, rename, forget at once, view-only PCs | M | 1 Mac, 2 PCs |
 | D7 | When the PC cannot find the Mac | | type the address; faster reconnects | M | 1 Mac, 1 PC |
@@ -167,6 +167,38 @@ with F6, stop one and watch it leave the list.
 
 ## D2 — Names and identities for every device
 
+**Status: done here, to test on the Mac and the PC.** What was built:
+- **Mac:** a random ID created once (`identity.json` next to the pairings) and "Name shown on
+  PCs": click the Mac's name in the bar under the preview. The name is announced at once: as the
+  Bonjour service name, and in a TXT record with the ID and versions. A pairing request shows the
+  PC's address; a paired PC that was renamed is listed under its new name after it
+  authenticated; two paired PCs with the same name get a short tag in *Forget*.
+- **PC:** reads the TXT record (hostile values cleaned or dropped) and connects to the announced
+  port. The list shows the chosen names, tags two Macs with the same name with the start of their
+  IDs, and remembers the Mac used last by its ID (`last_mac_id=` in `receiver-settings.txt`), so
+  renaming it changes nothing. Two answers claiming that ID are both shown and neither is chosen
+  by itself. **F7** sets "Name shown on Macs" (`pc_name=`). The code prompt names the Mac.
+  `pairing.dat` stores the Mac's ID and name (a 0.1.0 file still opens, and a 0.1.0 receiver
+  still opens the new one).
+- **The handshake:** HELLO gets an extension; KEY_EXCHANGE gets a flag and the Mac's ID and name,
+  covered by the transcript hash. Comparison done: appending to KEY_EXCHANGE is what a 0.1.0 app
+  survives (a 0.1.0 Mac hashes only the first 162 bytes of HELLO, a 0.1.0 PC hashes 73 bytes of
+  KEY_EXCHANGE and gets no records). A new message after PAIR_ACCEPT would come too late: from D3
+  on the PC must know which Mac it talks to before it picks a pairing key. Details:
+  [PROTOCOL.md](docs/PROTOCOL.md#handshake-extensions).
+- **A second copy of the Mac app:** `tools/second-mac.sh` (its own ID, name, port 9886, data
+  folder and log). `ExternalDisplayReceiver.exe <address>:<port>` reaches it without discovery.
+- Found on the way and fixed: a forced reconnect (after a refused code, after sleep) could wait
+  until the connection timed out, when the other side closed with FIN; the PC's name in HELLO
+  could be cut inside a character and was the upper-case NetBIOS name; saving the last-used Mac
+  rewrote `receiver-settings.txt` and would have dropped other settings.
+- Tests: the Mac 73 (8 new); Windows `IdentityTests` (new, 57 checks), `DiscoveryTests` 60 (a
+  recorded answer with a TXT record), `AppLogicTests` 190, `SecureChannelTests` 85. The extended
+  handshake's bytes, transcript hash, code and keys were computed independently and agree on
+  both sides. Loopback: the Mac's ID and name verified in every session; through a proxy, a changed
+  ID, a stripped identity and a stripped HELLO all fail; a 0.1.0 Mac with a new PC and a 0.1.0 PC
+  with a new Mac pair and reconnect (built from git, commit 67fa29b).
+
 **Prompt:** `Start D2`
 
 **Why.** A Mac is known only by its network name: the computer's name. Two Macs can share it, it
@@ -203,6 +235,33 @@ the paired Mac as "Mac at 192.168.1.5". Every later step needs to know *which* M
 ---
 
 ## D3 — The PC remembers every Mac it has paired with
+
+**Status: done here, to test on the PC.** What was built (Windows receiver; the Mac app is
+unchanged):
+- **`pairings.dat`:** one record per Mac (name, ID, key, the device ID used with it, paired and
+  last used, service name), versioned (`EXDP-PAIRINGS 1`), sealed with DPAPI, written beside and
+  swapped in. A newer version's file is left alone. Damaged records are skipped, the rest kept.
+- **The update:** 0.1.0's or D2's `pairing.dat` becomes the first record (the file stays, for
+  going back). It is shown as paired for the Mac used last and attached to the first Mac that
+  authenticates with it. Nobody pairs again.
+- **The choice:** (a) a device ID per Mac, in a light form. The main ID goes to every Mac; only a
+  Mac paired again gets its own. It works with 0.1.0 Macs and needs no change on the Mac. The
+  comparison is in [PROTOCOL.md](docs/PROTOCOL.md#device-ids-and-which-key-for-which-mac-devicesmd-d3).
+- **Rule 5:** "unknown device", a Mac asking to pair although the PC holds its key, or a Mac that
+  knows the PC while the PC has no key for it now lead to the card "… no longer recognises this
+  PC. Pair again? Enter = yes · F6 = choose another Mac". When the Mac asks for a new pairing,
+  KEY_REVEAL is held back until the user agrees, so the Mac shows nothing before that. The old key
+  goes only when the new pairing succeeds or the user forgets the Mac.
+- **The list:** "paired" or "new" on every Mac, paired Macs first. The countdown runs only for a
+  paired Mac used last; nothing connects by itself to a new Mac while a paired one is listed.
+  **Delete** on a paired Mac asks "Forget …? Enter = forget".
+- Tests: `PairingTests` (new, 54 checks: the store, damaged and newer files, 50 Macs, the
+  update, device IDs, every decision, never back to the old device ID while pairing again); `SecureChannelTests` 100 (pairings.dat sealed with DPAPI
+  and read back, 0.1.0's sealed file brought over, a damaged file); `AppLogicTests` 204. Loopback:
+  two pretend Macs with different keys, A → B → A without a code; a pretend Mac with A's ID and no
+  key, then with a wrong key: no code, no session, A's record untouched; B forgotten, A still
+  paired; A forgets the PC: asked, a new code. The update: a 0.1.0 receiver pairs, today's
+  receiver in the same folder connects without a code.
 
 **Prompt:** `Start D3`
 
@@ -438,8 +497,11 @@ dns-sd -P "ExternalDisplay-Ghost Mac" _externaldisplay._tcp local 9876 ghost-mac
 
 Replace 192.168.1.250 with an address that is free on your network.
 
-**From D2 on: a second copy of the Mac app** on the same Mac, with its own identity. The step
-gives the exact command.
+**From D2 on: a second copy of the Mac app** on the same Mac, with its own identity:
+`tools/second-mac.sh`. It builds `dist/External Display.app` the first time (and with
+`--build` after code changes), then starts it as "<computer name> (copy 2)" on port 9886. Click
+Start Capture in the copy too. Its data is in
+`~/Library/Application Support/ExternalDisplay/instance-2`.
 
 **Two PCs:** your own laptops (D4, D5, D6).
 

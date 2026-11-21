@@ -11,10 +11,10 @@
 
 namespace {
 
-const char* kKeys = "F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
+const char* kKeys = "F7 name of this PC  ·  F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
 // DEVICES.md D1: back to the list from every phase of a session
 const char* kSessionKeys = "F6 choose a Mac  ·  F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
-const char* kListKeys = "↑ ↓ choose  ·  Enter connect  ·  F11 full screen  ·  F2 diagnostics  ·  Esc quit";
+const char* kListKeys = "↑ ↓ choose  ·  Enter connect  ·  Del forget  ·  F7 name of this PC  ·  F11 full screen  ·  Esc quit";
 
 std::string Seconds(double s) {
     char buf[32];
@@ -35,6 +35,10 @@ std::string FriendlyMacName(const std::string& serviceName) {
         return serviceName.substr(prefix.size());
     }
     return serviceName.empty() ? "the Mac" : serviceName;
+}
+
+std::string MacDisplayName(const FoundMac& mac) {
+    return mac.displayName.empty() ? FriendlyMacName(mac.name) : mac.displayName;
 }
 
 StatusStrings BuildStatus(const StatusInputs& in) {
@@ -59,7 +63,8 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             s.footer = kListKeys;
             const int count = static_cast<int>(in.rows.size());
             if (in.countdownLeft > 0 && count > 0) {
-                s.title = "Connecting to " + FriendlyMacName(in.rows[0].mac.name) + " in " +
+                const MacListRow& first = in.rows[0];
+                s.title = "Connecting to " + (first.label.empty() ? MacDisplayName(first.mac) : first.label) + " in " +
                           Seconds(std::ceil(in.countdownLeft)) + " s";
                 s.body = "Press any key to choose another Mac.";
             } else {
@@ -79,8 +84,9 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                 const MacListRow& row = in.rows[static_cast<size_t>(i)];
                 StatusRowText text;
                 text.key = i < 9 ? std::to_string(i + 1) : std::string();
-                text.label = FriendlyMacName(row.mac.name);
-                text.detail = row.mac.address + (row.lastUsed ? "  ·  last used" : "");
+                text.label = row.label.empty() ? MacDisplayName(row.mac) : row.label;
+                text.detail = row.mac.address + (row.mac.paired ? "  ·  paired" : "  ·  new") +
+                              (row.lastUsed ? "  ·  last used" : "");
                 text.highlighted = i == in.highlighted;
                 s.rows.push_back(text);
             }
@@ -126,6 +132,27 @@ StatusStrings BuildStatus(const StatusInputs& in) {
         case AppPhase::Disconnected:
             s.title = "Disconnected";
             s.body = WithNote("Press F6 to choose a Mac, or Esc to quit.", in.note);
+            break;
+
+        case AppPhase::PairAgain:   // D3: never decided by the Mac's word alone
+            if (in.pairAgainWhy == PairAgainWhy::NoKeyHere) {
+                s.title = "This PC has no pairing with " + mac;
+                s.body = mac + " still knows this PC, but this PC's key for it is gone (it was forgotten here).\n\n"
+                         "Pair again?   Enter = yes   ·   F6 = choose another Mac";
+            } else {
+                s.title = mac + " no longer recognises this PC";
+                s.body = "Pair again?   Enter = yes   ·   F6 = choose another Mac\n\n"
+                         "This PC keeps its pairing with " + mac + " until the new one works. If you did not "
+                         "expect this, press F6: another device may be pretending to be " + mac + ".";
+            }
+            s.body = WithNote(s.body, in.note);
+            break;
+
+        case AppPhase::ConfirmForget:
+            s.title = "Forget " + mac + "?";
+            s.body = "This PC will need " + mac + "'s code to connect to it again. Other Macs stay paired.\n\n"
+                     "Enter = forget   ·   any other key = keep";
+            s.footer = "Enter forget  ·  any other key keep";
             break;
     }
     if (!in.rendererNote.empty()) s.body += "\n\n" + in.rendererNote;

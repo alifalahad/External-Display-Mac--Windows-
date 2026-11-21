@@ -48,6 +48,7 @@ MacChooser::Key ChooserKey(UINT vk) {
         case VK_HOME:   return MacChooser::Key::Home;
         case VK_END:    return MacChooser::Key::End;
         case VK_RETURN: return MacChooser::Key::Enter;
+        case VK_DELETE: return MacChooser::Key::Delete;
         default:        return MacChooser::Key::Other;
     }
 }
@@ -111,8 +112,11 @@ ReceiverApp::~ReceiverApp() {
 void ReceiverApp::startChoosing(bool automatic) {
     finder_ = std::make_unique<MacFinder>();
     chooser_ = std::make_unique<MacChooser>(rememberedMac_, automatic);
+    forgetPending_ = false;
     LOG_INFO("Discovery") << "Searching for Macs on the network"
-                          << (rememberedMac_.empty() ? "" : " (last used: " + FriendlyMacName(rememberedMac_) + ")");
+                          << (rememberedMac_.serviceName.empty() ? std::string()
+                                  : " (last used: " + FriendlyMacName(rememberedMac_.serviceName) +
+                                        (rememberedMac_.id.empty() ? ")" : ", ID " + rememberedMac_.id.substr(0, 4) + "…)"));
     lastStatusUs_ = 0;
     forceRender_ = true;
 }
@@ -134,7 +138,27 @@ void ReceiverApp::handleListInput() {
             }
             continue;
         }
-        if (!chooser_) continue;   // a session: those were for the Mac
+        if (!chooser_) {
+            // D3: "pair again?" waits for Enter (F6 is the no, above)
+            StreamReceiver::PairAgainRequest question;
+            if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ && receiver_->pairAgainPending(question)) {
+                receiver_->pairAgain();
+                setNote("");
+            }
+            continue;   // otherwise a session: those were for the Mac
+        }
+        if (forgetPending_) {
+            // D3: Enter forgets the Mac; any other key or a click keeps it
+            if (input.kind == Kind::Key || input.kind == Kind::Click) {
+                forgetPending_ = false;
+                lastStatusUs_ = 0;
+                if (input.kind == Kind::Key && input.key == VK_RETURN && pairing_ &&
+                    pairing_->forget(forgetMac_.id, forgetMac_.name)) {
+                    setNote("Forgot " + MacDisplayName(forgetMac_) + ". Other Macs stay paired.");
+                }
+            }
+            continue;
+        }
         switch (input.kind) {
             case Kind::Key:
                 if (input.key >= '1' && input.key <= '9') {
@@ -172,17 +196,70 @@ void ReceiverApp::updateFinding() {
     // Input first: a click means the rows as they were drawn
     handleListInput();
     if (!chooser_ || !finder_) return;
-    chooser_->update(finder_->found(), PipelineClock::NowUs() / 1e6);
+    std::vector<FoundMac> found = finder_->found();
+    for (FoundMac& mac : found) mac.paired = pairing_ && pairing_->isPaired(mac.id, mac.name);   // D3
+    chooser_->update(found, PipelineClock::NowUs() / 1e6);
+    FoundMac toForget;
+    if (chooser_->takeForgetRequest(toForget)) {
+        forgetPending_ = true;
+        forgetMac_ = toForget;
+        lastStatusUs_ = 0;
+    }
     FoundMac chosen;
     if (!chooser_->takeChoice(chosen)) return;
 
-    LOG_INFO("Discovery") << "Chose " << FriendlyMacName(chosen.name) << " at " << chosen.address
+    LOG_INFO("Discovery") << "Chose " << MacDisplayName(chosen) << " at " << chosen.address
                           << (chooser_->automatic() ? " (by itself)" : " (by the user)");
     chooser_.reset();
     finder_.reset();   // stop browsing
-    MacFinder::RememberMac(chosen.name);
-    rememberedMac_ = chosen.name;
-    connectTo(chosen.address, chosen.name);
+    settings_.lastMacName = chosen.name;
+    settings_.lastMacId = chosen.id;   // a renamed Mac stays the one used last (D2)
+    SaveSettings(ReceiverSettingsPath(), settings_);
+    rememberedMac_ = LastUsedMac(chosen.name, chosen.id);
+    connectTo(chosen);
+}
+
+void ReceiverApp::checkVerifiedMac() {
+    if (!receiver_ || macVerified_ || !receiver_->isSecure() || !receiver_->macIdentityVerified()) return;
+    macVerified_ = true;
+    const exdp::MacIdentity mac = receiver_->macIdentity();
+    if (!mac.hasId) return;   // a Mac app from before D2: known by its address and service name
+    const std::string id = exdp::MacIdToHex(mac.id);
+    const std::string name = exdp::SanitizeName(mac.name);
+    if (!macId_.empty() && id != macId_) {
+        // The network said another ID: an old announcement, or someone else's.
+        // The handshake proved this one.
+        LOG_WARN("Discovery") << "The Mac announced ID " << macId_.substr(0, 4) << "… but proved "
+                              << id.substr(0, 4) << "… — using the proven one";
+    }
+    macId_ = id;
+    if (!name.empty() && name != macName_) {
+        macName_ = name;
+        lastStatusUs_ = 0;
+    }
+    if (!macServiceName_.empty() && settings_.lastMacName == macServiceName_ && settings_.lastMacId != id) {
+        settings_.lastMacId = id;
+        SaveSettings(ReceiverSettingsPath(), settings_);
+        rememberedMac_ = LastUsedMac(macServiceName_, id);
+    }
+}
+
+void ReceiverApp::handleRenameRequest() {
+    if (!window_.TakeRenameRequest()) return;
+    // Renaming is touching the list: no Mac is chosen by itself behind the dialog
+    if (chooser_) chooser_->key(MacChooser::Key::Other);
+    const std::string computerName = DefaultReceiverName();
+    std::string name;
+    if (!PromptForPcName(window_.GetHandle(), settings_.pcName, computerName, name)) return;
+    name = exdp::SanitizeName(name);
+    if (name == exdp::SanitizeName(computerName)) name.clear();   // follows the computer's name again
+    if (name == settings_.pcName) return;
+    settings_.pcName = name;
+    SaveSettings(ReceiverSettingsPath(), settings_);
+    if (receiver_) receiver_->setReceiverName(name);   // sent from the next connection on
+    LOG_INFO("Main") << "Macs will show this PC as '" << (name.empty() ? computerName : name) << "'";
+    setNote("Macs will show this PC as “" + (name.empty() ? computerName : name) +
+            "” from its next connection.");
 }
 
 void ReceiverApp::checkSessionEnded() {
@@ -213,7 +290,7 @@ std::string ReceiverApp::endSession() {
     input_.reset();
     receiver_.reset();
     decoder_.reset();
-    pairing_.reset();
+    if (pairing_) pairing_->cancelPairAgain();   // the records stay: only a session's "pair again" ends
     resolverCancel_.reset();
 
     // Nothing of this stream may reach the next one
@@ -254,20 +331,26 @@ std::string ReceiverApp::endSession() {
     macName_.clear();
     macAddress_.clear();
     macServiceName_.clear();
+    macId_.clear();
+    macVerified_ = false;
     lastStatusUs_ = 0;
     forceRender_ = true;
     return lastMessage;
 }
 
-void ReceiverApp::connectTo(const std::string& address, const std::string& serviceName) {
+void ReceiverApp::connectTo(const FoundMac& mac) {
+    const std::string address = mac.address;
+    const std::string serviceName = mac.name;
+    const std::string macId = mac.id;
+    const uint16_t port = mac.port ? mac.port : exdp::TCP_PORT;   // announced since D2
     macAddress_ = address;
     macServiceName_ = serviceName;
-    macName_ = serviceName.empty() ? address : FriendlyMacName(serviceName);
-    LOG_INFO("Main") << "Connecting to " << macName_ << " at " << address;
+    macId_ = macId;
+    macVerified_ = false;
+    macName_ = serviceName.empty() ? address : MacDisplayName(mac);
+    LOG_INFO("Main") << "Connecting to " << macName_ << " at " << address << ":" << port;
     setNote("");   // a note about the last Mac does not apply to this one
 
-    pairing_ = std::make_unique<PairingManager>();
-    pairing_->initialize();
     decoder_ = std::make_unique<H264Decoder>();
     receiver_ = std::make_unique<StreamReceiver>();
 
@@ -350,17 +433,20 @@ void ReceiverApp::connectTo(const std::string& address, const std::string& servi
         });
 
     receiver_->setPairingManager(pairing_.get());
+    receiver_->setTargetMac(macId, serviceName);   // D3: which device ID HELLO carries
     // The Mac may get a new address (DHCP, other network): the network thread
-    // looks for this Mac by name. With an address on the command line there
-    // is no name, and any other Mac would be the wrong one.
-    if (!serviceName.empty()) {
+    // looks for this Mac by its ID (D2), or a 0.1.0 Mac by its service name.
+    // With an address on the command line there is neither, and any other Mac
+    // would be the wrong one.
+    if (!serviceName.empty() || !macId.empty()) {
         resolverCancel_ = std::make_shared<std::atomic<bool>>(false);
         std::shared_ptr<std::atomic<bool>> cancelled = resolverCancel_;
-        receiver_->setHostResolver([serviceName, cancelled] {
-            return FindMacAddress(serviceName, 5000, [cancelled] { return !cancelled->load(); });
+        receiver_->setHostResolver([macId, serviceName, cancelled] {
+            return FindMacAddress(macId, serviceName, 5000, [cancelled] { return !cancelled->load(); });
         });
     }
-    if (!receiver_->connect(address)) LOG_ERROR("Net") << "Failed to start connecting to " << address;
+    receiver_->setReceiverName(settings_.pcName);   // "" = the computer's name
+    if (!receiver_->connect(address, port)) LOG_ERROR("Net") << "Failed to start connecting to " << address;
 
     input_ = std::make_unique<InputCapture>();
     input_->setSendCallback([this](const exdp::InputEventPayload& evt) {
@@ -542,11 +628,19 @@ void ReceiverApp::run() {
     lastTickUs_ = lastConsoleUs_ = phaseSinceUs_ = PipelineClock::NowUs();
     lastShowStats_ = window_.ShowStats();
 
-    rememberedMac_ = MacFinder::RememberedMac();   // first in the list, also after F6
+    settings_ = LoadSettings(ReceiverSettingsPath());
+    pairing_ = std::make_unique<PairingManager>();
+    pairing_->initialize(settings_.lastMacName);   // D3: a 0.1.0 pairing belongs to the Mac used last
+    rememberedMac_ = LastUsedMac(settings_.lastMacName, settings_.lastMacId);   // first in the list, also after F6
+    LOG_INFO("Main") << "Macs see this PC as '" << (settings_.pcName.empty() ? DefaultReceiverName() : settings_.pcName)
+                     << "' (F7 changes it)";
     if (options_.testPattern) {
         LOG_INFO("Main") << "Test pattern mode (no network)";
     } else if (!options_.macAddress.empty()) {
-        connectTo(options_.macAddress, "");
+        FoundMac given;
+        given.address = options_.macAddress;
+        given.port = options_.macPort;
+        connectTo(given);
     } else {
         startChoosing(true);
     }
@@ -571,7 +665,9 @@ void ReceiverApp::run() {
 
         handleStreamRestart();
         updateFinding();
+        handleRenameRequest();
         handlePairingPrompt();
+        checkVerifiedMac();
         if (receiver_) {
             std::string message = receiver_->takeUserMessage();
             if (!message.empty()) setNote(message);
@@ -675,8 +771,12 @@ void ReceiverApp::handlePairingPrompt() {
     forceRender_ = true;
     renderIfNeeded(nowUs);
 
+    // The name the Mac gave in this handshake (D2): if someone changed it on
+    // the way, the codes on the two screens differ and pairing fails
+    const exdp::MacIdentity claimed = receiver_->macIdentity();
+    const std::string claimedName = exdp::SanitizeName(claimed.name);
     std::string code;
-    bool entered = PromptForPIN(window_.GetHandle(), code,
+    bool entered = PromptForPIN(window_.GetHandle(), claimedName.empty() ? macName_ : claimedName, code,
         [this, request] { return receiver_->isCodeRequestCurrent(request); });
     if (!entered) {
         if (receiver_->isCodeRequestCurrent(request)) {
@@ -712,9 +812,12 @@ void ReceiverApp::setNote(const std::string& note) {
 
 AppPhase ReceiverApp::currentPhase() const {
     if (!receiver_) {
+        if (chooser_ && forgetPending_) return AppPhase::ConfirmForget;
         if (chooser_ && !chooser_->rows().empty() && !chooser_->settling()) return AppPhase::Choosing;
         return AppPhase::Searching;
     }
+    StreamReceiver::PairAgainRequest question;
+    if (receiver_->pairAgainPending(question)) return AppPhase::PairAgain;
     switch (receiver_->getState()) {
         case StreamReceiver::State::Connecting:
         case StreamReceiver::State::Reconnecting:
@@ -769,6 +872,14 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         in.firstVisible = chooser_->firstVisible();
         in.visibleRows = MacChooser::kVisibleRows;
         in.countdownLeft = chooser_->countdownLeft(nowUs / 1e6);
+    }
+    if (phase == AppPhase::ConfirmForget) in.macName = MacDisplayName(forgetMac_);
+    StreamReceiver::PairAgainRequest question;
+    if (phase == AppPhase::PairAgain && receiver_ && receiver_->pairAgainPending(question)) {
+        in.pairAgainWhy = question.reason == StreamReceiver::PairAgainReason::NoKeyHere ? PairAgainWhy::NoKeyHere
+                        : question.reason == StreamReceiver::PairAgainReason::KeyRefused ? PairAgainWhy::KeyRefused
+                                                                                         : PairAgainWhy::MacForgotUs;
+        if (!question.macName.empty()) in.macName = question.macName;
     }
     if (renderer_->GetMode() != RendererMode::Full) {
         in.rendererNote = std::string("Graphics: ") + RendererModeName(renderer_->GetMode()) +

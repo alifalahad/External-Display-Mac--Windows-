@@ -3,9 +3,51 @@
 // =============================================================================
 
 #include "Discovery/ServiceTable.h"
+#include "Network/HandshakeExtension.h"
 
 #include <algorithm>
 #include <iterator>
+#include <set>
+
+namespace {
+
+bool SameAnnouncement(const DiscoveredService& a, const DiscoveredService& b) {
+    return a.addresses == b.addresses && a.port == b.port && a.txt == b.txt;
+}
+
+} // namespace
+
+TxtInfo ParseTxt(const std::vector<std::string>& strings) {
+    TxtInfo info;
+    std::set<std::string> keys;
+    for (const std::string& entry : strings) {
+        const size_t equals = entry.find('=');
+        std::string key = entry.substr(0, equals);
+        if (key.empty()) continue;   // "" or "=value": no key
+        bool printable = true;
+        for (char& c : key) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (u < 0x20 || u > 0x7E) printable = false;
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (!printable || !keys.insert(key).second) continue;   // only the first of a key counts
+        if (equals == std::string::npos) continue;              // a flag without value: none of ours
+        const std::string value = entry.substr(equals + 1);
+        if (key == "id") {
+            exdp::MacId id;
+            if (exdp::MacIdFromHex(value, id)) info.macId = exdp::MacIdToHex(id);
+        } else if (key == "name") {
+            info.name = exdp::SanitizeName(value);
+        } else if (key == "app") {
+            info.appVersion = exdp::SanitizeName(value, exdp::MAX_VERSION_BYTES);
+        } else if (key == "proto") {
+            const bool digits = !value.empty() && value.size() <= 3 &&
+                                std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
+            if (digits) info.protocol = value;
+        }
+    }
+    return info;
+}
 
 std::vector<ServiceTable::Event> ServiceTable::apply(const std::vector<mdns::Record>& records,
                                                      const std::string& fromIp, double nowS) {
@@ -27,6 +69,7 @@ std::vector<ServiceTable::Event> ServiceTable::apply(const std::vector<mdns::Rec
         uint16_t port = 0;
     };
     std::map<std::string, Seen> seen;
+    std::map<std::string, TxtInfo> txtOf;   // D2: who the Mac says it is
     std::vector<std::string> gone;
     for (const mdns::Record& r : records) {
         std::string service;
@@ -34,6 +77,9 @@ std::vector<ServiceTable::Event> ServiceTable::apply(const std::vector<mdns::Rec
             service = r.target[0];
         } else if (r.type == mdns::kTypeSrv && mdns::IsInstanceOf(r.name, type_)) {
             service = r.name[0];
+        } else if (r.type == mdns::kTypeTxt && mdns::IsInstanceOf(r.name, type_)) {
+            if (r.ttl > 0) txtOf[r.name[0]] = ParseTxt(r.txt);   // its goodbye comes with the PTR's
+            continue;
         } else {
             continue;
         }
@@ -64,13 +110,27 @@ std::vector<ServiceTable::Event> ServiceTable::apply(const std::vector<mdns::Rec
             entry.service.host = s.host;
             entry.service.port = s.port;
         }
+        auto txt = txtOf.find(name);
+        if (txt != txtOf.end()) entry.service.txt = txt->second;
         entry.lastSeen = nowS;
         resolve(entry, fromIp);
         if (!entry.service.resolved) continue;
         if (!before.resolved) {
             events.push_back({ Change::Added, entry.service });
-        } else if (before.addresses != entry.service.addresses || before.port != entry.service.port) {
+        } else if (!SameAnnouncement(before, entry.service)) {
             events.push_back({ Change::Updated, entry.service });
+        }
+    }
+    // A TXT record alone, for a Mac known from an earlier answer (a TXT record
+    // without its PTR or SRV adds nothing: there is no port to connect to)
+    for (const auto& [name, info] : txtOf) {
+        auto it = entries_.find(name);
+        if (seen.count(name) || it == entries_.end()) continue;
+        const DiscoveredService before = it->second.service;
+        it->second.service.txt = info;
+        it->second.lastSeen = nowS;
+        if (it->second.service.resolved && !SameAnnouncement(before, it->second.service)) {
+            events.push_back({ Change::Updated, it->second.service });
         }
     }
     return events;

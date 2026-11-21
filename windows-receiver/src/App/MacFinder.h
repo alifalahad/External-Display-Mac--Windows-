@@ -3,9 +3,10 @@
 // MacFinder.h — Find Mac senders on the network (mDNS) in the background
 // =============================================================================
 // The receiver window shows what is found; nothing blocks the UI thread.
-// Macs that quit or go silent leave the list (DEVICES.md D1). The Mac the
-// user picks is remembered (receiver-settings.txt next to the .exe) and comes
-// first in the list next time (MacChooser).
+// Macs that quit or go silent leave the list (DEVICES.md D1). From D2 on a
+// Mac also says its ID, name and port (TXT and SRV records). The Mac the user
+// picks is remembered (receiver-settings.txt next to the .exe, Settings.h)
+// and comes first in the list next time (MacChooser).
 // =============================================================================
 
 #include <winsock2.h>   // before anything that includes windows.h
@@ -28,9 +29,6 @@ public:
     /// Macs that answer now (with an IPv4 address), in discovery order
     std::vector<FoundMac> found() const;
 
-    static std::string RememberedMac();
-    static void RememberMac(const std::string& serviceName);
-
 private:
     WSADATA wsa_{};
     ServiceDiscovery discovery_;
@@ -39,7 +37,11 @@ private:
 };
 
 /// Look up one Mac's current address (it may have changed: DHCP, other
-/// network). Blocks up to timeoutMs, or until keepGoing() says false (checked
+/// network): by its ID when known (it survives a rename), else by its service
+/// name. Blocks up to timeoutMs, or until keepGoing() says false (checked
 /// every 100 ms); returns "" if it does not answer.
-std::string FindMacAddress(const std::string& serviceName, int timeoutMs = 5000,
+std::string FindMacAddress(const std::string& macId, const std::string& serviceName, int timeoutMs = 5000,
                            const std::function<bool()>& keepGoing = {});
+
+/// receiver-settings.txt next to the .exe (Settings.h)
+std::string ReceiverSettingsPath();

@@ -8,7 +8,12 @@
 #include <iostream>
 #include <chrono>
 #include <algorithm>
+#include <ctime>
 #include <exception>
+
+#ifndef EXDP_APP_VERSION
+#define EXDP_APP_VERSION "dev"   // CMake passes the project version
+#endif
 
 using Clock = std::chrono::steady_clock;
 
@@ -24,19 +29,22 @@ int WaitReadable(SOCKET s, int timeoutMs) {
     return select(0, &readSet, nullptr, nullptr, &tv);
 }
 
-/// This PC's name as UTF-8 — shown on the Mac so multiple receivers are distinguishable
-std::string ComputerNameUTF8() {
-    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1] = {};
-    DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
-    if (!GetComputerNameW(name, &size)) return "Windows Receiver";
-    int len = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
-    if (len <= 1) return "Windows Receiver";
-    std::string out((size_t)len - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, name, -1, out.data(), len, nullptr, nullptr);
-    return out;
-}
 
 } // namespace
+
+std::string DefaultReceiverName() {
+    wchar_t name[256] = {};
+    DWORD size = 256;
+    if (!GetComputerNameExW(ComputerNameDnsHostname, name, &size) || size == 0) {
+        size = 256;   // the NetBIOS name: upper case, 15 letters at most
+        if (!GetComputerNameW(name, &size) || size == 0) return "Windows PC";
+    }
+    const int length = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
+    if (length <= 1) return "Windows PC";
+    std::string out(static_cast<size_t>(length) - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, out.data(), length, nullptr, nullptr);
+    return out;
+}
 
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 
@@ -50,10 +58,21 @@ StreamReceiver::~StreamReceiver() {
     WSACleanup();
 }
 
-bool StreamReceiver::connect(const std::string& hostIP) {
+bool StreamReceiver::connect(const std::string& hostIP, uint16_t port) {
     if (m_running.load()) {
         disconnect();
     }
+    m_port = port ? port : exdp::TCP_PORT;
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);   // a new session (D3)
+        m_learnedMacId.clear();
+        m_deviceIdOverride.clear();
+        m_reconnectedForDeviceId = false;
+        m_pairAgainPending = false;
+        m_pairAgainConsent = false;
+        m_pendingReveal.clear();
+    }
+    m_pairAgainAnswered.store(false);
 
     m_running.store(true);
     m_state.store(State::Connecting);
@@ -66,6 +85,10 @@ void StreamReceiver::disconnect() {
     m_running.store(false);
     m_state.store(State::Disconnected);
     m_pinWantedFor.store(0);
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);   // an unanswered question goes with the session
+        m_pairAgainPending = false;
+    }
 
     closeTcpSocket();
     closeUdpSocket();
@@ -76,6 +99,9 @@ void StreamReceiver::disconnect() {
 
 void StreamReceiver::forceReconnect() {
     m_skipBackoff.store(true);
+    // The receive loop checks this every 500 ms: a shut-down socket does not
+    // always wake select() (seen under Wine when the peer answers with FIN)
+    m_dropRequested.store(true);
     std::lock_guard<std::mutex> lock(m_sendMutex);
     if (m_tcpSocket != INVALID_SOCKET) {
         // The network thread sees EOF, cleans up and reconnects immediately
@@ -97,7 +123,7 @@ void StreamReceiver::networkThread(std::string hostIP) {
 
 void StreamReceiver::runConnectionLoop(std::string host) {
     while (m_running.load()) {
-        LOG_INFO("Net") << "Connecting to " << host << ":" << exdp::TCP_PORT;
+        LOG_INFO("Net") << "Connecting to " << host << ":" << m_port;
         m_state.store(State::Connecting);
 
         // Step 1: Connect TCP (bounded by CONNECT_TIMEOUT_MS)
@@ -123,6 +149,7 @@ void StreamReceiver::runConnectionLoop(std::string host) {
             continue;
         }
         m_failedConnects = 0;
+        m_dropRequested.store(false);   // asked for before this connection: it is the new one
         LOG_INFO("Net") << "TCP connected";
         m_connectionId.fetch_add(1);
         m_currentHost = host;
@@ -263,6 +290,8 @@ void StreamReceiver::runConnectionLoop(std::string host) {
         }
 
         if (!m_running.load() || !m_autoReconnect.load()) break;
+        if (waitForPairAgainAnswer()) continue;   // D3: the user agreed, at once
+        if (!m_running.load()) break;
         waitBeforeReconnect();
     }
 
@@ -299,7 +328,7 @@ bool StreamReceiver::tcpConnect(const std::string& hostIP) {
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(exdp::TCP_PORT);
+    addr.sin_port = htons(m_port);
     if (inet_pton(AF_INET, hostIP.c_str(), &addr.sin_addr) != 1) {
         LOG_ERROR("Net") << "Invalid IPv4 address: " << hostIP;
         closesocket(s);
@@ -403,6 +432,7 @@ bool StreamReceiver::recvExact(uint8_t* dst, size_t len) {
     size_t got = 0;
     while (got < len) {
         if (!m_running.load()) return false;
+        if (m_dropRequested.exchange(false)) return false;   // forceReconnect()
 
         // select() instead of SO_RCVTIMEO: a timed-out blocking recv leaves a
         // Winsock TCP socket in an indeterminate state.
@@ -949,11 +979,110 @@ SenderSample StreamReceiver::senderStats() const {
 
 // ── Handshake (protocol v2, see Security/SecureChannel.h) ───────────────────
 
+void StreamReceiver::setTargetMac(const std::string& macId, const std::string& serviceName) {
+    std::lock_guard<std::mutex> lock(m_handshakeMutex);
+    m_targetMacId = macId;
+    m_targetService = serviceName;
+}
+
+bool StreamReceiver::pairAgainPending(PairAgainRequest& out) const {
+    std::lock_guard<std::mutex> lock(m_handshakeMutex);
+    if (!m_pairAgainPending) return false;
+    out = m_pairAgain;
+    return true;
+}
+
+void StreamReceiver::askPairAgain(PairAgainReason reason, const std::string& macId, bool connectionStaysOpen) {
+    m_pairAgainPending = true;
+    m_pairAgainOnOpenConnection = connectionStaysOpen;
+    m_pairAgainConnection = m_connectionId.load();
+    m_pairAgain.reason = reason;
+    m_pairAgain.macId = macId;
+    m_pairAgain.macName = exdp::SanitizeName(m_macIdentity.name);
+}
+
+bool StreamReceiver::consentFor(const std::string& macId) const {
+    return m_pairAgainConsent && m_pairAgainConsentMac == macId;
+}
+
+void StreamReceiver::pairAgain() {
+    crypto::Bytes reveal;
+    bool revealNow = false;
+    std::string macId;
+    PairAgainReason reason;
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        if (!m_pairAgainPending) return;
+        m_pairAgainPending = false;
+        reason = m_pairAgain.reason;
+        macId = m_pairAgain.macId;
+        m_pairAgainConsent = true;   // for the rest of this session: no second question
+        m_pairAgainConsentMac = macId;
+        if (m_pairAgainOnOpenConnection && m_pairAgainConnection == m_connectionId.load() && !m_pendingReveal.empty()) {
+            reveal.swap(m_pendingReveal);
+            revealNow = true;
+        }
+        if (reason != PairAgainReason::MacForgotUs) m_deviceIdOverride.clear();   // the fresh ID must win
+    }
+    LOG_INFO("Pairing") << "Pairing again with Mac " << (macId.empty() ? std::string("(no ID)") : macId.substr(0, 4) + "…")
+                        << ", as the user asked";
+    if (revealNow) {
+        // This connection waited: now the Mac may show its code
+        tcpSendMessage(exdp::MessageType::KeyReveal, reveal.data(), static_cast<uint32_t>(reveal.size()));
+        m_pinWantedFor.store(m_connectionId.load());
+        m_pinRequestNew.store(true);
+        return;
+    }
+    // The connection ended. A Mac that knows this PC by another key needs a
+    // device ID of its own; then reconnect at once.
+    if (reason != PairAgainReason::MacForgotUs && m_pairingManager) m_pairingManager->beginPairAgain(macId);
+    m_skipBackoff.store(true);
+    m_pairAgainAnswered.store(true);
+}
+
+bool StreamReceiver::waitForPairAgainAnswer() {
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        if (!m_pairAgainPending) return false;
+        m_pairAgainOnOpenConnection = false;   // that connection is gone
+    }
+    m_state.store(State::Reconnecting);
+    while (m_running.load() && !m_pairAgainAnswered.load()) Sleep(100);
+    const bool answered = m_pairAgainAnswered.exchange(false);
+    return answered && m_running.load();
+}
+
+exdp::MacIdentity StreamReceiver::macIdentity() const {
+    std::lock_guard<std::mutex> lock(m_handshakeMutex);
+    return m_macIdentity;
+}
+
+bool StreamReceiver::macIdentityVerified() const {
+    std::lock_guard<std::mutex> lock(m_handshakeMutex);
+    return m_macIdentityVerified;
+}
+
 void StreamReceiver::sendHello() {
     exdp::HelloPayload hello{};
-    strncpy_s(hello.receiverName, ComputerNameUTF8().c_str(), sizeof(hello.receiverName) - 1);
+    // Whole characters only: the field holds 63 bytes and a terminating zero
+    std::string chosen;
+    {
+        std::lock_guard<std::mutex> lock(m_nameMutex);
+        chosen = m_receiverName;
+    }
+    const std::string name = exdp::SanitizeName(chosen.empty() ? DefaultReceiverName() : chosen);
+    memcpy(hello.receiverName, name.data(), (std::min)(name.size(), sizeof(hello.receiverName) - 1));
     hello.udpPort = exdp::UDP_PORT;
-    std::string deviceId = m_pairingManager ? m_pairingManager->getDeviceId() : std::string();
+    // D3: the device ID this Mac knows this PC by (PairingStore)
+    std::string deviceId;
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        const std::string target = !m_targetMacId.empty() ? m_targetMacId : m_learnedMacId;
+        deviceId = !m_deviceIdOverride.empty() ? m_deviceIdOverride
+                 : m_pairingManager ? m_pairingManager->deviceIdFor(target, m_targetService) : std::string();
+        m_sentDeviceId = deviceId;
+        m_usedRecordId.clear();
+    }
     strncpy_s(hello.deviceId, deviceId.c_str(), sizeof(hello.deviceId) - 1);
 
     // A fresh key for every connection; HELLO commits to it so the Mac can't
@@ -967,58 +1096,136 @@ void StreamReceiver::sendHello() {
     crypto::Bytes commitment = KeySchedule::Commitment(ephemeral->publicKey());
     memcpy(hello.commitment, commitment.data(), sizeof(hello.commitment));
 
+    // D2: this receiver reads the Mac's ID and name. A 0.1.0 Mac reads the
+    // first 162 bytes and hashes only those (handleKeyExchange).
+    exdp::HelloExtension extension;
+    extension.appVersion = EXDP_APP_VERSION;
+    extension.features = exdp::FEATURE_MAC_IDENTITY;
+    const std::vector<uint8_t> records = exdp::EncodeHelloExtension(extension);
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&hello);
+    crypto::Bytes message(bytes, bytes + sizeof(hello));
+    message.insert(message.end(), records.begin(), records.end());
     {
         std::lock_guard<std::mutex> lock(m_handshakeMutex);
         m_ephemeral = std::move(ephemeral);
         m_handshakeKeys.reset();
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&hello);
-        m_helloBytes.assign(bytes, bytes + sizeof(hello));
+        m_helloBytes = message;
+        m_macIdentity = exdp::MacIdentity{};
+        m_macIdentityVerified = false;
     }
-    tcpSendMessage(exdp::MessageType::Hello, &hello, sizeof(hello));
-    LOG_INFO("Net") << "HELLO sent as '" << hello.receiverName << "' (device " << deviceId.substr(0, 8) << "…)";
+    tcpSendMessage(exdp::MessageType::Hello, message.data(), static_cast<uint32_t>(message.size()));
+    LOG_INFO("Net") << "HELLO sent as '" << name << "' (device " << deviceId.substr(0, 8) << "…)";
 }
 
 bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
     if (payload.size() < sizeof(exdp::KeyExchangePayload)) return false;
     exdp::KeyExchangePayload kx;
     memcpy(&kx, payload.data(), sizeof(kx));
-    crypto::Bytes kxBytes(payload.begin(), payload.begin() + sizeof(kx));
+
+    // D2: who the Mac says it is, and which bytes both sides hash. A Mac that
+    // reads extensions sets the flag even when it sends none, so it cannot be
+    // made to look like a 0.1.0 Mac: clearing the flag changes the bytes it hashed.
+    const bool macReadsExtensions = (kx.reserved[0] & exdp::KX_FLAG_EXTENSIONS) != 0;
+    const size_t extensionSize = payload.size() - sizeof(kx);
+    exdp::MacIdentity identity;
+    if (macReadsExtensions) {
+        if (!exdp::ParseKeyExchangeExtension(payload.data() + sizeof(kx), extensionSize, identity)) {
+            LOG_ERROR("Pairing") << "The Mac's identity in KEY_EXCHANGE is malformed — not trusting this connection";
+            return false;
+        }
+        if (!identity.hasId) {
+            // Our HELLO asked for it, and a Mac that reads extensions always sends it
+            LOG_ERROR("Pairing") << "The Mac's ID is missing from KEY_EXCHANGE — the handshake was changed on the "
+                                    "way. Not trusting this connection";
+            return false;
+        }
+    } else if (extensionSize > 0) {
+        LOG_ERROR("Pairing") << "KEY_EXCHANGE is longer than a 0.1.0 Mac sends — not trusting this connection";
+        return false;
+    }
+    crypto::Bytes kxBytes(payload.begin(), payload.end());   // all of it, as the Mac hashed it
 
     crypto::Bytes ourKey, helloBytes, shared;
     {
         std::lock_guard<std::mutex> lock(m_handshakeMutex);
         if (!m_ephemeral || m_handshakeKeys) return false;   // unexpected
         ourKey = m_ephemeral->publicKey();
-        helloBytes = m_helloBytes;
+        // A 0.1.0 Mac hashed only the first 162 bytes of our HELLO
+        helloBytes = macReadsExtensions || m_helloBytes.size() < sizeof(exdp::HelloPayload)
+            ? m_helloBytes
+            : crypto::Bytes(m_helloBytes.begin(), m_helloBytes.begin() + sizeof(exdp::HelloPayload));
         if (!m_ephemeral->agree(kx.publicKey, sizeof(kx.publicKey), shared)) {
             LOG_ERROR("Pairing") << "The Mac sent an invalid public key";
             return false;
         }
+        m_macIdentity = identity;
+        m_macIdentityVerified = false;
+    }
+    if (identity.hasId) {
+        LOG_INFO("Pairing") << "The Mac says it is '" << exdp::SanitizeName(identity.name) << "' (ID "
+                            << exdp::MacIdToHex(identity.id).substr(0, 4) << "…, app "
+                            << (identity.appVersion.empty() ? "?" : exdp::SanitizeName(identity.appVersion)) << ")";
+    } else {
+        LOG_INFO("Pairing") << "The Mac app is from before D2: known by its address and network name";
     }
 
-    // Reveal the key HELLO committed to
-    tcpSendMessage(exdp::MessageType::KeyReveal, ourKey.data(), (uint32_t)ourKey.size());
     crypto::Bytes transcript = KeySchedule::TranscriptHash(helloBytes, kxBytes, ourKey);
 
-    if (kx.mode == exdp::HANDSHAKE_PAIRED) {
-        crypto::Bytes pairingKey = m_pairingManager ? m_pairingManager->getPairingKey() : crypto::Bytes();
-        if (pairingKey.size() != 32) {
-            // The Mac remembers this device ID but the key is gone (pairing.dat
-            // deleted / another Windows user): start over with a new identity
-            LOG_WARN("Pairing") << "The Mac expects a paired receiver but the pairing key is missing — pairing again";
-            if (m_pairingManager) m_pairingManager->clearPairing();
+    // D3: which key, from the records of every paired Mac (PairingPolicy)
+    KeyExchangeFacts facts;
+    facts.macSaysPaired = kx.mode == exdp::HANDSHAKE_PAIRED;
+    facts.macId = identity.hasId ? exdp::MacIdToHex(identity.id) : std::string();
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        facts.sentDeviceId = m_sentDeviceId;
+        facts.serviceName = m_targetService;
+        facts.alreadyReconnected = m_reconnectedForDeviceId;
+        if (!facts.macId.empty()) m_learnedMacId = facts.macId;   // the next HELLO goes to this Mac
+    }
+    facts.pairingAgain = m_pairingManager && m_pairingManager->isPairAgainId(facts.macId, facts.sentDeviceId);
+    const PairingDecision decision = m_pairingManager ? DecideAfterKeyExchange(m_pairingManager->snapshot(), facts)
+                                                      : PairingDecision{};
+    LOG_INFO("Pairing") << (facts.macSaysPaired ? "The Mac knows this PC" : "The Mac asks for a new pairing")
+                        << ": " << PairingActionName(decision.action);
+
+    switch (decision.action) {
+        case PairingAction::Reconnect: {
+            // This Mac was paired again and knows this PC by its own device ID
+            std::lock_guard<std::mutex> lock(m_handshakeMutex);
+            m_deviceIdOverride = decision.deviceId;
+            m_reconnectedForDeviceId = true;
             m_skipBackoff.store(true);
             return false;
         }
-        auto keys = std::make_unique<SessionKeys>(KeySchedule::Derive(shared, &pairingKey, transcript));
-        crypto::Bytes mac = KeySchedule::Confirmation(keys->confirmWin, transcript);
-        {
+        case PairingAction::NoKey: {
+            // Forgotten here, or never paired with this device ID: the Mac can
+            // only be asked for a new pairing under a device ID of its own
             std::lock_guard<std::mutex> lock(m_handshakeMutex);
-            m_handshakeKeys = std::move(keys);
+            if (consentFor(facts.macId)) {
+                if (m_pairingManager) m_pairingManager->beginPairAgain(facts.macId);
+                m_deviceIdOverride.clear();
+                m_skipBackoff.store(true);
+            } else {
+                askPairAgain(PairAgainReason::NoKeyHere, facts.macId, false);
+            }
+            return false;
         }
-        tcpSendMessage(exdp::MessageType::PairConfirm, mac.data(), (uint32_t)mac.size());
-        LOG_INFO("Pairing") << "Authenticating with the stored pairing";
-        return true;
+        case PairingAction::UseKey: {
+            tcpSendMessage(exdp::MessageType::KeyReveal, ourKey.data(), (uint32_t)ourKey.size());
+            auto keys = std::make_unique<SessionKeys>(KeySchedule::Derive(shared, &decision.key, transcript));
+            crypto::Bytes mac = KeySchedule::Confirmation(keys->confirmWin, transcript);
+            {
+                std::lock_guard<std::mutex> lock(m_handshakeMutex);
+                m_handshakeKeys = std::move(keys);
+                m_usedRecordId = decision.recordId;
+            }
+            tcpSendMessage(exdp::MessageType::PairConfirm, mac.data(), (uint32_t)mac.size());
+            LOG_INFO("Pairing") << "Authenticating with the stored pairing";
+            return true;
+        }
+        case PairingAction::NewPairing:
+        case PairingAction::AskFirst:
+            break;
     }
 
     // New pairing: the user types the code the Mac shows; it must equal ours
@@ -1026,10 +1233,17 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
     {
         std::lock_guard<std::mutex> lock(m_handshakeMutex);
         m_handshakeKeys = std::move(keys);
+        if (decision.action == PairingAction::AskFirst && !consentFor(facts.macId)) {
+            // The Mac does not know this PC although this PC holds its key: it
+            // forgot this PC, or it is not that Mac. KEY_REVEAL waits, so the
+            // Mac shows no pairing request until the user agrees.
+            m_pendingReveal = ourKey;
+            askPairAgain(PairAgainReason::MacForgotUs, facts.macId, true);
+            LOG_WARN("Pairing") << "The Mac does not know this PC although this PC holds its key — asking the user";
+            return true;
+        }
     }
-    if (m_pairingManager && m_pairingManager->isPaired()) {
-        LOG_INFO("Pairing") << "The Mac does not know this receiver (any more) — pairing again";
-    }
+    tcpSendMessage(exdp::MessageType::KeyReveal, ourKey.data(), (uint32_t)ourKey.size());
     LOG_INFO("Pairing") << "New pairing — enter the code shown in the Mac app";
     m_pinWantedFor.store(m_connectionId.load());
     m_pinRequestNew.store(true);
@@ -1101,8 +1315,37 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
         LOG_CRITICAL("Pairing") << "Could not set up AES-GCM (Windows CNG)";
         return false;
     }
+    // The transcript is proven: what the Mac said about itself is true now
+    exdp::MacIdentity identity;
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        m_macIdentityVerified = true;
+        identity = m_macIdentity;
+    }
+    const std::string macId = identity.hasId ? exdp::MacIdToHex(identity.id) : std::string();
+    const std::string macName = exdp::SanitizeName(identity.name);
+    std::string sentDeviceId, usedRecordId, service;
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        sentDeviceId = m_sentDeviceId;
+        usedRecordId = m_usedRecordId;
+        service = m_targetService;
+        m_pairAgainConsent = false;          // done: a later question is a new one
+        m_pairAgainPending = false;
+        m_reconnectedForDeviceId = false;
+    }
     if (accept.newlyPaired && m_pairingManager) {
-        m_pairingManager->savePairing("Mac at " + m_currentHost, keys->pairingKey);
+        // D3: this Mac's record, under the device ID this connection used
+        PairedMac paired;
+        paired.macId = macId;
+        paired.name = macName.empty() ? "Mac at " + m_currentHost : macName;
+        paired.deviceId = sentDeviceId;
+        paired.key = keys->pairingKey;
+        paired.pairedAt = paired.lastUsed = static_cast<int64_t>(std::time(nullptr));
+        paired.serviceName = service;
+        m_pairingManager->savePairing(paired);
+    } else if (m_pairingManager) {
+        m_pairingManager->confirmPaired(usedRecordId, macId, macName, service);   // last used; a renamed Mac
     }
     {
         // Under the send lock: every message after this point is encrypted
@@ -1139,11 +1382,22 @@ bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {
             setUserMessage("Pairing was rejected on the Mac.");   // the list of Macs comes back (D1)
             m_autoReconnect.store(false);   // don't pester the Mac with new requests
             break;
-        case exdp::REJECT_UNKNOWN_DEVICE:
-            LOG_WARN("Pairing") << "The Mac no longer accepts this receiver's pairing — pairing again";
-            if (m_pairingManager) m_pairingManager->clearPairing();
-            m_skipBackoff.store(true);
+        case exdp::REJECT_UNKNOWN_DEVICE: {
+            // D3: the key was refused. Nothing is deleted on the word of an
+            // unproven device (rule 5): ask, then pair again with a device ID
+            // of its own for this Mac. The record stays until that succeeds.
+            LOG_WARN("Pairing") << "The Mac refused this PC's key — keeping the pairing, asking the user";
+            std::lock_guard<std::mutex> lock(m_handshakeMutex);
+            const std::string macId = m_learnedMacId;
+            if (consentFor(macId)) {
+                if (m_pairingManager) m_pairingManager->beginPairAgain(macId);
+                m_deviceIdOverride.clear();
+                m_skipBackoff.store(true);
+            } else {
+                askPairAgain(PairAgainReason::KeyRefused, macId, false);
+            }
             break;
+        }
         case exdp::REJECT_VERSION_MISMATCH:
             LOG_ERROR("Pairing") << "The Mac app uses a different protocol version — update both apps";
             setUserMessage("The Mac app and this receiver are different versions.\nUpdate both apps.");

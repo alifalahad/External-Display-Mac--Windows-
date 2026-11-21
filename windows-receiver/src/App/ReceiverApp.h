@@ -17,6 +17,7 @@
 #include "App/MacChooser.h"
 #include "App/MacFinder.h"
 #include "App/Options.h"
+#include "App/Settings.h"
 #include "App/StatusText.h"
 #include "App/Window.h"
 #include "Clipboard/ClipboardSync.h"
@@ -62,7 +63,12 @@ private:
     void updateFinding();
     /// The list's row (index in MacChooser::rows) under a window pixel, or -1
     int statusRowAt(int x, int y) const;
-    void connectTo(const std::string& address, const std::string& serviceName);
+    void connectTo(const FoundMac& mac);
+    /// After the handshake proved who the Mac is (D2): its name and ID count
+    /// from now on, whatever the network announced
+    void checkVerifiedMac();
+    /// F7: the name Macs show for this PC (D2)
+    void handleRenameRequest();
     /// Rejected on the Mac, or the receiver gave up: back to the list
     void checkSessionEnded();
     /// Stop and forget the session, keep the window and renderer. Returns the
@@ -113,15 +119,22 @@ private:
     // Finding (until a Mac is chosen)
     std::unique_ptr<MacFinder> finder_;
     std::unique_ptr<MacChooser> chooser_;
-    std::string rememberedMac_;
+    bool forgetPending_ = false;     // Delete on a paired Mac: waiting for Enter (D3)
+    FoundMac forgetMac_;
+    ReceiverSettings settings_;      // receiver-settings.txt: last used Mac, this PC's name
+    LastUsedMac rememberedMac_;
     int statusFirstRow_ = 0;         // the list's first row on the card (mouse)
     std::string macServiceName_;
-    std::string macName_;            // friendly
+    std::string macId_;              // from its TXT record, then proven by the handshake (D2)
+    std::string macName_;            // shown
     std::string macAddress_;
+    bool macVerified_ = false;       // checkVerifiedMac() ran for this session
 
-    // Session (declaration order = reverse destruction order: the receiver's
-    // network thread uses the pairing manager)
+    // Every Mac this PC paired with (D3): for the whole run, the list shows it.
+    // Declared before the session: the receiver's network thread uses it.
     std::unique_ptr<PairingManager> pairing_;
+
+    // Session (declaration order = reverse destruction order)
     std::unique_ptr<StreamReceiver> receiver_;
     std::unique_ptr<H264Decoder> decoder_;
     std::unique_ptr<InputCapture> input_;

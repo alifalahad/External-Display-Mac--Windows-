@@ -22,6 +22,9 @@ struct PairingRequestView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("“\(request.deviceName)” wants to pair")
                     .font(.headline)
+                Text("from \(request.deviceAddress)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Text(request.windowsConfirmed
                      ? "Windows entered the correct code. Pair only if you started this pairing."
                      : "Type this code on the Windows PC:")

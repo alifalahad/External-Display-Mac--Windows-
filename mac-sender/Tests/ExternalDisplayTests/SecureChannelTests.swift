@@ -39,6 +39,7 @@ final class SecureChannelTests: XCTestCase {
         hello.deviceId = "0123456789abcdef"
         hello.commitment = KeySchedule.commitment(publicKey: winPriv.publicKey.x963Representation)
         var kx = KeyExchangePayload()
+        kx.flags = 0          // as a 0.1.0 Mac sent it (IdentityTests has the D2 bytes)
         kx.mode = .paired
         kx.publicKey = macPriv.publicKey.x963Representation
         XCTAssertEqual(hex(hello.serialize()), "544553542d5043000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000952630313233343536373839616263646566000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000899fbe8efaf514712bcaf48c01dbe8e465af5a531595ce7c388a7d55c4b44f4c")

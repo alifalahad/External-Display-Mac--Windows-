@@ -6,32 +6,62 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 
 namespace {
 
-std::string SortKey(const std::string& serviceName) {
-    std::string key = FriendlyMacName(serviceName);
-    for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return key;
+std::string Lower(std::string text) {
+    for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+/// Rows whose names look the same get a tag: the start of their IDs when
+/// those differ, else their addresses (a 0.1.0 Mac, or two claiming one ID)
+void Label(std::vector<MacListRow>& rows) {
+    std::map<std::string, std::vector<size_t>> byName;
+    for (size_t i = 0; i < rows.size(); i++) byName[Lower(MacDisplayName(rows[i].mac))].push_back(i);
+    for (const auto& [name, group] : byName) {
+        bool idsTell = group.size() > 1;
+        std::map<std::string, int> prefixes;
+        for (size_t i : group) {
+            const std::string& id = rows[i].mac.id;
+            if (id.empty() || ++prefixes[id.substr(0, 4)] > 1) idsTell = false;
+        }
+        for (size_t i : group) {
+            MacListRow& row = rows[i];
+            row.label = MacDisplayName(row.mac);
+            if (group.size() > 1) row.label += "  ·  " + (idsTell ? row.mac.id.substr(0, 4) : row.mac.address);
+        }
+    }
 }
 
 } // namespace
 
-MacChooser::MacChooser(std::string lastUsedName, bool automatic)
-    : lastUsed_(std::move(lastUsedName)), automatic_(automatic) {}
+MacChooser::MacChooser(LastUsedMac lastUsed, bool automatic)
+    : lastUsed_(std::move(lastUsed)), automatic_(automatic) {}
+
+bool MacChooser::isLastUsed(const FoundMac& mac) const {
+    if (!lastUsed_.id.empty() && !mac.id.empty()) return mac.id == lastUsed_.id;   // renamed or not
+    return !lastUsed_.serviceName.empty() && mac.name == lastUsed_.serviceName;
+}
 
 void MacChooser::update(const std::vector<FoundMac>& found, double nowS) {
     std::vector<MacListRow> rows;
     rows.reserve(found.size());
-    for (const FoundMac& mac : found) rows.push_back({ mac, !lastUsed_.empty() && mac.name == lastUsed_ });
+    for (const FoundMac& mac : found) rows.push_back({ mac, isLastUsed(mac), {} });
+    Label(rows);
     std::sort(rows.begin(), rows.end(), [](const MacListRow& a, const MacListRow& b) {
         if (a.lastUsed != b.lastUsed) return a.lastUsed;
-        const std::string ka = SortKey(a.mac.name), kb = SortKey(b.mac.name);
-        if (ka != kb) return ka < kb;
+        if (a.mac.paired != b.mac.paired) return a.mac.paired;   // D3: paired Macs first
+        const std::string la = Lower(a.label), lb = Lower(b.label);
+        if (la != lb) return la < lb;
         if (a.mac.name != b.mac.name) return a.mac.name < b.mac.name;
         return a.mac.address < b.mac.address;
     });
     rows_ = std::move(rows);
+    // Two answers claiming the last-used Mac's ID: one is a pretender. Show
+    // both, choose neither by itself.
+    const bool lastUsedUnclear = rows_.size() > 1 && rows_[0].lastUsed && rows_[1].lastUsed;
 
     settling_ = false;
     if (rows_.empty()) {
@@ -46,7 +76,8 @@ void MacChooser::update(const std::vector<FoundMac>& found, double nowS) {
     // same Mac; if that Mac left, the one that took its place
     int row = 0;
     if (touched_) {
-        row = indexOf(highlightName_);
+        row = indexOfService(highlightName_);
+        if (row < 0 && !highlightId_.empty()) row = indexOfId(highlightId_);   // renamed
         if (row < 0) row = highlight_;
     }
     moveHighlight(row);
@@ -62,7 +93,7 @@ void MacChooser::update(const std::vector<FoundMac>& found, double nowS) {
         } else {
             settling_ = true;
         }
-    } else if (rows_[0].lastUsed) {
+    } else if (rows_[0].lastUsed && rows_[0].mac.paired && !lastUsedUnclear) {   // D3: only a paired one
         if (countdownFromS_ < 0) countdownFromS_ = nowS;
         if (nowS - countdownFromS_ >= kCountdownSeconds) choose(0);
     } else {
@@ -88,6 +119,12 @@ void MacChooser::key(Key k) {
         case Key::Home:     row = 0; break;
         case Key::End:      row = static_cast<int>(rows_.size()) - 1; break;
         case Key::Enter:    choose(highlight_); return;
+        case Key::Delete:   // D3: forget it, if this PC holds its key (the app asks first)
+            if (rows_[static_cast<size_t>(highlight_)].mac.paired) {
+                forget_ = rows_[static_cast<size_t>(highlight_)].mac;
+                forgetRequested_ = true;
+            }
+            return;
         case Key::Other:    return;   // "press any key to choose"
     }
     moveHighlight(row);
@@ -115,6 +152,13 @@ void MacChooser::pointAt(int row) {
     moveHighlight(row);
 }
 
+bool MacChooser::takeForgetRequest(FoundMac& mac) {
+    if (!forgetRequested_) return false;
+    forgetRequested_ = false;
+    mac = forget_;
+    return true;
+}
+
 bool MacChooser::takeChoice(FoundMac& mac) {
     if (!chosen_ || taken_) return false;
     taken_ = true;
@@ -133,6 +177,7 @@ void MacChooser::moveHighlight(int row) {
     row = (std::min)((std::max)(row, 0), count - 1);
     highlight_ = row;
     highlightName_ = rows_[static_cast<size_t>(row)].mac.name;
+    highlightId_ = rows_[static_cast<size_t>(row)].mac.id;
     if (row < firstVisible_) firstVisible_ = row;
     if (row >= firstVisible_ + kVisibleRows) firstVisible_ = row - kVisibleRows + 1;
     firstVisible_ = (std::min)(firstVisible_, (std::max)(0, count - kVisibleRows));
@@ -146,9 +191,16 @@ void MacChooser::choose(int row) {
     settling_ = false;
 }
 
-int MacChooser::indexOf(const std::string& name) const {
+int MacChooser::indexOfService(const std::string& name) const {
     for (size_t i = 0; i < rows_.size(); i++) {
         if (rows_[i].mac.name == name) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int MacChooser::indexOfId(const std::string& id) const {
+    for (size_t i = 0; i < rows_.size(); i++) {
+        if (rows_[i].mac.id == id) return static_cast<int>(i);
     }
     return -1;
 }

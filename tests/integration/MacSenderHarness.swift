@@ -8,7 +8,11 @@
 // when EXDP_REJECT=1); the code is written to a file so the receiver test can
 // "type" it. When the receiver asks to draw the pointer (RECEIVER_CAPS), the
 // real PointerMonitor runs for a second, then a scripted pointer path follows
-// that the receiver test checks exactly.
+// that the receiver test checks exactly. The Mac's identity (DEVICES.md D2):
+// an ID kept in the pairing folder and the name "Loopback Mac" (EXDP_MAC_NAME);
+// nothing is announced on the network. D3: EXDP_INSTANCE=2 listens 10 ports
+// higher ("another Mac"); EXDP_FORGET_PCS=1 forgets every PC first, as the
+// Mac user can.
 //
 //   harness <seconds> <code-file> <pairing-dir>
 // =============================================================================
@@ -30,9 +34,18 @@ let width = 1280, height = 720
 
 let rejectPairings = ProcessInfo.processInfo.environment["EXDP_REJECT"] == "1"
 let sender = StreamSender()
+sender.advertise = false
 let governor = BitrateGovernor(preset: .balanced)
+if ProcessInfo.processInfo.environment["EXDP_FORGET_PCS"] == "1" {
+    try? FileManager.default.removeItem(at: pairingDir.appendingPathComponent("pairings-v2.json"))
+    print("[Harness] forgot every PC")
+}
 let pairing = PairingManager(directory: pairingDir)
 sender.pairingManager = pairing
+let identity = MacIdentity(directory: pairingDir,
+                           computerName: ProcessInfo.processInfo.environment["EXDP_MAC_NAME"] ?? "Loopback Mac")
+sender.setIdentity(id: identity.id, name: identity.name)
+print("[Harness] this Mac: '\(identity.name)', ID \(identity.idHex.prefix(8))…")
 pairing.onDecision = { id, approved in sender.resolvePairing(deviceId: id, approved: approved) }
 
 var cancellables = Set<AnyCancellable>()

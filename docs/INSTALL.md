@@ -50,8 +50,14 @@ From then on they connect without a code.
 
 ## Using it
 
-- On the PC: **F6** goes back to the list of Macs (to choose another one), **F11** switches
-  between full screen and a window, **F2** shows the statistics, **Esc** quits.
+- On the PC: **F6** goes back to the list of Macs (to choose another one), **F7** changes the
+  name Macs show for this PC, **F11** switches between full screen and a window, **F2** shows
+  the statistics, **Esc** quits.
+- On the Mac, click its name in the bar under the preview to change the name PCs show for it.
+  Until then both sides use the computer's name.
+- Several Macs: the PC keeps the pairing with each, so switching with **F6** needs no code. In
+  the list, **Delete** forgets a paired Mac (it asks first). If a Mac no longer accepts this PC,
+  the PC asks "Pair again?": **Enter** for yes, **F6** to choose another Mac.
 - On the Mac, **Quality** chooses Battery Saver, Balanced or High. High streams 120 frames a
   second if the PC's screen runs at 120 Hz.
 - The virtual display is arranged like any monitor: System Settings → Displays.

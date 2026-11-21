@@ -42,6 +42,45 @@ see the entry above.
 **The PC connected to the wrong Mac.** Press **F6**: the list comes back, choose the right one.
 The Mac used last is chosen by itself after 3 s; any key stops that countdown.
 
+**Two Macs with the same name.** The list adds the start of each Mac's ID ("Studio · 3f2a").
+Better: give them different names (on the Mac, click its name under the preview). A Mac app
+from before D2 has no ID; its address is shown instead.
+
+**The Mac used last is not counted down any more.** Two answers on the network claimed its ID:
+both are listed with their addresses, and the PC waits for you. One of them is not your Mac (or
+an old copy of the Mac's `identity.json` runs on another Mac). `receiver.log` lists each answer
+("Found … (ID …)").
+
+**"The Mac announced ID … but proved …" in `receiver.log`.** The ID announced on the network
+differs from the one the handshake proved: an old announcement, or someone else's. The receiver
+keeps the proven one.
+
+**"The Mac's ID is missing from KEY_EXCHANGE — the handshake was changed on the way".** Something
+between the PC and the Mac removed the identity (a proxy, or an attacker). The receiver refuses
+the connection. On a network you trust, check for a VPN or security software that rewrites
+traffic.
+
+**A Mac shows the PC under an old name.** Press **F7** on the PC, check the name, and reconnect:
+a paired Mac updates its list when the PC next authenticates.
+
+**"… no longer recognises this PC. Pair again?"** The Mac asked for a new pairing although this
+PC holds its key, or it refused the key. Usually someone forgot this PC on the Mac, or the Mac
+app was reinstalled. **Enter** pairs again: the Mac then shows a code, as the first time. If
+you did not expect this, press **F6**: another device may be pretending to be that Mac. The PC
+keeps its old pairing until a new one succeeds.
+
+**"This PC has no pairing with …"** The Mac still knows this PC, but the PC's key for it is gone:
+it was forgotten here (Delete in the list), or `pairings.dat` was deleted or comes from another
+Windows user. **Enter** pairs again; the Mac lists this PC a second time until you forget the
+old entry there.
+
+**Switching Macs asks for a code every time.** Both receivers before D3 kept one pairing. Update
+the receiver; from then on every Mac's pairing is kept (`receiver.log` lists them at start:
+"N Mac(s) paired").
+
+**"pairings.dat is from a newer receiver"** in `receiver.log`. A newer receiver wrote it, and this
+one does not change it: it pairs, but saves nothing. Use the newer receiver again.
+
 **"That code does not match the Mac's."** A digit was mistyped, or someone is between the two
 machines. A new code appears on the Mac automatically; type the new one. If it keeps failing on
 a trusted network, check whether another PC is also trying to connect.

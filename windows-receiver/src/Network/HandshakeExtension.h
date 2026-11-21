@@ -1,0 +1,85 @@
+#pragma once
+// =============================================================================
+// HandshakeExtension.h — Who is on the other side (DEVICES.md D2; portable)
+// =============================================================================
+// Protocol 2 grows without a version bump (docs/PROTOCOL.md, "Handshake
+// extensions"):
+//   - a PC from D2 on appends an extension to HELLO (162 bytes before);
+//   - a Mac from D2 on always sets KX_FLAG_EXTENSIONS in KEY_EXCHANGE's first
+//     reserved byte, and appends its ID and name when HELLO had an extension.
+// Each side hashes exactly the bytes that crossed the network. A 0.1.0 Mac
+// hashes the first 162 bytes of HELLO and sends no flag, so a new PC hashes
+// those 162 too; a 0.1.0 PC sends no extension and so gets none. Whatever is
+// changed, added or removed on the way gives the two sides different
+// transcripts: the handshake fails.
+//
+// An extension is a list of records: type (1 byte), length (1 byte), value.
+// Unknown types are skipped (and still hashed). A record cut short, a type
+// given twice, a known type with a wrong length, or text that is not UTF-8
+// makes the whole extension invalid.
+// =============================================================================
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace exdp {
+
+/// KEY_EXCHANGE reserved[0], bit 0: this Mac reads HELLO extensions
+constexpr uint8_t KX_FLAG_EXTENSIONS = 0x01;
+
+enum ExtensionType : uint8_t {
+    EXT_APP_VERSION = 0x01,   // HELLO and KEY_EXCHANGE: UTF-8, 1–32 bytes ("0.2.0")
+    EXT_FEATURES    = 0x02,   // HELLO: u32 little-endian, FEATURE_*
+    EXT_MAC_ID      = 0x03,   // KEY_EXCHANGE: 16 bytes, random, created once on the Mac
+    EXT_NAME        = 0x04,   // KEY_EXCHANGE: UTF-8, 1–63 bytes, the name chosen on the Mac
+};
+
+/// HELLO: send the Mac's ID and name in KEY_EXCHANGE
+constexpr uint32_t FEATURE_MAC_IDENTITY = 1u << 0;
+
+constexpr size_t MAC_ID_SIZE = 16;
+constexpr size_t MAX_NAME_BYTES = 63;      // as HELLO's 64-byte name field
+constexpr size_t MAX_VERSION_BYTES = 32;
+
+using MacId = std::array<uint8_t, MAC_ID_SIZE>;
+
+struct HelloExtension {
+    std::string appVersion;
+    uint32_t features = 0;
+};
+
+/// What a Mac says about itself in KEY_EXCHANGE. Only a claim until the
+/// handshake verified (PAIR_ACCEPT); the name is shown after SanitizeName.
+struct MacIdentity {
+    bool hasId = false;
+    MacId id{};
+    std::string name;
+    std::string appVersion;
+};
+
+std::vector<uint8_t> EncodeHelloExtension(const HelloExtension& ext);
+bool ParseHelloExtension(const uint8_t* data, size_t length, HelloExtension& out);
+
+std::vector<uint8_t> EncodeKeyExchangeExtension(const MacIdentity& mac);
+/// False when invalid (see the top of this file). Missing records stay empty.
+bool ParseKeyExchangeExtension(const uint8_t* data, size_t length, MacIdentity& out);
+
+/// Strict UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF
+bool IsValidUtf8(const std::string& text);
+
+/// A name for the screen: invalid UTF-8 becomes U+FFFD; tabs and line breaks
+/// become spaces; other control characters and the ones that change the
+/// writing direction (which could make "caM s'ecilA" read as another name)
+/// are removed; no spaces at either end; at most maxBytes of UTF-8, cut
+/// between characters. May return "".
+std::string SanitizeName(const std::string& text, size_t maxBytes = MAX_NAME_BYTES);
+
+/// 32 lower-case hex digits
+std::string MacIdToHex(const MacId& id);
+/// Exactly 32 hex digits (either case)
+bool MacIdFromHex(const std::string& hex, MacId& out);
+
+} // namespace exdp

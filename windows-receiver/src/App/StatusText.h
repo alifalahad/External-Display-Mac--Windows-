@@ -6,6 +6,7 @@
 // state, BuildStatus turns it into the card the renderer draws.
 // =============================================================================
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -19,17 +20,27 @@ enum class AppPhase {
     WaitingForPicture,   // authenticated, no video yet (or the Mac stopped)
     Streaming,           // video on screen: no card
     Disconnected,
+    PairAgain,           // a Mac does not accept this PC's key: pair again? (D3)
+    ConfirmForget,       // Delete on a paired Mac in the list: forget it? (D3)
 };
 
+/// Why a Mac would be paired again (D3)
+enum class PairAgainWhy { MacForgotUs, KeyRefused, NoKeyHere };
+
 struct FoundMac {
-    std::string name;       // mDNS service name, e.g. "ExternalDisplay-Alif's MacBook Air"
+    std::string name;          // mDNS service name, e.g. "ExternalDisplay-Alif's MacBook Air"
     std::string address;
+    uint16_t port = 0;         // announced TCP port; 0: the default (DEVICES.md D2)
+    std::string id;            // from its TXT record: 32 hex digits; "" from a 0.1.0 Mac
+    std::string displayName;   // the name chosen on the Mac (TXT); "" from a 0.1.0 Mac
+    bool paired = false;       // this PC holds a key for it (D3)
 };
 
 /// One Mac in the list (MacChooser)
 struct MacListRow {
     FoundMac mac;
     bool lastUsed = false;
+    std::string label;         // its name; with a short tag when two Macs share it
 };
 
 struct StatusInputs {
@@ -42,6 +53,7 @@ struct StatusInputs {
     int firstVisible = 0;                 // the first row shown
     int visibleRows = 9;                  // rows shown at most
     double countdownLeft = 0;             // > 0: rows[0] is chosen by itself then
+    PairAgainWhy pairAgainWhy = PairAgainWhy::MacForgotUs;   // PairAgain
     double secondsInPhase = 0;
     std::string note;                     // last message worth showing (may be empty)
     std::string rendererNote;             // e.g. "software rendering" (may be empty)
@@ -68,6 +80,9 @@ StatusStrings BuildStatus(const StatusInputs& in);
 
 /// "ExternalDisplay-Alif's MacBook Air" → "Alif's MacBook Air"
 std::string FriendlyMacName(const std::string& serviceName);
+
+/// The name to show: the one chosen on the Mac, or (0.1.0) from its service name
+std::string MacDisplayName(const FoundMac& mac);
 
 /// UTF-8 → wide string for the renderer (UTF-16 on Windows)
 std::wstring WidenUtf8(const std::string& utf8);

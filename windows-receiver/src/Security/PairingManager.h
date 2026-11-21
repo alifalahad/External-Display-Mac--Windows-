@@ -1,46 +1,77 @@
 // =============================================================================
-// PairingManager.h — This receiver's identity and its pairing with a Mac
+// PairingManager.h — This receiver's pairings with every Mac (DEVICES.md D3)
 // =============================================================================
-// Protocol v2 (see SecureChannel.h): the pairing key is derived by both sides
-// during pairing — it never crosses the network. It is stored next to the
-// .exe in pairing.dat, encrypted with DPAPI for the current Windows user.
-// The device ID (not secret) lets the Mac recognise this receiver.
+// Protocol v2 (see SecureChannel.h): each pairing key is derived by both sides
+// during pairing — it never crosses the network. All of them are stored in
+// pairings.dat next to the .exe (PairingStore's text, sealed with DPAPI for the
+// current Windows user): one record per Mac, with its name, ID and the device
+// ID this PC sends it.
 //
-// Thread-safe: the network thread reads the key during the handshake.
+// device_id.dat holds the main device ID (not secret), sent to every Mac. A
+// Mac paired again gets a device ID of its own (docs/PROTOCOL.md, "Device
+// IDs"), so the pairings with the others stay as they are.
+//
+// The update from 0.1.0 and D2: pairing.dat (one pairing) becomes the first
+// record and stays on disk untouched, for going back to the older receiver.
+//
+// Records change only after a verified handshake or by the user (rule 5).
+// Thread-safe: the network thread reads keys during the handshake while the
+// UI thread lists and forgets Macs.
 // =============================================================================
 
 #pragma once
 
+#include "Security/PairingStore.h"
+
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 
 class PairingManager {
 public:
-    /// Load the device ID and any stored pairing. A receiver without a pairing
-    /// gets a fresh device ID, so a Mac that remembers an old key pairs anew.
-    void initialize();
+    /// directory: where the files are ("" = next to the .exe)
+    explicit PairingManager(std::string directory = {});
 
-    std::string getDeviceId() const;
-    bool isPaired() const;
+    /// Load pairings.dat, or bring over pairing.dat. lastUsedService: the Mac
+    /// used last (receiver-settings.txt), which tells which Mac a 0.1.0
+    /// pairing belongs to until that Mac authenticates.
+    void initialize(const std::string& lastUsedService = {});
 
-    /// Stored 32-byte pairing key (empty if not paired)
-    std::vector<uint8_t> getPairingKey() const;
-    std::string pairedServerName() const;
+    std::string mainDeviceId() const;
+    /// What HELLO carries to this Mac (macId from its TXT record, "" unknown)
+    std::string deviceIdFor(const std::string& macId, const std::string& serviceName) const;
+    /// For the list: this PC holds a key for that Mac
+    bool isPaired(const std::string& macId, const std::string& serviceName) const;
+    /// A copy, for deciding after KEY_EXCHANGE (PairingPolicy)
+    PairingStore snapshot() const;
+    std::vector<PairedMac> pairedMacs() const;
 
-    void savePairing(const std::string& serverName, const std::vector<uint8_t>& key);
-
-    /// Forget the pairing and switch to a fresh device ID
-    void clearPairing();
+    /// After a verified new pairing: this Mac's record, its old key gone now
+    void savePairing(const PairedMac& mac);
+    /// After a verified paired session: last used, the name seen now; the
+    /// record without an ID becomes this Mac's when its key worked for it
+    void confirmPaired(const std::string& recordId, const std::string& macId, const std::string& name,
+                       const std::string& serviceName);
+    /// The user said "pair again" for this Mac: a fresh device ID for it, used
+    /// until that pairing succeeds (or the session ends: cancelPairAgain)
+    void beginPairAgain(const std::string& macId);
+    void cancelPairAgain();
+    /// This is the fresh device ID of a "pair again" with that Mac
+    bool isPairAgainId(const std::string& macId, const std::string& deviceId) const;
+    /// The user forgot this Mac (the record the list shows for it)
+    bool forget(const std::string& macId, const std::string& serviceName);
 
 private:
     std::string filePath(const char* name) const;
-    void loadPairing();
-    void createDeviceId();
+    void loadOrMigrate(const std::string& lastUsedService);
+    void createDeviceId();          // with m_mutex held
+    bool writeStore();              // with m_mutex held
 
+    std::string m_directory;
     mutable std::mutex m_mutex;
-    std::string m_deviceId;
-    std::vector<uint8_t> m_pairingKey;
-    std::string m_pairedServerName;
+    std::string m_mainDeviceId;
+    PairingStore m_store;
+    std::map<std::string, std::string> m_pairAgainIds;   // Mac ID → fresh device ID, until paired
 };

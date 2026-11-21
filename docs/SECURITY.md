@@ -11,6 +11,8 @@ can read, inject, modify, replay and drop traffic, and can run their own copy of
 | Nobody else injects mouse, keyboard or clipboard | Control messages are encrypted and authenticated; before authentication the Mac ignores everything except the handshake |
 | Only paired receivers connect | New receivers need the Mac user's approval and the verification code; paired receivers prove they hold the pairing key |
 | A receiver connects only to the right Mac | The Mac proves the same keys back (PAIR_ACCEPT carries an HMAC) |
+| Pairings survive pretenders (D3) | A Mac saying "I don't know you", or asking for a new pairing although the PC holds its key, only makes the PC ask the user. The key is replaced only by a pairing that succeeds, or removed by the user |
+| Devices are told apart for sure (D2) | Each Mac has a random ID. It is announced as a hint and sent in the handshake, where the transcript hash covers it; the PC trusts it only after PAIR_ACCEPT |
 | No man in the middle during pairing | Hash commitment + 6-digit code, compared by the user (typed on the PC) |
 | Recorded traffic stays private later | Fresh ECDH keys per connection (forward secrecy); the long-term pairing key alone does not decrypt old sessions |
 | No replayed or forged video | GCM tag over header and counter; a replay window refuses repeated counters |
@@ -50,6 +52,35 @@ confirmed the code.
 the key cannot produce the confirmation HMAC, which gives mutual authentication with fresh keys
 every session.
 
+**Who the Mac is (DEVICES.md D2).** The Mac's ID and name travel twice:
+- **In its Bonjour TXT record.** Anyone can announce anything there. The PC uses it only to list
+  the Mac and to find it again after it moved or was renamed. If two answers claim the ID of the
+  Mac used last, the PC shows both, tagged with their addresses, and connects to neither by
+  itself.
+- **In KEY_EXCHANGE.** The transcript hash covers it, so changing it on the way gives the two
+  sides different keys: the codes differ, or the Mac's proof fails. A flag the Mac always sets
+  stops anyone in between from making a new Mac look like a 0.1.0 one, which sends no identity
+  ([PROTOCOL.md](PROTOCOL.md#handshake-extensions)).
+
+The PC stores the Mac's ID and name with its pairing only after the handshake verified. Names are
+shown cleaned on both sides: no control characters and none that change the writing direction,
+so a name cannot be drawn to look like another, at most 63 bytes.
+
+**Every paired Mac (DEVICES.md D3).** Before D3 the PC deleted its one pairing as soon as
+anything that answered as the Mac said "unknown device": any device on the network could make the
+PC forget its Mac, again and again. Now the PC keeps one record per Mac and never deletes one on
+a Mac's word. A device that copies a Mac's ID gets nothing:
+- **It says "new pairing":** the PC asks the user first, and holds back KEY_REVEAL, so not even
+  a code is computed.
+- **It says "paired":** it cannot prove the key, so the handshake fails.
+- **It refuses the PC's key:** the PC asks. If the user agrees, the new pairing still needs the
+  real Mac's code.
+
+Pairing again with one Mac uses a device ID of its own for it, so the other Macs' pairings stay
+as they are ([PROTOCOL.md](PROTOCOL.md#device-ids-and-which-key-for-which-mac-devicesmd-d3)).
+`pairings.dat` is sealed with DPAPI and written beside first, then swapped in, so a crash cannot
+leave it half written.
+
 **Version 1 was not safe.** It sent the PIN, and then the long-term key itself, over the network in
 plaintext, and nothing was encrypted. Version 2 deletes all version 1 pairings on first start, so
 every receiver pairs again once.
@@ -67,7 +98,19 @@ every receiver pairs again once.
   assuming it. The receiver refuses to run if the self-test fails.
 - **End-to-end attack scenarios.** Pairing, paired reconnect, a receiver with a wrong key, a wrong
   code typed, and the Mac user rejecting are all exercised against the real code by
-  `tests/integration/run-loopback.sh`.
+  `tests/integration/run-loopback.sh`. Through `mitm-proxy.py` it also changes the handshake on
+  the way: one bit of the Mac's ID, the Mac's identity removed with its flag cleared, the PC's
+  HELLO extension removed. No session may result. Old apps (0.1.0) are tested against new ones
+  from git, in both directions.
+- **Every paired Mac (D3).** The loopback test pairs with two Macs holding different keys and
+  switches between them without a code. A pretend Mac with Mac A's ID, once without A's key and
+  once with a wrong one, gets no session and leaves A's record untouched. Forgetting one Mac
+  leaves the other; a Mac that forgot the PC leads to a question, then a new code. The update
+  from a 0.1.0 receiver keeps its pairing (paired by the 0.1.0 code, then reconnected by the new
+  one without a code).
+- **Identity vectors.** The extended HELLO and KEY_EXCHANGE bytes, their transcript hash, code
+  and keys are computed three times: by an independent script, by the Mac
+  (`IdentityTests.swift`) and by Windows (`SecureChannelTests.cpp`, `IdentityTests.cpp`).
 
 ## Limitations (known, accepted for now)
 

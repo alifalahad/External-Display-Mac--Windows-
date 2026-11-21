@@ -26,6 +26,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/App/CrashHandler.cpp
     src/App/Log.cpp
     src/App/Options.cpp
+    src/App/Settings.cpp
     src/App/StatusText.cpp
     src/App/MacChooser.cpp
     src/App/MacFinder.cpp
@@ -35,6 +36,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/Performance/PipelineMetrics.cpp
     src/Performance/SystemMonitor.cpp
     src/Network/StreamReceiver.cpp
+    src/Network/HandshakeExtension.cpp
     src/Network/FrameAssembler.cpp
     src/Network/DelayMonitor.cpp
     src/Decoder/H264Decoder.cpp
@@ -48,6 +50,9 @@ add_executable(${PROJECT_NAME} WIN32
     src/Discovery/ServiceTable.cpp
     src/Discovery/ServiceDiscovery.cpp
     src/Security/PairingManager.cpp
+    src/Security/PairingRecord.cpp
+    src/Security/PairingStore.cpp
+    src/Security/PairingPolicy.cpp
     src/Security/Crypto.cpp
     src/Security/SecureChannel.cpp
     src/UI/PinPrompt.cpp
@@ -77,12 +82,13 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     gdi32
 )
 
-# Enable UNICODE
+# Enable UNICODE. EXDP_APP_VERSION: told to the Mac in HELLO (DEVICES.md D2)
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     UNICODE
     _UNICODE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
+    EXDP_APP_VERSION="${PROJECT_VERSION}"
 )
 
 # MSVC-specific settings. /utf-8: the sources are UTF-8 ("…", "·", arrows);
@@ -102,7 +108,9 @@ endif()
 #   .\build\PointerTests.exe           pointer drawn here: wire layout, scaling, rules, Windows cursor
 #   .\build\DisplayTests.exe           swap chain plan, present mode, DPI awareness, stream colours
 #   .\build\NetworkTests.exe           loss repair, delay monitor, network simulators
-#   .\build\DiscoveryTests.exe         mDNS answers (recorded and damaged), Macs appearing and leaving
+#   .\build\DiscoveryTests.exe         mDNS answers (recorded and damaged), Macs appearing and leaving, TXT records
+#   .\build\IdentityTests.exe          handshake extensions, names, IDs, settings and pairing files (D2)
+#   .\build\PairingTests.exe           every paired Mac: the store, the update from 0.1.0, which key when (D3)
 #   ctest --test-dir build -C Release    all of them
 option(EXDP_BUILD_TESTS "Build unit tests" OFF)
 if(EXDP_BUILD_TESTS)
@@ -124,6 +132,11 @@ if(EXDP_BUILD_TESTS)
         tests/SecureChannelTests.cpp
         src/Security/Crypto.cpp
         src/Security/SecureChannel.cpp
+        src/Security/PairingManager.cpp
+        src/Security/PairingStore.cpp
+        src/Security/PairingRecord.cpp
+        src/Network/HandshakeExtension.cpp
+        src/App/Log.cpp
     )
     target_link_libraries(SecureChannelTests PRIVATE bcrypt crypt32)
     add_executable(PointerTests
@@ -147,9 +160,23 @@ if(EXDP_BUILD_TESTS)
         tests/DiscoveryTests.cpp
         src/Discovery/MdnsMessage.cpp
         src/Discovery/ServiceTable.cpp
+        src/Network/HandshakeExtension.cpp
+    )
+    add_executable(IdentityTests
+        tests/IdentityTests.cpp
+        src/Network/HandshakeExtension.cpp
+        src/App/Settings.cpp
+        src/Security/PairingRecord.cpp
+    )
+    add_executable(PairingTests
+        tests/PairingTests.cpp
+        src/Security/PairingStore.cpp
+        src/Security/PairingPolicy.cpp
+        src/Security/PairingRecord.cpp
+        src/Network/HandshakeExtension.cpp
     )
     foreach(test PipelineMetricsTests AppLogicTests SecureChannelTests PointerTests DisplayTests NetworkTests
-                 DiscoveryTests)
+                 DiscoveryTests IdentityTests PairingTests)
         target_include_directories(${test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_definitions(${test} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
         if(MSVC)
