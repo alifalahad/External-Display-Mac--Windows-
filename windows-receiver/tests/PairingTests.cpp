@@ -67,6 +67,37 @@ static void TestFormat() {
     CHECK(!store.forget(kIdB));
 }
 
+static void TestRememberedAddresses() {
+    std::printf("Store: each Mac's last addresses and port (DEVICES.md D7)\n");
+    PairingStore store;
+    store.save(Mac(kIdA, "Studio", kMain, 0xA1, "ExternalDisplay-Studio"));
+    store.save(Mac(kIdB, "Desk Mac", kMain, 0xB2));
+    store.rememberAddress(kIdA, "10.0.0.5", 9876);
+    store.rememberAddress(kIdA, "192.168.1.20", 9886);
+    store.rememberAddress(kIdA, "10.0.0.5", 9886);               // again: first, not twice
+    CHECK(store.find(kIdA)->addresses == std::vector<std::string>({ "10.0.0.5", "192.168.1.20" }) &&
+          store.find(kIdA)->port == 9886);
+    for (int i = 0; i < 6; i++) store.rememberAddress(kIdA, "10.0.1." + std::to_string(i), 9886);
+    CHECK(store.find(kIdA)->addresses.size() == 4 && store.find(kIdA)->addresses.front() == "10.0.1.5");
+    store.rememberAddress(kIdA, "studio.local", 9886);           // only IPv4 is kept
+    store.rememberAddress("no-such-mac", "10.0.0.9", 9876);      // no record: nothing happens
+    CHECK(store.find(kIdA)->addresses.front() == "10.0.1.5" && store.macs().size() == 2);
+    // Written and read back; a Mac never reached by address writes neither line
+    PairingStore back;
+    CHECK(back.parse(store.format()) == PairingStore::Load::Ok);
+    CHECK(back.find(kIdA)->addresses == store.find(kIdA)->addresses && back.find(kIdA)->port == 9886);
+    CHECK(back.find(kIdB)->addresses.empty() && back.find(kIdB)->port == 0);
+    CHECK(store.format().find("addresses=10.0.1.5,10.0.1.4,10.0.1.3,10.0.1.2\nport=9886\n") != std::string::npos);
+    // A file of D3 to D6 (no such lines) reads as before; damaged values are dropped, the record kept
+    const std::string old = "EXDP-PAIRINGS 1\n\n[mac]\nid=" + kIdA + "\nname=Studio\ndevice=" + kMain +
+                            "\nkey=" + std::string(64, 'a') + "\npaired=1\nused=2\n";
+    PairingStore fromOld;
+    CHECK(fromOld.parse(old) == PairingStore::Load::Ok && fromOld.find(kIdA)->addresses.empty());
+    PairingStore odd;
+    CHECK(odd.parse(old + "addresses=10.0.0.5,999.1.1.1,,x,10.0.0.5,10.0.0.6\nport=70000\n") == PairingStore::Load::Ok);
+    CHECK(odd.find(kIdA)->addresses == std::vector<std::string>({ "10.0.0.5", "10.0.0.6" }) && odd.find(kIdA)->port == 0);
+}
+
 static void TestDamagedFiles() {
     std::printf("Store: damaged records skipped, the rest kept; a newer version's file left alone\n");
     const std::string goodKey = std::string(64, 'a');
@@ -242,6 +273,7 @@ static void TestDecisions() {
 
 int main() {
     TestFormat();
+    TestRememberedAddresses();
     TestDamagedFiles();
     TestFiftyMacs();
     TestMigration();

@@ -10,8 +10,8 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 
 | Channel | Port | Direction | Carries |
 |---|---|---|---|
-| TCP | 9876 (Mac listens; a second copy of the app 9886, …) | both | handshake, control, input, clipboard, statistics. The PC connects to the port the Bonjour service announces (from D2 on; before, always 9876) |
-| UDP | 9877 (PC listens) | Mac → PC | video |
+| TCP | 9876 (Mac listens; a second copy of the app 9886, …). From D8 on, when another program holds it, the next free one of ten | both | handshake, control, input, clipboard, statistics. The PC connects to the port the Bonjour service announces (from D2 on; before, always 9876) |
+| UDP | 9877 (PC listens). From D8 on exclusive, and the next free one of ten (then any) when another program holds it; HELLO says which | Mac → PC | video |
 | mDNS | 5353 | — | the Mac advertises `_externaldisplay._tcp` with a TXT record ([below](#bonjour-txt-record)) |
 
 ## Header (28 bytes, every message)
@@ -36,7 +36,7 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x84 | KEY_REVEAL | PC → Mac | 65 bytes: PC's ephemeral public key | no |
 | 0x81 | PAIR_CONFIRM | PC → Mac | 32 bytes: HMAC(confirm-win, TH) | no |
 | 0x82 | PAIR_ACCEPT | Mac → PC | 40 bytes: newlyPaired u8, 7 reserved, HMAC(confirm-mac, TH) | no |
-| 0x83 | PAIR_REJECT | Mac → PC | 4 bytes: reason u8 (0 generic, 1 user rejected ("Not my PC"), 2 unknown device, 3 version, 4 bad handshake, 5 busy: try again later (D4), 6 pairing closed (D5)) | no |
+| 0x83 | PAIR_REJECT | Mac → PC | 4 bytes: reason u8 (0 generic, 1 user rejected ("Not my PC"), 2 unknown device, 3 version, 4 bad handshake, 5 busy: try again later (D4), 6 pairing closed (D5), 7 not this Mac (D8)) | no |
 | 0x02 | WELCOME | Mac → PC | — | yes |
 | 0x10 | START_STREAM | Mac → PC | width, height, fps, bitrate, codec (u32 each). fps is the rate at the start: the Mac may change it later without a new START_STREAM (step 7) | yes |
 | 0x11 | STOP_STREAM | Mac → PC | — | yes |
@@ -52,10 +52,13 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x92 | CURSOR_POSITION | Mac → PC | 12 bytes: x, y (f32, 0…1 across the video), flags u32 (bit 0: visible) | yes |
 | 0x93 | DISPLAY_STATE | Mac → PC | 68 bytes: where the display is while this PC waits ([below](#more-than-one-pc-devicesmd-d4)). From D4 on | yes |
 | 0x94 | TAKE_DISPLAY | PC → Mac | — : move the display here (the user pressed Enter). From D4 on | yes |
+| 0x95 | PERMISSIONS | Mac → PC | 8 bytes: flags u32 (bit 0 mouse and keyboard, bit 1 clipboard), reserved u32 ([below](#what-each-pc-may-do-devicesmd-d6)). From D6 on | yes |
+| 0x96 | ACCESS | Mac → PC | 4 bytes: state u8 (1 = the Mac's user is asked whether this PC may connect, 2 = not allowed: the connection closes), 3 reserved. From D6 on | yes |
+| 0x97 | FORGOTTEN | Mac → PC | — : the Mac removed this PC (the connection closes). From D6 on | yes |
 | 0x40 | VIDEO_FRAME | Mac → PC (UDP) | one encrypted datagram: the whole frame | yes |
 | 0x41 | VIDEO_FRAGMENT | Mac → PC (UDP) | encrypted: fragment header (frame no. u32, index u16, total u16) + data | yes |
 | 0x42 | VIDEO_PARITY | Mac → PC (UDP) | encrypted: parity header (below) + XOR of a group of fragments. Only when asked for (RECEIVER_CAPS bit 1) | yes |
-| 0xFF | DISCONNECT | both | — | after auth |
+| 0xFF | DISCONNECT | both | — . From D8 on the PC sends it when its user ends the session (quit, F6, another Mac): the Mac keeps nothing for it ([below](#several-devices-devicesmd-d8)) | after auth |
 
 Before authentication the Mac accepts only HELLO, KEY_REVEAL, PAIR_CONFIRM, PING, PONG and
 DISCONNECT, and the PC only the handshake messages, PING, PONG and DISCONNECT. After
@@ -94,9 +97,10 @@ length, or text that is not UTF-8 make the extension invalid, and the handshake 
 | Type | Name | In | Value |
 |---|---|---|---|
 | 0x01 | app version | HELLO, KEY_EXCHANGE | UTF-8, 1–32 bytes, e.g. "0.2.0" |
-| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4) |
+| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8) |
 | 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
 | 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
+| 0x05 | wanted Mac | HELLO | 16 bytes: the ID of the Mac this PC is looking for (from its list or its records; none for a typed address). From D8 on ([below](#several-devices-devicesmd-d8)) |
 
 **Which bytes are hashed.** Each side hashes exactly what crossed the network. The Mac hashes
 the whole HELLO it received and the whole KEY_EXCHANGE it sent. The PC hashes the whole
@@ -121,6 +125,20 @@ test checks all three cases through a proxy that changes the bytes on the way
 The identity is a claim until PAIR_ACCEPT verifies. Before that the PC only shows the name in the
 code prompt; the code covers it. After that the PC stores the Mac's ID and name with the
 pairing.
+
+### Without discovery (DEVICES.md D7)
+
+Nothing on the wire changes. Discovery only tells the PC where to connect; the handshake proves
+which Mac answered. When multicast is blocked, the PC connects to:
+- an address the user typed (IPv4 or `name.local`, optionally `:port` for a second copy);
+- a paired Mac's remembered addresses: the PC stores where a Mac answered *after* it proved who it
+  is (PAIR_ACCEPT), at most four per Mac, the newest first, with its port. Announced addresses
+  are never stored: anyone can announce.
+
+A Mac with several addresses (Wi-Fi and Ethernet, plus remembered ones) is tried on all of them
+at once, those in one of the PC's own networks first; the first that answers wins and the others
+are closed. A dead address therefore costs nothing. Names are resolved by the system each time
+(DNS, mDNS).
 
 ### Bonjour TXT record
 
@@ -301,7 +319,7 @@ display back if it returns first.
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 1 | state: 1 = in use by another PC, 2 = moved from here to another PC, 3 = free (shown nowhere) |
+| 0 | 1 | state: 1 = in use by another PC, 2 = moved from here to another PC, 3 = free (shown nowhere), 4 = the Mac's user is asked whether it may move here, 5 = the Mac's user kept it on the other PC (4 and 5 from D6 on), 6 = kept for the PC that showed it, which lost its connection (D8; only to a PC with feature bit 4) |
 | 1 | 3 | reserved, 0 |
 | 4 | 64 | the other PC's name, UTF-8, NUL-padded, at most 63 bytes, whole characters ("" with 3) |
 
@@ -335,6 +353,79 @@ prove their key as always.
 | D5 or newer | D5 or newer | "Pairing is closed on …": the PC tries nothing until its user presses Enter (after *Pair a new PC…* on the Mac) |
 | before D5 | D5 or newer | it does not know reason 6, logs it and retries after its usual pause (up to 8 s): it pairs as soon as pairing opens |
 | any | before D5 | every unknown PC gets a request at once, as before |
+
+### What each PC may do (DEVICES.md D6)
+
+Every pairing on the Mac carries what that PC may do (`DevicePermissions`, stored with the
+pairing; pairings from before D6 get today's behaviour):
+
+| Permission | Default | What the Mac does |
+|---|---|---|
+| mouse and keyboard | on | off: view only. INPUT_EVENT from that PC is dropped and counted |
+| clipboard | on | off: CLIPBOARD from it is dropped and counted, and none is sent to it |
+| connects on its own | on | off: after its proof the Mac holds it (authenticated, nothing allowed) and asks its user: *Allow* or *Not now* (no answer in 2 minutes: Not now). A reconnect within 60 s of an allowed session is not asked again |
+| asks before it takes the display | off | on: its TAKE_DISPLAY makes the Mac ask its user (*Move it* / *Keep it*; no answer in 60 s: kept) |
+
+The Mac enforces these itself; the PC is only told. A PC that announces HELLO feature bit 2
+gets, inside the encrypted session:
+- PERMISSIONS when it is allowed, and again at once when the Mac's user changes them;
+- ACCESS 1 while it is held, ACCESS 2 when it is not allowed (then the connection closes; it
+  tries again when its user presses Enter);
+- DISPLAY_STATE 4 while its request for the display is asked about, 5 when it was kept;
+- FORGOTTEN when the Mac's user forgets it: the connection closes at once, and the PC removes
+  its own record for that Mac (the word came inside the session PAIR_ACCEPT proved).
+
+A PC before D6 gets none of these. Asked about, it simply waits; not allowed, its connection
+closes, and as it retries by itself it is not asked again for 2 minutes after a *Not now*.
+
+**Goodbye.** When a PC forgets a Mac that is on its network, it connects once with HELLO feature
+bit 3. The Mac acts only after the PC's proof (the bit is in the transcript): it removes the
+pairing, sends PAIR_ACCEPT (so the PC can trust the answer), then FORGOTTEN, and closes. It
+never shows the display to such a connection. A Mac that does not know the PC answers
+PAIR_REJECT "unknown device"; a Mac before D6 ignores the bit (the PC notices it being taken in
+and closes): the PC forgets its record in every case.
+
+### Several devices (DEVICES.md D8)
+
+**The Mac a PC is looking for.** A PC that knows which Mac it wants (chosen in its list, or a
+paired Mac's remembered address) names it in HELLO (record 0x05). An address can belong to
+another Mac by now (DHCP gave it away; the PC moved from home to the office). A Mac from D8 on
+compares the record with its own ID before any other decision. When they differ it answers
+PAIR_REJECT 7 "not this Mac" and shows nothing: no pairing request, no "unknown PC" line, no
+failure counted. The PC then skips that address for the rest of the session and goes on with
+the Mac's other addresses and discovery. It also checks the ID in KEY_EXCHANGE: a Mac without
+that ID (one before D8 ignores the record; one before D2 has no ID) is not used either.
+
+| PC | Mac at that address | When it is another Mac |
+|---|---|---|
+| D8 or newer | D8 or newer | PAIR_REJECT 7; the Mac shows nothing |
+| D8 or newer | before D8 | the Mac goes on as before (it may show a request or a quiet line); the PC stops at KEY_EXCHANGE: the ID is not the one it wants. If the Mac refuses at HELLO instead ("pairing closed"), the PC cannot tell it from the Mac it wants |
+| before D8 | any | no record: as before |
+
+**The display kept for a PC that lost its connection.** When the PC that shows the display
+loses its connection without saying DISCONNECT (its PC slept, the network dropped, the Mac
+slept), the Mac keeps the display for that PC for 30 s (`ConnectionPolicy.keepForSeconds`; the
+clock stops while the Mac sleeps). A PC that proves itself meanwhile waits: DISPLAY_STATE 6
+with the name of the PC it is kept for (a PC without feature bit 4 gets 1, "in use by"), or
+"busy" for a PC before D4. The PC it is kept for shows it again when it is back, whichever PC
+was faster. So when both PCs come back together, the display stays where it was. Enter on a
+waiting PC still takes it at once (TAKE_DISPLAY). After 30 s, or when the Mac's user forgets
+that PC or stops, the waiting PCs get 3, "free". A PC whose user quits sends DISCONNECT first:
+nothing is kept, and the others get "free" at once. It then closes its sending side (FIN) and
+reads until the Mac closes (at most half a second): a socket closed with unread data sends a
+reset instead, and a reset can make the Mac drop the DISCONNECT it has not read yet. The Mac reads
+a message that arrives together with the end of the stream before it counts the connection as
+closed.
+
+**Names.** DISPLAY_STATE carries the other PC's name as the Mac shows it. When two paired PCs
+share a name, the Mac adds the start of the device ID: "Office PC · 3f2a" (still at most
+63 bytes). A PC named like the one in the message says "another PC named ‘Office PC’ (3f2a)".
+
+**Ports.** The Mac listens on the first free TCP port of ten from its usual one; the Bonjour
+service announces it, and the window shows it for a typed address. The PC binds its UDP port
+exclusively (no other program can share it, as SO_REUSEADDR allowed before D8), the first free
+one of ten from 9877, then any; HELLO's UDP port field tells the Mac, as it always has. Each
+side logs which program holds its usual port.
 
 ## Encryption (AES-256-GCM)
 

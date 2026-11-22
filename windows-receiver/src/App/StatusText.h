@@ -24,6 +24,11 @@ enum class AppPhase {
     ConfirmForget,       // Delete on a paired Mac in the list: forget it? (D3)
     DisplayElsewhere,    // connected, the display shows on another PC: Enter moves it here (D4)
     PairingClosed,       // the Mac does not know this PC and pairing is closed there (D5)
+    AwaitingAccess,      // authenticated: the Mac's user is asked whether this PC may connect (D6)
+    AccessRefused,       // they said no: Enter asks again (D6)
+    RemovedByMac,        // the Mac removed this PC: pair again? (D6)
+    PairedMacs,          // F8: every Mac this PC paired with, Del forgets one (D6)
+    ForgettingMac,       // telling a Mac to remove this PC too (D6)
 };
 
 /// Why a Mac would be paired again (D3)
@@ -34,6 +39,15 @@ enum class ElsewhereWhy {
     InUse,     // another PC shows it
     MovedTo,   // it moved from here to another PC
     Free,      // the PC that showed it is gone
+    Asking,    // this PC asked for it: the Mac's user decides (D6)
+    Kept,      // the Mac's user kept it on the other PC (D6)
+    Reconnecting,   // kept for the PC that showed it, which lost its connection (D8)
+};
+
+/// One Mac in "Paired Macs" (D6)
+struct PairedMacRow {
+    std::string label;      // its name
+    std::string detail;     // "last used today  ·  on this network"
 };
 
 struct FoundMac {
@@ -43,6 +57,18 @@ struct FoundMac {
     std::string id;            // from its TXT record: 32 hex digits; "" from a 0.1.0 Mac
     std::string displayName;   // the name chosen on the Mac (TXT); "" from a 0.1.0 Mac
     bool paired = false;       // this PC holds a key for it (D3)
+    std::vector<std::string> addresses{}; // D7: every address to try, this PC's networks first
+    bool remembered = false;   // D7: not found on the network: its last known addresses
+};
+
+/// What this PC can find out about why no Mac answers (DEVICES.md D7)
+struct NetworkFacts {
+    enum class Firewall { Unknown, Allowed, Blocked, NoRule };
+    bool checked = false;          // the rest is known
+    bool connected = true;         // an IPv4 network is up
+    bool publicNetwork = false;    // Windows treats it as Public: devices stay hidden
+    std::string networkName;       // of the Public one
+    Firewall firewall = Firewall::Unknown;   // this app, inbound, for the current profile
 };
 
 /// One Mac in the list (MacChooser)
@@ -50,6 +76,7 @@ struct MacListRow {
     FoundMac mac;
     bool lastUsed = false;
     std::string label;         // its name; with a short tag when two Macs share it
+    bool unanswered = false;   // D8: tried at its last known address in this run, no answer
 };
 
 struct StatusInputs {
@@ -64,8 +91,12 @@ struct StatusInputs {
     double countdownLeft = 0;             // > 0: rows[0] is chosen by itself then
     PairAgainWhy pairAgainWhy = PairAgainWhy::MacForgotUs;   // PairAgain
     ElsewhereWhy elsewhere = ElsewhereWhy::InUse;            // DisplayElsewhere
+    NetworkFacts network;                                    // Searching: why nothing answers (D7)
     std::string otherPc;                  // DisplayElsewhere: the PC that shows it
+    std::string pcName;                   // this PC's name: another PC may have it too (D8)
     bool macBusy = false;                 // Connecting, Securing: the Mac is pairing with another PC (D4)
+    std::vector<PairedMacRow> pairedRows; // PairedMacs (D6)
+    int pairedHighlighted = -1;
     double secondsInPhase = 0;
     std::string note;                     // last message worth showing (may be empty)
     std::string rendererNote;             // e.g. "software rendering" (may be empty)
@@ -95,6 +126,20 @@ std::string FriendlyMacName(const std::string& serviceName);
 
 /// The name to show: the one chosen on the Mac, or (0.1.0) from its service name
 std::string MacDisplayName(const FoundMac& mac);
+
+/// D7: the help after searching for a while, from what the PC could check
+std::string SearchHelp(const NetworkFacts& facts, double secondsSearching);
+
+/// "today", "yesterday", "3 days ago", … for a paired Mac's last use (D6).
+/// Seconds since 1970; 0 = never.
+std::string LastUsedText(int64_t lastUsedSeconds, int64_t nowSeconds);
+
+/// The notice a view-only PC shows over the picture (D6)
+std::string ViewOnlyNotice(const std::string& macName);
+
+/// D8: "‘Office PC’", or "another PC named ‘Office PC’ (3f2a)" when the Mac
+/// names a PC as this one is named (it tags it when two share a name)
+std::string OtherPcText(const std::string& otherPc, const std::string& thisPcName);
 
 /// UTF-8 → wide string for the renderer (UTF-16 on Windows)
 std::wstring WidenUtf8(const std::string& utf8);

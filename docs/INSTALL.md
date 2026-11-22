@@ -39,6 +39,10 @@ for the PC. You don't need Xcode or Visual Studio.
 3. The PC finds the Mac by itself. If several Macs run the app, it lists them: choose one with
    ↑ ↓ and Enter, a click, or its number. The Mac you used last comes first, marked "last
    used", and connects by itself after 3 seconds unless you press a key.
+4. If it finds nothing (some networks block finding devices), press **A** and type the address
+   the Mac app shows under "If the PC cannot find this Mac". After 10 s the PC also says what
+   it can see is wrong: no network, a *Public* network, or the firewall. Once connected, it
+   remembers the address for next time.
 
 ## Pair them (once)
 
@@ -69,6 +73,12 @@ one is.
   it; the first PC then offers **Enter** to bring it back, and the Mac shows a notice with
   *Move back*. A receiver older than this version cannot wait: it keeps reconnecting until the
   display is free.
+- On the Mac, **Paired PCs (N) → Paired PCs…** lists every paired PC: rename it, see when it
+  last connected, and choose what it may do — the mouse and keyboard (off: view only), the
+  clipboard, whether it connects on its own or you are asked, and whether you are asked before
+  it takes the display. **Forget…** disconnects it at once. When a PC connects, the Mac says so.
+- On the PC, **F8** in the list of Macs shows every paired Mac with when it was last used;
+  **Delete** forgets one, and a Mac on the network is told to remove the PC too.
 - On the Mac, **Quality** chooses Battery Saver, Balanced or High. High streams 120 frames a
   second if the PC's screen runs at 120 Hz.
 - The virtual display is arranged like any monitor: System Settings → Displays.

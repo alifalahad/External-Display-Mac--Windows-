@@ -28,6 +28,10 @@ struct PairedMac {
     int64_t pairedAt = 0;       // Unix seconds
     int64_t lastUsed = 0;       // Unix seconds; 0 = not since D3
     std::string serviceName;    // when last seen: finds the Mac without an ID in the list
+    // D7: where it answered and proved who it is, the newest first (IPv4, at
+    // most 4), and its TCP port then (0: the default). Lines older receivers skip.
+    std::vector<std::string> addresses;
+    uint16_t port = 0;
 };
 
 class PairingStore {
@@ -69,6 +73,8 @@ public:
     void attach(const std::string& macId);
     /// After a verified session: last used, and the name and service seen now
     void touch(const std::string& macId, int64_t now, const std::string& name, const std::string& serviceName);
+    /// D7: it answered at `address` (and proved who it is): tried first next time
+    void rememberAddress(const std::string& macId, const std::string& address, uint16_t port);
 
 private:
     PairedMac* findMutable(const std::string& macId);

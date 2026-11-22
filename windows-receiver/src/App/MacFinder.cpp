@@ -4,6 +4,8 @@
 
 #include "App/MacFinder.h"
 #include "App/Log.h"
+#include "App/MacAddress.h"
+#include "App/NetworkInfo.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -21,7 +23,11 @@ MacFinder::MacFinder() {
     WSAStartup(MAKEWORD(2, 2), &wsa_);
     discovery_.setDiscoveryCallback([this](const DiscoveredService& svc) {
         if (svc.ipAddress.empty()) return;
-        const FoundMac mac{ svc.name, svc.ipAddress, svc.port, svc.txt.macId, svc.txt.name };
+        // D7: every address it announces, the ones in this PC's networks first
+        FoundMac mac{ svc.name, svc.ipAddress, svc.port, svc.txt.macId, svc.txt.name };
+        mac.addresses = OrderByNetwork(svc.addresses.empty() ? std::vector<std::string>{ svc.ipAddress } : svc.addresses,
+                                       LocalNetworks());
+        mac.address = mac.addresses.front();
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& known : found_) {
             if (known.name == svc.name) {
@@ -62,14 +68,14 @@ std::vector<FoundMac> MacFinder::found() const {
     return found_;
 }
 
-std::string FindMacAddress(const std::string& macId, const std::string& serviceName, int timeoutMs,
-                           const std::function<bool()>& keepGoing) {
+std::vector<std::string> FindMacAddresses(const std::string& macId, const std::string& serviceName, int timeoutMs,
+                                          const std::function<bool()>& keepGoing) {
     if (macId.empty() && serviceName.empty()) return {};
     MacFinder finder;
     for (int waited = 0; waited < timeoutMs; waited += 100) {
         if (keepGoing && !keepGoing()) return {};
         for (const auto& mac : finder.found()) {
-            if (macId.empty() ? mac.name == serviceName : mac.id == macId) return mac.address;
+            if (macId.empty() ? mac.name == serviceName : mac.id == macId) return mac.addresses;
         }
         Sleep(100);
     }

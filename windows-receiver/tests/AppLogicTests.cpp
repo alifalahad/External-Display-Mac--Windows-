@@ -9,6 +9,7 @@
 #include "App/MacChooser.h"
 #include "App/Options.h"
 #include "App/StatusText.h"
+#include "App/MacAddress.h"
 #include "Security/ReplayWindow.h"
 #include "Decoder/KeyframeGate.h"
 #include "Input/VideoViewport.h"
@@ -432,6 +433,267 @@ static void TestDisplayElsewhereTexts() {
     CHECK(!Contains(BuildStatus(in).body, "busy"));
 }
 
+static void TestSeveralMacs() {
+    std::printf("Several Macs (D8): the ones that answer here first, home and office, every one tried, names\n");
+    FoundMac mac;
+    const FoundMac home{ "ExternalDisplay-Home", "192.168.1.20", 0, "00112233445566778899aabbccddeeff", "Home Mac", true };
+    const FoundMac office{ "ExternalDisplay-Office", "10.0.5.7", 0, "ffeeddccbbaa99887766554433221100", "Office Mac", true };
+    FoundMac homeRemembered = home;
+    homeRemembered.remembered = true;
+    FoundMac officeRemembered = office;
+    officeRemembered.remembered = true;
+    const LastUsedMac usedHome(home.name, home.id);
+
+    // At the office, home used last: while nothing answers, home is first (D7);
+    // once the office Mac answers, it counts down for itself and is chosen, never home
+    MacChooser atOffice(usedHome);
+    atOffice.update({ homeRemembered, officeRemembered }, 0.0);
+    CHECK(atOffice.rows()[0].mac.id == home.id && atOffice.countdownLeft(0.0) == 3.0);
+    atOffice.update({ homeRemembered, office }, 0.5);
+    CHECK(atOffice.rows()[0].mac.id == office.id && atOffice.rows()[1].mac.remembered);
+    CHECK(atOffice.countdownLeft(0.5) == 3.0);
+    atOffice.update({ homeRemembered, office }, 3.0);
+    CHECK(!atOffice.takeChoice(mac));
+    atOffice.update({ homeRemembered, office }, 3.5);
+    CHECK(atOffice.takeChoice(mac) && mac.id == office.id && !mac.remembered);
+
+    // At home: home answers and is chosen a second later
+    MacChooser atHome(usedHome);
+    atHome.update({ homeRemembered, officeRemembered }, 0.0);
+    atHome.update({ home, officeRemembered }, 0.5);
+    atHome.update({ home, officeRemembered }, 1.25);
+    CHECK(!atHome.takeChoice(mac) && atHome.settling());
+    atHome.update({ home, officeRemembered }, 1.5);
+    CHECK(atHome.takeChoice(mac) && mac.id == home.id);
+
+    // Both on, both answer (a PC paired with two Macs): the one used last
+    MacChooser bothOn(usedHome);
+    bothOn.update({ office, home }, 0.0);
+    CHECK(bothOn.rows()[0].mac.id == home.id && bothOn.countdownLeft(0.0) == 3.0);
+    bothOn.update({ office, home }, 3.0);
+    CHECK(bothOn.takeChoice(mac) && mac.id == home.id);
+
+    // The office network blocks discovery: home first by its address...
+    MacChooser blocked(usedHome);
+    blocked.update({ homeRemembered, officeRemembered }, 0.0);
+    blocked.update({ homeRemembered, officeRemembered }, 3.0);
+    CHECK(blocked.takeChoice(mac) && mac.id == home.id && mac.remembered);
+    // ...nobody answers there: the list again without it, the office Mac a second later
+    MacChooser next(usedHome, true, { home.id });
+    next.update({ homeRemembered, officeRemembered }, 10.0);
+    CHECK(next.rows()[0].mac.id == office.id && next.rows()[1].unanswered && !next.rows()[0].unanswered);
+    StatusInputs in;
+    in.phase = AppPhase::Choosing;
+    in.rows = next.rows();
+    StatusStrings s = BuildStatus(in);
+    CHECK(Contains(s.rows[1].detail, "did not answer at its last known address"));
+    CHECK(Contains(s.rows[0].detail, "last known address") && !Contains(s.rows[0].detail, "did not answer"));
+    CHECK(!next.takeChoice(mac));
+    next.update({ homeRemembered, officeRemembered }, 11.0);
+    CHECK(next.takeChoice(mac) && mac.id == office.id);
+    // Neither answered: the user chooses (A types an address)...
+    MacChooser neither(usedHome, true, { home.id, office.id });
+    neither.update({ homeRemembered, officeRemembered }, 0.0);
+    neither.update({ homeRemembered, officeRemembered }, 30.0);
+    CHECK(!neither.takeChoice(mac) && neither.countdownLeft(30.0) == 0 && !neither.settling());
+    // ...until one answers on this network
+    neither.update({ homeRemembered, office }, 31.0);
+    neither.update({ homeRemembered, office }, 31.5);
+    CHECK(!neither.takeChoice(mac));
+    neither.update({ homeRemembered, office }, 32.0);
+    CHECK(neither.takeChoice(mac) && mac.id == office.id);
+
+    // A friend's Mac answers while home is only remembered: never by itself (D3)
+    const FoundMac friendMac{ "ExternalDisplay-Friend", "10.0.5.9", 0, "0123012301230123012301230123abcd", "Friend", false };
+    MacChooser friendly(usedHome);
+    friendly.update({ homeRemembered, friendMac }, 0.0);
+    friendly.update({ homeRemembered, friendMac }, 20.0);
+    CHECK(!friendly.takeChoice(mac) && friendly.rows()[0].mac.id == friendMac.id);
+
+    // Two Macs with one name: the choice keeps the list's tag (cards, code prompt, log)
+    FoundMac twinA = home, twinB = office;
+    twinA.displayName = twinB.displayName = "MacBook Air";
+    MacChooser twins;
+    twins.update({ twinA, twinB }, 0.0);
+    twins.digit(2);
+    CHECK(twins.takeChoice(mac) && Contains(twins.choiceLabel(), "MacBook Air  ·  ") &&
+          twins.choiceLabel() != "MacBook Air");
+}
+
+static void TestSameNamesAndKeptTexts() {
+    std::printf("Status card (D8): another PC with this PC's name; the display kept for a PC that dropped\n");
+    CHECK(OtherPcText("Office PC", "Studio PC") == "‘Office PC’");
+    CHECK(OtherPcText("PC A \xC2\xB7 3f2a", "PC A") == "another PC named ‘PC A’ (3f2a)");
+    CHECK(OtherPcText("pc a", "PC A") == "another PC named ‘pc a’");
+    CHECK(OtherPcText("PC A \xC2\xB7 3f2a", "PC B") == "‘PC A \xC2\xB7 3f2a’");
+    CHECK(OtherPcText("PC A", "") == "‘PC A’");
+
+    StatusInputs in;
+    in.macName = "Studio";
+    in.phase = AppPhase::DisplayElsewhere;
+    in.elsewhere = ElsewhereWhy::Reconnecting;
+    in.otherPc = "PC A";
+    in.pcName = "PC B";
+    StatusStrings s = BuildStatus(in);
+    CHECK(s.title == "‘PC A’ lost its connection" && Contains(s.body, "kept for it") &&
+          Contains(s.body, "Enter to show it here") && Contains(s.footer, "Enter show it here"));
+    in.otherPc = "PC B \xC2\xB7 9c1b";   // a PC named as this one
+    s = BuildStatus(in);
+    CHECK(s.title == "Another PC named ‘PC B’ (9c1b) lost its connection");
+    in.elsewhere = ElsewhereWhy::InUse;
+    s = BuildStatus(in);
+    CHECK(s.title == "Studio is showing on another PC named ‘PC B’ (9c1b)");
+}
+
+static void TestDeviceRightsTexts() {
+    std::printf("Status card: what this PC may do, and being removed (DEVICES.md D6)\n");
+    StatusInputs in;
+    in.macName = "Studio";
+    in.phase = AppPhase::AwaitingAccess;
+    StatusStrings s = BuildStatus(in);
+    CHECK(s.title == "Waiting for Studio" && Contains(s.body, "click Allow") && Contains(s.footer, "F6"));
+    in.phase = AppPhase::AccessRefused;
+    s = BuildStatus(in);
+    CHECK(s.title == "Studio did not allow this PC" && Contains(s.body, "Enter to ask again") &&
+          Contains(s.footer, "Enter ask again") && Contains(s.footer, "F6"));
+    in.phase = AppPhase::RemovedByMac;
+    s = BuildStatus(in);
+    CHECK(s.title == "Studio removed this PC" && Contains(s.body, "Pair again?") && Contains(s.body, "Enter = yes") &&
+          Contains(s.body, "forgot that pairing too") && Contains(s.footer, "F6"));
+    // Asking for the display, and the Mac's user keeping it
+    in.phase = AppPhase::DisplayElsewhere;
+    in.elsewhere = ElsewhereWhy::Asking;
+    in.otherPc = "Office PC";
+    CHECK(BuildStatus(in).title == "Asking Studio…");
+    in.elsewhere = ElsewhereWhy::Kept;
+    s = BuildStatus(in);
+    CHECK(s.title == "Studio kept the display on ‘Office PC’" && Contains(s.footer, "Enter ask again"));
+    // Paired Macs (F8)
+    in = StatusInputs{};
+    in.phase = AppPhase::PairedMacs;
+    s = BuildStatus(in);
+    CHECK(s.title == "Paired Macs" && Contains(s.body, "not paired with any Mac") && s.rows.empty() &&
+          Contains(s.footer, "F8 back"));
+    in.pairedRows = { { "Studio", "last used today  ·  on this network" }, { "Air", "last used 3 days ago" } };
+    in.pairedHighlighted = 1;
+    s = BuildStatus(in);
+    CHECK(s.rows.size() == 2 && s.rows[0].label == "Studio" && Contains(s.rows[0].detail, "on this network") &&
+          !s.rows[0].highlighted && s.rows[1].highlighted && Contains(s.body, "told"));
+    in.phase = AppPhase::ForgettingMac;
+    in.macName = "Studio";
+    CHECK(BuildStatus(in).title == "Forgetting Studio…");
+    // The list says where Paired Macs are
+    in = StatusInputs{};
+    in.phase = AppPhase::Choosing;
+    CHECK(Contains(BuildStatus(in).footer, "F8 paired Macs"));
+    // Last used, and the view-only notice
+    const int64_t now = 1'800'000'000;
+    CHECK(LastUsedText(0, now) == "never used");
+    CHECK(LastUsedText(now - 3600, now) == "last used today");
+    CHECK(LastUsedText(now - 86400 - 60, now) == "last used yesterday");
+    CHECK(LastUsedText(now - 5 * 86400, now) == "last used 5 days ago");
+    CHECK(LastUsedText(now - 90 * 86400, now) == "last used 3 months ago");
+    CHECK(LastUsedText(now - 800 * 86400, now) == "last used 2 years ago");
+    CHECK(ViewOnlyNotice("Studio") == "View only: Studio does not take this PC's mouse and keyboard.");
+}
+
+static void TestTypedAddresses() {
+    std::printf("Typed addresses, this PC's networks, remembered addresses (DEVICES.md D7)\n");
+    TypedAddress t;
+    std::string why;
+    CHECK(ParseTypedAddress("192.168.1.20", t, why) && t.host == "192.168.1.20" && t.port == 0 && !t.isName);
+    CHECK(ParseTypedAddress(" 10.0.0.5:9886 ", t, why) && t.host == "10.0.0.5" && t.port == 9886);
+    CHECK(ParseTypedAddress("Alifs-MacBook-Air.local", t, why) && t.isName && t.host == "Alifs-MacBook-Air.local");
+    CHECK(ParseTypedAddress("studio.local.:9886", t, why) && t.host == "studio.local" && t.port == 9886);
+    CHECK(ParseTypedAddress("STUDIO.LOCAL", t, why) && t.isName);
+    CHECK(!ParseTypedAddress("", t, why) && Contains(why, "192.168.1.20"));
+    CHECK(!ParseTypedAddress("192.168.1.256", t, why));   // neither IPv4 nor .local
+    CHECK(!ParseTypedAddress("192.168.1", t, why));
+    CHECK(!ParseTypedAddress("studio", t, why) && Contains(why, ".local"));
+    CHECK(!ParseTypedAddress("example.com", t, why));
+    CHECK(!ParseTypedAddress("my mac.local", t, why) && Contains(why, "letters, digits and hyphens"));
+    CHECK(!ParseTypedAddress("-studio.local", t, why));
+    CHECK(!ParseTypedAddress("a..local", t, why));
+    CHECK(!ParseTypedAddress(".local", t, why));
+    CHECK(!ParseTypedAddress("10.0.0.5:0", t, why) && Contains(why, "65535"));
+    CHECK(!ParseTypedAddress("10.0.0.5:70000", t, why));
+    CHECK(!ParseTypedAddress("10.0.0.5:abc", t, why));
+    uint32_t v = 0;
+    CHECK(ParseIPv4("192.168.1.20", v) && v == 0xC0A80114u);
+    CHECK(!ParseIPv4("1.2.3.4.5", v) && !ParseIPv4("1..3.4", v) && !ParseIPv4("+1.2.3.4", v) && !ParseIPv4("1.2.3.4 ", v));
+
+    // This PC on 192.168.1.x/24 and 10.x/8: addresses there first, the order kept
+    const std::vector<LocalNetwork> nets = { { 0xC0A80105u, 24 }, { 0x0A000002u, 8 } };
+    CHECK(OrderByNetwork({ "172.16.0.9", "192.168.1.20", "10.1.2.3" }, nets) ==
+          std::vector<std::string>({ "192.168.1.20", "10.1.2.3", "172.16.0.9" }));
+    CHECK(OrderByNetwork({ "192.168.2.20", "192.168.1.20" }, nets).front() == "192.168.1.20");
+    CHECK(OrderByNetwork({ "a.local", "192.168.1.20" }, nets).front() == "192.168.1.20");
+    CHECK(OrderByNetwork({ "172.16.0.9", "172.16.0.8" }, {}) == std::vector<std::string>({ "172.16.0.9", "172.16.0.8" }));
+
+    // Remembered: the newest first, no repeats, at most four
+    std::vector<std::string> list;
+    list = RememberAddress(list, "10.0.0.5");
+    list = RememberAddress(list, "192.168.1.20");
+    list = RememberAddress(list, "10.0.0.5");
+    CHECK(list == std::vector<std::string>({ "10.0.0.5", "192.168.1.20" }));
+    for (int i = 0; i < 6; i++) list = RememberAddress(list, "10.0.1." + std::to_string(i));
+    CHECK(list.size() == kMaxRememberedAddresses && list.front() == "10.0.1.5");
+    CHECK(RememberAddress(list, "") == list);
+
+    // A paired Mac discovery has not found: listed with its last known addresses
+    FoundMac studio{ "ExternalDisplay-Studio", "", 9886, "aa", "Studio", true, { "192.168.1.20", "10.0.0.5" } };
+    std::vector<FoundMac> merged = MergeRemembered({}, { studio });
+    CHECK(merged.size() == 1 && merged[0].remembered && merged[0].address == "192.168.1.20" && merged[0].port == 9886);
+    // Found now, at another address: the remembered ones come after
+    FoundMac live{ "ExternalDisplay-Studio", "192.168.1.30", 9886, "aa", "Studio", true };
+    merged = MergeRemembered({ live }, { studio });
+    CHECK(merged.size() == 1 && !merged[0].remembered && merged[0].address == "192.168.1.30" &&
+          merged[0].addresses == std::vector<std::string>({ "192.168.1.30", "192.168.1.20", "10.0.0.5" }));
+    live.name = "ExternalDisplay-Desk";                       // renamed: the same ID, the same Mac
+    CHECK(MergeRemembered({ live }, { studio }).size() == 1);
+    FoundMac never{ "ExternalDisplay-Air", "", 0, "bb", "Air", true };
+    CHECK(MergeRemembered({}, { never }).empty());            // never reached: nothing to try
+    FoundMac oldMac{ "ExternalDisplay-Old", "", 0, "", "", true, { "10.0.0.9" } };
+    FoundMac oldLive{ "ExternalDisplay-Old", "10.0.0.8", 0, "", "", true };
+    CHECK(MergeRemembered({ oldLive }, { oldMac }).size() == 1);   // no ID (before D2): by its service name
+
+    // The list says which address is only remembered
+    StatusInputs in;
+    in.phase = AppPhase::Choosing;
+    MacListRow row;
+    row.mac = MergeRemembered({}, { studio })[0];
+    in.rows = { row };
+    const StatusStrings s = BuildStatus(in);
+    CHECK(s.rows.size() == 1 && Contains(s.rows[0].detail, "192.168.1.20") &&
+          Contains(s.rows[0].detail, "last known address") && Contains(s.footer, "A type an address"));
+}
+
+static void TestSearchHelp() {
+    std::printf("Status card: exact help when no Mac answers (DEVICES.md D7)\n");
+    StatusInputs in;
+    in.phase = AppPhase::Searching;
+    StatusStrings s = BuildStatus(in);
+    CHECK(Contains(s.body, "Press A to type the Mac's address") && Contains(s.footer, "A type the Mac's address"));
+    in.secondsInPhase = 12;
+    s = BuildStatus(in);
+    CHECK(Contains(s.body, "Some networks") && Contains(s.body, "If the PC cannot find this Mac"));
+    in.network.checked = true;
+    in.network.connected = false;
+    CHECK(Contains(BuildStatus(in).body, "not connected to a network"));
+    in.network.connected = true;
+    in.network.publicNetwork = true;
+    in.network.networkName = "Café";
+    s = BuildStatus(in);
+    CHECK(Contains(s.body, "‘Café’ as a Public network") && Contains(s.body, "Network profile type: Private"));
+    in.network.publicNetwork = false;
+    in.network.firewall = NetworkFacts::Firewall::Blocked;
+    CHECK(Contains(BuildStatus(in).body, "Allow an app through firewall"));
+    in.network.firewall = NetworkFacts::Firewall::NoRule;
+    CHECK(Contains(BuildStatus(in).body, "Windows Firewall does not let this app"));
+    in.network.firewall = NetworkFacts::Firewall::Allowed;
+    CHECK(Contains(BuildStatus(in).body, "Some networks"));
+}
+
 static void TestPairingClosedText() {
     std::printf("Status card: pairing closed on the Mac (DEVICES.md D5)\n");
     StatusInputs in;
@@ -456,7 +718,7 @@ static void TestStatusTexts() {
     CHECK(Contains(s.title, "Looking") && !Contains(s.footer, "F6"));
     CHECK(!Contains(s.body, "firewall"));
     in.secondsInPhase = 12;
-    CHECK(Contains(BuildStatus(in).body, "firewall"));   // help after a while
+    CHECK(Contains(BuildStatus(in).body, "Some networks"));   // help after a while (D7: SearchHelp)
     in.secondsInPhase = 0;
 
     // The list (DEVICES.md D1): number, name, address, "last used", highlight
@@ -666,6 +928,11 @@ int main() {
     TestStatusTexts();
     TestDisplayElsewhereTexts();
     TestPairingClosedText();
+    TestDeviceRightsTexts();
+    TestSeveralMacs();
+    TestSameNamesAndKeptTexts();
+    TestTypedAddresses();
+    TestSearchHelp();
     TestWiden();
     TestLogging();
     TestReplayWindow();

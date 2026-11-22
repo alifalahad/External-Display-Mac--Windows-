@@ -6,6 +6,8 @@
 #include "App/Dpi.h"
 #include "App/Utf8.h"
 
+#include <algorithm>
+
 namespace {
 
 constexpr const wchar_t* kClassName = L"ExternalDisplayPinPrompt";
@@ -22,6 +24,7 @@ struct PromptLayout {
     std::wstring okText;
     bool code = false;         // the pairing code: big digits, centred, exactly 6
     int limit = 0;             // characters
+    int hintHeight = 40;       // at 100 %; a taller hint makes the dialog taller (D7)
 };
 
 struct PromptState {
@@ -126,10 +129,11 @@ bool RunPrompt(HWND owner, const PromptLayout& layout, const std::function<bool(
     bigLf.lfWeight = FW_BOLD;
     HFONT boxFont = layout.code ? CreateFontIndirectW(&bigLf) : uiFont;
 
-    // Client area 360×170, centered on the owner's monitor
+    // Client area 360×170 (taller for a longer hint), centered on the owner's monitor
+    const int extra = (std::max)(0, layout.hintHeight - 40);
     const DWORD style   = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
-    RECT rc = { 0, 0, S(360), S(170) };
+    RECT rc = { 0, 0, S(360), S(170 + extra) };
     AdjustWindowRectForDpi(rc, style, exStyle, dpi);
     int winW = rc.right - rc.left;
     int winH = rc.bottom - rc.top;
@@ -162,16 +166,16 @@ bool RunPrompt(HWND owner, const PromptLayout& layout, const std::function<bool(
         st.edit = CreateChild(L"EDIT", layout.initial.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                               S(20), S(40), S(320), S(28), dlg, kIdEdit, boxFont);
         if (!layout.hint.empty()) {
-            CreateChild(L"STATIC", layout.hint.c_str(), SS_LEFT | SS_NOPREFIX, S(20), S(76), S(320), S(40),
-                        dlg, -1, uiFont);
+            CreateChild(L"STATIC", layout.hint.c_str(), SS_LEFT | SS_NOPREFIX, S(20), S(76), S(320),
+                        S(40 + extra), dlg, -1, uiFont);
         }
     }
     SendMessageW(st.edit, EM_LIMITTEXT, static_cast<WPARAM>(layout.limit), 0);
     SendMessageW(st.edit, EM_SETSEL, 0, -1);
     CreateChild(L"BUTTON", layout.okText.c_str(), WS_TABSTOP | BS_DEFPUSHBUTTON,
-                S(150), S(124), S(90), S(30), dlg, IDOK, uiFont);
+                S(150), S(124 + extra), S(90), S(30), dlg, IDOK, uiFont);
     CreateChild(L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON,
-                S(250), S(124), S(90), S(30), dlg, IDCANCEL, uiFont);
+                S(250), S(124 + extra), S(90), S(30), dlg, IDCANCEL, uiFont);
 
     if (stillValid) SetTimer(dlg, kValidityTimer, 250, nullptr);
     ShowWindow(dlg, SW_SHOW);
@@ -223,6 +227,23 @@ bool PromptForPIN(HWND owner, const std::string& macName, std::string& outPIN,
     std::wstring pin;
     if (!RunPrompt(owner, layout, stillValid, pin)) return false;
     outPIN = WideToUtf8(pin);
+    return true;
+}
+
+bool PromptForMacAddress(HWND owner, const std::string& initial, const std::string& problem, std::string& outText) {
+    PromptLayout layout;
+    layout.title = L"Type the Mac's address";
+    layout.message = L"The Mac's address (the Mac app shows it):";
+    layout.initial = Utf8ToWide(initial);
+    layout.hint = (problem.empty() ? std::wstring() : Utf8ToWide(problem) + L"\n\n") +
+                  L"Under \u201cIf the PC cannot find this Mac\u201d, e.g. 192.168.1.20 or "
+                  L"Alifs-MacBook-Air.local. A second copy of the app adds its port: 192.168.1.20:9886.";
+    layout.okText = L"Connect";
+    layout.limit = 80;
+    layout.hintHeight = problem.empty() ? 64 : 120;
+    std::wstring text;
+    if (!RunPrompt(owner, layout, {}, text)) return false;
+    outText = WideToUtf8(text);
     return true;
 }
 

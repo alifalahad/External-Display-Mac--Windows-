@@ -4,6 +4,7 @@
 
 #include "StreamReceiver.h"
 #include "App/Log.h"
+#include "Network/UdpPort.h"
 #include "../Performance/PipelineClock.h"
 #include <iostream>
 #include <chrono>
@@ -60,9 +61,19 @@ StreamReceiver::~StreamReceiver() {
 }
 
 bool StreamReceiver::connect(const std::string& hostIP, uint16_t port) {
+    return connect(std::vector<std::string>{ hostIP }, port);
+}
+
+std::string StreamReceiver::connectedAddress() const {
+    std::lock_guard<std::mutex> lock(m_hostMutex);
+    return m_connectedAddress;
+}
+
+bool StreamReceiver::connect(const std::vector<std::string>& hosts, uint16_t port) {
     if (m_running.load()) {
         disconnect();
     }
+    if (hosts.empty()) return false;
     m_port = port ? port : exdp::TCP_PORT;
     {
         std::lock_guard<std::mutex> lock(m_handshakeMutex);   // a new session (D3)
@@ -77,15 +88,40 @@ bool StreamReceiver::connect(const std::string& hostIP, uint16_t port) {
     m_macBusy.store(false);
     m_pairingClosed.store(false);
     m_pairingRetry.store(false);
+    m_accessRefused.store(false);
+    m_removedByMac.store(false);
+    m_goodbye.store(Goodbye::Pending);
+    m_macReached.store(false);   // D8
+    {
+        std::lock_guard<std::mutex> lock(m_hostMutex);
+        m_wrongHosts.clear();
+    }
+    m_leaving.store(false);
+    m_threadDone.store(false);
 
     m_running.store(true);
     m_state.store(State::Connecting);
 
-    m_networkThread = std::thread(&StreamReceiver::networkThread, this, hostIP);
+    m_networkThread = std::thread(&StreamReceiver::networkThread, this, hosts);
     return true;
 }
 
-void StreamReceiver::disconnect() {
+void StreamReceiver::disconnect(bool sayGoodbye) {
+    // D8: the user ends this session (quit, F6, another Mac): DISCONNECT, so
+    // that the Mac keeps nothing for this PC, as it does after a dropped
+    // connection. Then FIN after it, and the network thread reads on until the
+    // Mac closes: closing at once with unread data would reset the connection,
+    // and the reset can lose DISCONNECT on the way (seen in the loopback test).
+    // At most half a second.
+    if (sayGoodbye && m_running.load() && std::atomic_load(&m_session)) {
+        m_leaving.store(true);
+        tcpSendMessage(exdp::MessageType::Disconnect, nullptr, 0);
+        {
+            std::lock_guard<std::mutex> lock(m_sendMutex);
+            if (m_tcpSocket != INVALID_SOCKET) shutdown(m_tcpSocket, SD_SEND);
+        }
+        for (int waited = 0; waited < 500 && !m_threadDone.load(); waited += 10) Sleep(10);
+    }
     m_running.store(false);
     m_state.store(State::Disconnected);
     m_pinWantedFor.store(0);
@@ -115,37 +151,42 @@ void StreamReceiver::forceReconnect() {
 
 // ── Network Thread ──────────────────────────────────────────────────────────
 
-void StreamReceiver::networkThread(std::string hostIP) {
+void StreamReceiver::networkThread(std::vector<std::string> hosts) {
     // An exception escaping a std::thread calls std::terminate — log it instead
     try {
-        runConnectionLoop(std::move(hostIP));
+        runConnectionLoop(std::move(hosts));
     } catch (const std::exception& e) {
         LOG_CRITICAL("Net") << "Fatal error in network thread: " << e.what();
         m_state.store(State::Error);
     }
+    m_threadDone.store(true);
 }
 
-void StreamReceiver::runConnectionLoop(std::string host) {
+void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
     while (m_running.load()) {
-        LOG_INFO("Net") << "Connecting to " << host << ":" << m_port;
+        std::string list;
+        for (const std::string& host : hosts) list += (list.empty() ? "" : ", ") + host;
+        LOG_INFO("Net") << "Connecting to " << list << " (port " << m_port << ")";
         m_state.store(State::Connecting);
 
-        // Step 1: Connect TCP (bounded by CONNECT_TIMEOUT_MS)
-        if (!tcpConnect(host)) {
+        // Step 1: Connect TCP (bounded by CONNECT_TIMEOUT_MS; D7: every address at once)
+        if (!tcpConnect(hosts)) {
             if (!m_running.load()) break;
             if (!m_autoReconnect.load()) {
+                if (m_goodbyeOnly) finishGoodbye(Goodbye::Failed);   // D6: not reachable
                 m_state.store(State::Error);
                 return;
             }
             // Phase 15: the Mac may have a new IP (DHCP renew, other network)
             m_failedConnects++;
             if (m_hostResolver && m_failedConnects % REDISCOVER_AFTER == 0) {
-                LOG_WARN("Net") << "Mac unreachable at " << host
+                LOG_WARN("Net") << "Mac unreachable at " << list
                           << " — searching the network (mDNS)...";
-                std::string found = m_hostResolver();
-                if (!found.empty() && found != host) {
-                    LOG_INFO("Net") << "Mac found at new address " << found;
-                    host = found;
+                const std::vector<std::string> found = m_hostResolver();
+                if (!found.empty() && found != hosts) {
+                    LOG_INFO("Net") << "Mac found at " << found.front()
+                                    << (found.size() > 1 ? " (and " + std::to_string(found.size() - 1) + " more)" : "");
+                    hosts = found;
                     continue;
                 }
             }
@@ -154,9 +195,12 @@ void StreamReceiver::runConnectionLoop(std::string host) {
         }
         m_failedConnects = 0;
         m_dropRequested.store(false);   // asked for before this connection: it is the new one
-        LOG_INFO("Net") << "TCP connected";
+        LOG_INFO("Net") << "TCP connected to " << m_currentHost;
         m_connectionId.fetch_add(1);
-        m_currentHost = host;
+        {
+            std::lock_guard<std::mutex> lock(m_hostMutex);
+            m_connectedAddress = m_currentHost;
+        }
         {
             std::lock_guard<std::mutex> lock(m_sendMutex);
             std::atomic_store(&m_session, std::shared_ptr<SecureSession>());
@@ -164,16 +208,19 @@ void StreamReceiver::runConnectionLoop(std::string host) {
         m_clockSync.reset();   // the Mac's clock may differ after a reconnect (sleep, restart)
         m_pinWantedFor.store(0);
         setDisplayElsewhere(DisplayWhere::Here, {});   // D4: a new connection says it again
+        m_rightsKnown.store(false);                    // D6: so does what this PC may do
+        m_rights.store(exdp::PERM_CONTROL | exdp::PERM_CLIPBOARD);
+        m_accessWaiting.store(false);
         m_lastRxTime = Clock::now();
 
-        // Step 2: Bind UDP socket
-        if (!udpBind()) {
+        // Step 2: Bind UDP socket (a goodbye needs none: D6)
+        if (!m_goodbyeOnly && !udpBind()) {
             closeTcpSocket();
             if (!m_running.load()) break;
             waitBeforeReconnect();
             continue;
         }
-        LOG_INFO("Net") << "UDP bound on port " << m_udpPort;
+        LOG_INFO("Net") << "UDP bound on port " << m_boundUdpPort.load();
 
         // Step 3: HELLO starts the handshake (protocol v2)
         sendHello();
@@ -181,7 +228,7 @@ void StreamReceiver::runConnectionLoop(std::string host) {
         m_state.store(State::Connected);
 
         // Step 4: Start UDP receive thread
-        m_udpThread = std::thread(&StreamReceiver::udpReceiveLoop, this);
+        if (!m_goodbyeOnly) m_udpThread = std::thread(&StreamReceiver::udpReceiveLoop, this);
 
         // Step 5: TCP receive loop (control messages)
         bool keepConnection = true;
@@ -191,7 +238,11 @@ void StreamReceiver::runConnectionLoop(std::string host) {
             std::vector<uint8_t> payload;
 
             if (!tcpReceiveMessage(header, rawHeader, payload)) {
-                LOG_WARN("Net") << "TCP connection lost";
+                if (m_leaving.load()) {
+                    LOG_INFO("Net") << "Session ended (DISCONNECT)";
+                } else {
+                    LOG_WARN("Net") << "TCP connection lost";
+                }
                 break;
             }
 
@@ -230,6 +281,7 @@ void StreamReceiver::runConnectionLoop(std::string host) {
                     handleWelcome(payload);
                     break;
                 case exdp::MessageType::StartStream:
+                    if (m_goodbyeOnly) { finishGoodbye(Goodbye::MacTooOld); break; }   // a Mac from before D6
                     handleStartStream(payload);
                     break;
                 case exdp::MessageType::StopStream:
@@ -238,6 +290,10 @@ void StreamReceiver::runConnectionLoop(std::string host) {
                 case exdp::MessageType::Ping:
                     // Heartbeat — the Mac drops us after 15 s without a PONG
                     tcpSendMessage(exdp::MessageType::Pong, nullptr, 0);
+                    // D6: a goodbye that a Mac from before D6 never answers
+                    if (m_goodbyeOnly && isSecure() && Clock::now() - m_goodbyeAcceptedAt > std::chrono::seconds(3)) {
+                        finishGoodbye(Goodbye::MacTooOld);
+                    }
                     break;
                 case exdp::MessageType::Pong:
                     handlePong(header, payload);
@@ -262,7 +318,17 @@ void StreamReceiver::runConnectionLoop(std::string host) {
                     if (m_cursorPositionCallback) m_cursorPositionCallback(payload.data(), payload.size());
                     break;
                 case exdp::MessageType::DisplayState:   // encrypted: only after authentication
+                    if (m_goodbyeOnly) { finishGoodbye(Goodbye::MacTooOld); break; }   // it took this PC in
                     handleDisplayState(payload);
+                    break;
+                case exdp::MessageType::Permissions:    // D6, encrypted
+                    handlePermissions(payload);
+                    break;
+                case exdp::MessageType::Access:
+                    handleAccess(payload);
+                    break;
+                case exdp::MessageType::Forgotten:
+                    handleForgotten();
                     break;
                 case exdp::MessageType::KeyExchange:
                     keepConnection = handleKeyExchange(payload);
@@ -296,6 +362,7 @@ void StreamReceiver::runConnectionLoop(std::string host) {
             m_versionMismatch = false;
             m_reconnectAttempts = 10;   // longest backoff: retrying won't help until updated
         }
+        if (m_leaving.load()) break;   // D8: the user ended it (disconnect)
 
         if (!m_running.load() || !m_autoReconnect.load()) break;
         if (waitForPairAgainAnswer()) continue;   // D3: the user agreed, at once
@@ -315,18 +382,22 @@ void StreamReceiver::waitBeforeReconnect() {
         return;
     }
     if (m_retrySoon.exchange(false)) {
-        // D5: waiting in the Mac's pairing queue: back within its patience (12 s)
-        for (int waited = 0; waited < 2000 && m_running.load(); waited += 100) {
+        // D5: waiting in the Mac's pairing queue: back within its patience (12 s).
+        // D8: 1.7–2.3 s, so that PCs waiting together do not all come at once
+        const int delayMs = 1700 + static_cast<int>(m_retryRandom() % 601);
+        for (int waited = 0; waited < delayMs && m_running.load(); waited += 100) {
             if (m_skipBackoff.exchange(false)) break;
             Sleep(100);
         }
         return;
     }
 
-    // Phase 15: exponential backoff 1 s, 2 s, 4 s, 8 s (cap)
+    // Phase 15: exponential backoff 1 s, 2 s, 4 s, 8 s (cap). D8: ±20 %, so that
+    // PCs that lost the Mac together (it slept, the network dropped) spread out
     m_reconnectAttempts++;
-    int delayMs = (std::min)(1000 << (std::min)(m_reconnectAttempts - 1, 3), MAX_BACKOFF_MS);
-    LOG_INFO("Net") << "Reconnecting in " << delayMs / 1000 << "s (attempt "
+    const int baseMs = (std::min)(1000 << (std::min)(m_reconnectAttempts - 1, 3), MAX_BACKOFF_MS);
+    const int delayMs = baseMs * 8 / 10 + static_cast<int>(m_retryRandom() % static_cast<unsigned>(baseMs * 4 / 10 + 1));
+    LOG_INFO("Net") << "Reconnecting in " << (delayMs + 50) / 100 / 10.0 << " s (attempt "
               << m_reconnectAttempts << ")";
     for (int waited = 0; waited < delayMs && m_running.load(); waited += 100) {
         if (m_skipBackoff.exchange(false)) break;
@@ -336,61 +407,132 @@ void StreamReceiver::waitBeforeReconnect() {
 
 // ── TCP Operations ──────────────────────────────────────────────────────────
 
-bool StreamReceiver::tcpConnect(const std::string& hostIP) {
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) {
-        LOG_ERROR("Net") << "TCP socket creation failed";
+namespace {
+
+/// D7: the addresses to try — names (studio.local) resolved, no repeats, at most 8
+std::vector<std::string> ExpandHosts(const std::vector<std::string>& hosts) {
+    std::vector<std::string> out;
+    auto add = [&out](const std::string& address) {
+        if (std::find(out.begin(), out.end(), address) == out.end()) out.push_back(address);
+    };
+    for (const std::string& host : hosts) {
+        in_addr literal{};
+        if (inet_pton(AF_INET, host.c_str(), &literal) == 1) {
+            add(host);
+            continue;
+        }
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* result = nullptr;
+        if (getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) {
+            LOG_EVERY_MS(10000, LogLevel::Warning, "Net") << "Cannot find the address of " << host;
+            continue;
+        }
+        for (addrinfo* it = result; it; it = it->ai_next) {
+            char text[INET_ADDRSTRLEN] = {};
+            const auto* in = reinterpret_cast<const sockaddr_in*>(it->ai_addr);
+            if (inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text))) add(text);
+        }
+        freeaddrinfo(result);
+    }
+    if (out.size() > 8) out.resize(8);
+    return out;
+}
+
+} // namespace
+
+bool StreamReceiver::tcpConnect(const std::vector<std::string>& hosts) {
+    // D7: one attempt per address, all at once; an unreachable Wi-Fi address
+    // does not delay the Ethernet one behind it
+    struct Attempt {
+        SOCKET socket = INVALID_SOCKET;
+        std::string address;
+        bool failed = false;
+    };
+    std::vector<Attempt> attempts;
+    m_connectAttempts.fetch_add(1);
+    std::vector<std::string> wrong;
+    {
+        std::lock_guard<std::mutex> lock(m_hostMutex);
+        wrong = m_wrongHosts;
+    }
+    for (const std::string& address : ExpandHosts(hosts)) {
+        if (std::find(wrong.begin(), wrong.end(), address) != wrong.end()) continue;   // D8: another Mac there
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(m_port);
+        if (inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) continue;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) {
+            LOG_ERROR("Net") << "TCP socket creation failed";
+            continue;
+        }
+        // Non-blocking connect so an unreachable address fails in seconds, not ~21 s
+        u_long nonBlocking = 1;
+        ioctlsocket(s, FIONBIO, &nonBlocking);
+        Attempt attempt;
+        attempt.socket = s;
+        attempt.address = address;
+        if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
+            attempt.failed = true;   // refused at once
+        }
+        attempts.push_back(attempt);
+    }
+    if (attempts.empty()) {
+        LOG_WARN("Net") << "No address to connect to";
         return false;
     }
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(m_port);
-    if (inet_pton(AF_INET, hostIP.c_str(), &addr.sin_addr) != 1) {
-        LOG_ERROR("Net") << "Invalid IPv4 address: " << hostIP;
-        closesocket(s);
-        return false;
-    }
-
-    // Non-blocking connect so an unreachable Mac fails in seconds, not ~21 s
-    u_long nonBlocking = 1;
-    ioctlsocket(s, FIONBIO, &nonBlocking);
-
-    bool connected = false;
-    if (::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0) {
-        connected = true;
-    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-        // In 100 ms slices: disconnect() (F6, quitting) must not wait for the
-        // whole timeout of a Mac that does not answer (DEVICES.md D1)
+    // In 100 ms slices: disconnect() (F6, quitting) must not wait for the
+    // whole timeout of a Mac that does not answer (DEVICES.md D1)
+    int winner = -1;
+    for (int waited = 0; winner < 0 && waited < CONNECT_TIMEOUT_MS && m_running.load(); waited += 100) {
         fd_set writeSet, errorSet;
         FD_ZERO(&writeSet);
         FD_ZERO(&errorSet);
-        int ready = 0;
-        for (int waited = 0; ready == 0 && waited < CONNECT_TIMEOUT_MS && m_running.load(); waited += 100) {
-            FD_ZERO(&writeSet);
-            FD_ZERO(&errorSet);
-            FD_SET(s, &writeSet);
-            FD_SET(s, &errorSet);
-            timeval tv{ 0, 100 * 1000 };
-            ready = select(0, nullptr, &writeSet, &errorSet, &tv);
+        int open = 0;
+        for (const Attempt& a : attempts) {
+            if (a.failed) continue;
+            FD_SET(a.socket, &writeSet);
+            FD_SET(a.socket, &errorSet);
+            open++;
         }
-        connected = ready > 0 && FD_ISSET(s, &writeSet) && !FD_ISSET(s, &errorSet);
-        if (ready == 0 && m_running.load()) LOG_WARN("Net") << "TCP connect timed out";
+        if (open == 0) break;   // every address refused
+        timeval tv{ 0, 100 * 1000 };
+        if (select(0, nullptr, &writeSet, &errorSet, &tv) <= 0) continue;
+        // In the order given: when several answer in the same slice, the preferred one wins
+        for (size_t i = 0; i < attempts.size(); i++) {
+            Attempt& a = attempts[i];
+            if (a.failed) continue;
+            if (FD_ISSET(a.socket, &errorSet)) {
+                a.failed = true;
+            } else if (FD_ISSET(a.socket, &writeSet) && winner < 0) {
+                winner = static_cast<int>(i);
+            }
+        }
     }
-
-    if (!connected) {
-        if (m_running.load()) LOG_WARN("Net") << "TCP connect failed: " << WSAGetLastError();
-        closesocket(s);
+    for (size_t i = 0; i < attempts.size(); i++) {
+        if (static_cast<int>(i) != winner) closesocket(attempts[i].socket);
+    }
+    if (winner < 0) {
+        if (m_running.load()) {
+            LOG_WARN("Net") << "TCP connect failed or timed out (" << attempts.size() << " address"
+                            << (attempts.size() == 1 ? "" : "es") << ")";
+        }
         return false;
     }
 
-    nonBlocking = 0;
-    ioctlsocket(s, FIONBIO, &nonBlocking);
-
+    SOCKET s = attempts[static_cast<size_t>(winner)].socket;
+    u_long blocking = 0;
+    ioctlsocket(s, FIONBIO, &blocking);
     // Set TCP_NODELAY for low latency control messages
     BOOL nodelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&nodelay, sizeof(nodelay));
-
+    m_currentHost = attempts[static_cast<size_t>(winner)].address;
+    if (attempts.size() > 1) {
+        LOG_INFO("Net") << "Reached the Mac at " << m_currentHost << " (" << attempts.size() << " addresses tried at once)";
+    }
     std::lock_guard<std::mutex> lock(m_sendMutex);
     m_tcpSocket = s;
     return true;
@@ -499,15 +641,16 @@ bool StreamReceiver::tcpReceiveMessage(exdp::ProtocolHeader& header, uint8_t hea
 // ── UDP Operations ──────────────────────────────────────────────────────────
 
 bool StreamReceiver::udpBind() {
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    // D8: the usual port, or another free one (the Mac is told in HELLO); never shared
+    BoundUdpPort bound = BindVideoPort(m_udpPort);
+    SOCKET s = bound.socket;
     if (s == INVALID_SOCKET) {
-        LOG_ERROR("Net") << "UDP socket creation failed";
+        LOG_ERROR("Net") << "No UDP port for the video: " << WSAGetLastError();
+        setUserMessage("This PC cannot receive the video: Windows gave no network port.\nSee receiver.log.");
         return false;
     }
-
-    // Allow reuse
-    BOOL reuseAddr = TRUE;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&reuseAddr, sizeof(reuseAddr));
+    if (!bound.note.empty()) LOG_EVERY_MS(60000, LogLevel::Warning, "Net") << bound.note;
+    m_boundUdpPort.store(bound.port);
 
     // Increase receive buffer size for burst traffic
     int rcvBufSize = 4 * 1024 * 1024; // 4 MB
@@ -516,17 +659,6 @@ bool StreamReceiver::udpBind() {
     // Timeout so the loop can check m_running and send quality reports
     DWORD timeout = 100;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(m_udpPort);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(s, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
-        LOG_ERROR("Net") << "UDP bind failed: " << WSAGetLastError();
-        closesocket(s);
-        return false;
-    }
 
     std::lock_guard<std::mutex> lock(m_sendMutex);
     m_udpSocket = s;
@@ -755,6 +887,7 @@ void StreamReceiver::handleStartStream(const std::vector<uint8_t>& payload) {
     m_pingBurst.store(true);         // a few quick pings so latency is known within ~1 s
     m_reconnectAttempts = 0;  // fully recovered — reset backoff
     setDisplayElsewhere(DisplayWhere::Here, {});   // D4: shown here now
+    m_accessWaiting.store(false);                  // D6: allowed
     m_state.store(State::Streaming);
 
     if (m_streamInfoCallback) {
@@ -791,6 +924,19 @@ void StreamReceiver::handleDisplayState(const std::vector<uint8_t>& payload) {
             LOG_INFO("Net") << "The PC that showed the display has gone: Enter shows it here";
             setDisplayElsewhere(DisplayWhere::Free, {});
             break;
+        case exdp::DISPLAY_ASKING:   // D6
+            LOG_INFO("Net") << "The Mac's user is asked whether the display may move here";
+            setDisplayElsewhere(DisplayWhere::Asking, other);
+            break;
+        case exdp::DISPLAY_KEPT:
+            LOG_INFO("Net") << "The Mac's user kept the display" << (other.empty() ? "" : " on '" + other + "'");
+            setDisplayElsewhere(DisplayWhere::Kept, other);
+            break;
+        case exdp::DISPLAY_RECONNECTING:   // D8
+            LOG_INFO("Net") << "'" << other << "' lost its connection: the display is kept for it a while; "
+                               "Enter shows it here instead";
+            setDisplayElsewhere(DisplayWhere::Reconnecting, other);
+            break;
         default:
             LOG_WARN("Net") << "Ignoring DISPLAY_STATE " << int(state.state);
             return;
@@ -798,6 +944,71 @@ void StreamReceiver::handleDisplayState(const std::vector<uint8_t>& payload) {
     // Not shown here (the Mac sent STOP_STREAM first when it moved away)
     State expected = State::Streaming;
     m_state.compare_exchange_strong(expected, State::Connected);
+    m_accessWaiting.store(false);   // D6: allowed, it waits for the display
+}
+
+// ── What this PC may do, and being removed (DEVICES.md D6) ─────────────────
+
+StreamReceiver::Rights StreamReceiver::rights() const {
+    Rights r;
+    r.known = m_rightsKnown.load();
+    const uint32_t flags = m_rights.load();
+    r.control = (flags & exdp::PERM_CONTROL) != 0;
+    r.clipboard = (flags & exdp::PERM_CLIPBOARD) != 0;
+    return r;
+}
+
+void StreamReceiver::handlePermissions(const std::vector<uint8_t>& payload) {
+    if (payload.size() < sizeof(exdp::PermissionsPayload)) return;
+    exdp::PermissionsPayload p;
+    memcpy(&p, payload.data(), sizeof(p));
+    m_rights.store(p.flags);
+    m_rightsKnown.store(true);
+    m_accessWaiting.store(false);   // allowed: the Mac says what it may do
+    LOG_INFO("Net") << "The Mac allows: " << ((p.flags & exdp::PERM_CONTROL) ? "mouse and keyboard" : "view only")
+                    << ((p.flags & exdp::PERM_CLIPBOARD) ? ", clipboard" : ", no clipboard");
+}
+
+void StreamReceiver::handleAccess(const std::vector<uint8_t>& payload) {
+    if (payload.size() < sizeof(exdp::AccessPayload)) return;
+    switch (payload[0]) {
+        case exdp::ACCESS_WAITING:
+            LOG_INFO("Net") << "The Mac asks its user whether this PC may connect";
+            m_accessWaiting.store(true);
+            break;
+        case exdp::ACCESS_REFUSED:
+            // Nothing more until this PC's user asks again (Enter)
+            LOG_INFO("Net") << "The Mac's user did not allow this PC to connect";
+            m_accessWaiting.store(false);
+            m_accessRefused.store(true);
+            break;
+        default:
+            break;
+    }
+}
+
+void StreamReceiver::handleForgotten() {
+    // Only inside the session that PAIR_ACCEPT proved (encrypted): the Mac
+    // really removed this PC, so its key is useless here too (rule 5)
+    std::string macId, service;
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        macId = !m_learnedMacId.empty() ? m_learnedMacId : m_targetMacId;
+        service = m_targetService;
+    }
+    if (m_pairingManager) m_pairingManager->forget(macId, service);
+    if (m_goodbyeOnly) {
+        LOG_INFO("Pairing") << "The Mac removed this PC, as asked";
+        finishGoodbye(Goodbye::Removed);
+        return;
+    }
+    LOG_WARN("Pairing") << "The Mac removed this PC — this PC forgot that pairing too";
+    m_removedByMac.store(true);
+}
+
+void StreamReceiver::finishGoodbye(Goodbye result) {
+    if (m_goodbye.load() == Goodbye::Pending) m_goodbye.store(result);
+    m_running.store(false);   // the connection loop ends; the socket closes behind it
 }
 
 void StreamReceiver::setDisplayElsewhere(DisplayWhere where, const std::string& otherPc) {
@@ -1125,17 +1336,39 @@ bool StreamReceiver::waitForPairAgainAnswer() {
     return answered && m_running.load();
 }
 
+// ── Several Macs (DEVICES.md D8) ───────────────────────────────────────────
+
+void StreamReceiver::markWrongMac(const std::string& why) {
+    const std::string host = m_currentHost;
+    LOG_WARN("Net") << "The Mac at " << host << " is not the one this PC looks for (" << why
+                    << "): that address is skipped from now on";
+    {
+        std::lock_guard<std::mutex> lock(m_hostMutex);
+        if (std::find(m_wrongHosts.begin(), m_wrongHosts.end(), host) == m_wrongHosts.end()) m_wrongHosts.push_back(host);
+    }
+    if (m_goodbyeOnly) finishGoodbye(Goodbye::Failed);   // D6: the Mac to tell is not there
+    m_skipBackoff.store(true);   // the Mac's other addresses at once
+}
+
+std::vector<std::string> StreamReceiver::wrongAddresses() const {
+    std::lock_guard<std::mutex> lock(m_hostMutex);
+    return m_wrongHosts;
+}
+
 bool StreamReceiver::waitForPairingRetry() {
-    if (!m_pairingClosed.load()) return false;
+    // D5 "pairing closed", D6 "not allowed" and "removed this PC": the user decides
+    if (!m_pairingClosed.load() && !m_accessRefused.load() && !m_removedByMac.load()) return false;
     m_state.store(State::Reconnecting);
     while (m_running.load() && !m_pairingRetry.load()) Sleep(100);
     m_pairingRetry.store(false);
     m_pairingClosed.store(false);
+    m_accessRefused.store(false);
+    m_removedByMac.store(false);
     return m_running.load();
 }
 
 void StreamReceiver::retryPairing() {
-    if (!m_pairingClosed.load()) return;
+    if (!m_pairingClosed.load() && !m_accessRefused.load() && !m_removedByMac.load()) return;
     LOG_INFO("Pairing") << "Trying again (Enter)";
     m_pairingRetry.store(true);
 }
@@ -1160,12 +1393,15 @@ void StreamReceiver::sendHello() {
     }
     const std::string name = exdp::SanitizeName(chosen.empty() ? DefaultReceiverName() : chosen);
     memcpy(hello.receiverName, name.data(), (std::min)(name.size(), sizeof(hello.receiverName) - 1));
-    hello.udpPort = m_udpPort;
+    hello.udpPort = m_boundUdpPort.load() ? m_boundUdpPort.load() : m_udpPort;   // D8: the port it really got
     // D3: the device ID this Mac knows this PC by (PairingStore)
     std::string deviceId;
+    exdp::MacId wanted{};
+    bool hasWanted = false;
     {
         std::lock_guard<std::mutex> lock(m_handshakeMutex);
         const std::string target = !m_targetMacId.empty() ? m_targetMacId : m_learnedMacId;
+        hasWanted = exdp::MacIdFromHex(target, wanted);   // D8: the Mac this PC looks for
         deviceId = !m_deviceIdOverride.empty() ? m_deviceIdOverride
                  : m_pairingManager ? m_pairingManager->deviceIdFor(target, m_targetService) : std::string();
         m_sentDeviceId = deviceId;
@@ -1189,7 +1425,13 @@ void StreamReceiver::sendHello() {
     exdp::HelloExtension extension;
     extension.appVersion = EXDP_APP_VERSION;
     // D4: this PC waits, connected, while another shows the display
-    extension.features = exdp::FEATURE_MAC_IDENTITY | exdp::FEATURE_DISPLAY_HANDOFF;
+    // D6: it reads what it may do; a goodbye says so
+    // D8: it reads "kept for a PC that lost its connection" and says DISCONNECT;
+    // and it names the Mac it looks for: another one at this address says so
+    extension.features = exdp::FEATURE_MAC_IDENTITY | exdp::FEATURE_DISPLAY_HANDOFF | exdp::FEATURE_DEVICE_RIGHTS |
+                         exdp::FEATURE_KEPT_DISPLAY | (m_goodbyeOnly ? exdp::FEATURE_GOODBYE : 0u);
+    extension.hasWantedMac = hasWanted;
+    extension.wantedMac = wanted;
     const std::vector<uint8_t> records = exdp::EncodeHelloExtension(extension);
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&hello);
     crypto::Bytes message(bytes, bytes + sizeof(hello));
@@ -1233,6 +1475,23 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
         LOG_ERROR("Pairing") << "KEY_EXCHANGE is longer than a 0.1.0 Mac sends — not trusting this connection";
         return false;
     }
+    // D8: the Mac this PC looks for (from its list, its records, or this
+    // session's first answer): another Mac at this address (an old address of
+    // it, now another's) is not used at all — no pairing, no session
+    {
+        std::string wantedId;
+        {
+            std::lock_guard<std::mutex> lock(m_handshakeMutex);
+            wantedId = !m_targetMacId.empty() ? m_targetMacId : m_learnedMacId;
+        }
+        const std::string saidId = identity.hasId ? exdp::MacIdToHex(identity.id) : std::string();
+        if (!wantedId.empty() && saidId != wantedId) {
+            markWrongMac(identity.hasId ? "it says it is the Mac with ID " + saidId.substr(0, 4) + "…"
+                                        : std::string("it is a Mac app from before D2"));
+            return false;
+        }
+    }
+    m_macReached.store(true);
     crypto::Bytes kxBytes(payload.begin(), payload.end());   // all of it, as the Mac hashed it
 
     crypto::Bytes ourKey, helloBytes, shared;
@@ -1273,6 +1532,11 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
         if (!facts.macId.empty()) m_learnedMacId = facts.macId;   // the next HELLO goes to this Mac
     }
     facts.pairingAgain = m_pairingManager && m_pairingManager->isPairAgainId(facts.macId, facts.sentDeviceId);
+    if (m_goodbyeOnly && !facts.macSaysPaired) {
+        // D6: a Mac from before D6 that does not know this PC: nothing to remove there
+        finishGoodbye(Goodbye::AlreadyForgotten);
+        return false;
+    }
     const PairingDecision decision = m_pairingManager ? DecideAfterKeyExchange(m_pairingManager->snapshot(), facts)
                                                       : PairingDecision{};
     LOG_INFO("Pairing") << (facts.macSaysPaired ? "The Mac knows this PC" : "The Mac asks for a new pairing")
@@ -1438,6 +1702,8 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
     } else if (m_pairingManager) {
         m_pairingManager->confirmPaired(usedRecordId, macId, macName, service);   // last used; a renamed Mac
     }
+    // D7: where it answered, now that it proved who it is: tried first next time
+    if (m_pairingManager && !m_goodbyeOnly) m_pairingManager->rememberAddress(macId, service, m_currentHost, m_port);
     {
         // Under the send lock: every message after this point is encrypted
         std::lock_guard<std::mutex> lock(m_sendMutex);
@@ -1445,6 +1711,10 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
     }
     LOG_INFO("Pairing") << (accept.newlyPaired ? "Paired with the Mac" : "Authenticated")
                         << " — connection encrypted (AES-256-GCM)";
+    if (m_goodbyeOnly) {
+        m_goodbyeAcceptedAt = Clock::now();   // D6: FORGOTTEN follows at once from a Mac of D6
+        return true;
+    }
     sendReceiverCaps();
     return true;
 }
@@ -1467,6 +1737,18 @@ void StreamReceiver::sendReceiverCaps() {
 bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {
     m_pinWantedFor.store(0);
     uint8_t reason = payload.empty() ? static_cast<uint8_t>(exdp::REJECT_GENERIC) : payload[0];
+    if (reason == exdp::REJECT_NOT_THIS_MAC) {
+        // D8: another Mac has this address now; it showed nothing there
+        markWrongMac("it said so");
+        return false;
+    }
+    m_macReached.store(true);   // a Mac at this address answered (one before D8 cannot say "not me")
+    if (m_goodbyeOnly) {
+        // D6: a Mac that does not know this PC (any more) has nothing to remove
+        finishGoodbye(reason == exdp::REJECT_UNKNOWN_DEVICE || reason == exdp::REJECT_PAIRING_CLOSED
+                          ? Goodbye::AlreadyForgotten : Goodbye::Failed);
+        return false;
+    }
     switch (reason) {
         case exdp::REJECT_USER_REJECTED:
             LOG_WARN("Pairing") << "Pairing was rejected on the Mac";

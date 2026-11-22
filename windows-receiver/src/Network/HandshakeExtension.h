@@ -35,6 +35,8 @@ enum ExtensionType : uint8_t {
     EXT_FEATURES    = 0x02,   // HELLO: u32 little-endian, FEATURE_*
     EXT_MAC_ID      = 0x03,   // KEY_EXCHANGE: 16 bytes, random, created once on the Mac
     EXT_NAME        = 0x04,   // KEY_EXCHANGE: UTF-8, 1–63 bytes, the name chosen on the Mac
+    EXT_WANTED_MAC  = 0x05,   // HELLO: 16 bytes, the Mac this PC is looking for (D8): another
+                              // Mac answers PAIR_REJECT "not this Mac" and shows nothing
 };
 
 /// HELLO: send the Mac's ID and name in KEY_EXCHANGE
@@ -42,6 +44,14 @@ constexpr uint32_t FEATURE_MAC_IDENTITY = 1u << 0;
 /// HELLO: this PC can wait, connected, while another PC shows the display,
 /// and take it when its user asks (DISPLAY_STATE, TAKE_DISPLAY; D4)
 constexpr uint32_t FEATURE_DISPLAY_HANDOFF = 1u << 1;
+/// HELLO: this PC reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6)
+constexpr uint32_t FEATURE_DEVICE_RIGHTS = 1u << 2;
+/// HELLO: this connection only asks the Mac to forget this PC (D6). The Mac
+/// acts on it only after this PC proved its key (it is in the transcript).
+constexpr uint32_t FEATURE_GOODBYE = 1u << 3;
+/// HELLO: this PC reads DISPLAY_STATE 6, "kept for a PC that lost its
+/// connection" (D8), and sends DISCONNECT when its user ends the session
+constexpr uint32_t FEATURE_KEPT_DISPLAY = 1u << 4;
 
 constexpr size_t MAC_ID_SIZE = 16;
 constexpr size_t MAX_NAME_BYTES = 63;      // as HELLO's 64-byte name field
@@ -52,6 +62,8 @@ using MacId = std::array<uint8_t, MAC_ID_SIZE>;
 struct HelloExtension {
     std::string appVersion;
     uint32_t features = 0;
+    bool hasWantedMac = false;   // D8: the ID of the Mac this PC wants (its list, its records)
+    MacId wantedMac{};
 };
 
 /// What a Mac says about itself in KEY_EXCHANGE. Only a claim until the

@@ -22,6 +22,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_executable(${PROJECT_NAME} WIN32
     src/main.cpp
     src/App/Window.cpp
+    src/App/SingleInstance.cpp
     src/App/Dpi.cpp
     src/App/CrashHandler.cpp
     src/App/Log.cpp
@@ -30,12 +31,15 @@ add_executable(${PROJECT_NAME} WIN32
     src/App/StatusText.cpp
     src/App/MacChooser.cpp
     src/App/MacFinder.cpp
+    src/App/MacAddress.cpp
+    src/App/NetworkInfo.cpp
     src/App/ReceiverApp.cpp
     src/Renderer/D3D11Renderer.cpp
     src/Performance/ClockSync.cpp
     src/Performance/PipelineMetrics.cpp
     src/Performance/SystemMonitor.cpp
     src/Network/StreamReceiver.cpp
+    src/Network/UdpPort.cpp
     src/Network/HandshakeExtension.cpp
     src/Network/FrameAssembler.cpp
     src/Network/DelayMonitor.cpp
@@ -70,6 +74,8 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     d2d1
     dwrite
     ws2_32
+    iphlpapi
+    oleaut32
     mfplat
     mfuuid
     ole32
@@ -111,6 +117,7 @@ endif()
 #   .\build\DiscoveryTests.exe         mDNS answers (recorded and damaged), Macs appearing and leaving, TXT records
 #   .\build\IdentityTests.exe          handshake extensions, names, IDs, settings and pairing files (D2)
 #   .\build\PairingTests.exe           every paired Mac: the store, the update from 0.1.0, which key when (D3)
+#   .\build\SystemTests.exe            one receiver per session, the video port when another program has it (D8)
 #   ctest --test-dir build -C Release    all of them
 option(EXDP_BUILD_TESTS "Build unit tests" OFF)
 if(EXDP_BUILD_TESTS)
@@ -124,6 +131,7 @@ if(EXDP_BUILD_TESTS)
         tests/AppLogicTests.cpp
         src/App/Options.cpp
         src/App/StatusText.cpp
+        src/App/MacAddress.cpp
         src/App/MacChooser.cpp
         src/App/Log.cpp
         src/Decoder/KeyframeGate.cpp
@@ -175,8 +183,14 @@ if(EXDP_BUILD_TESTS)
         src/Security/PairingRecord.cpp
         src/Network/HandshakeExtension.cpp
     )
+    add_executable(SystemTests
+        tests/SystemTests.cpp
+        src/App/SingleInstance.cpp
+        src/Network/UdpPort.cpp
+    )
+    target_link_libraries(SystemTests PRIVATE ws2_32 iphlpapi user32)
     foreach(test PipelineMetricsTests AppLogicTests SecureChannelTests PointerTests DisplayTests NetworkTests
-                 DiscoveryTests IdentityTests PairingTests)
+                 DiscoveryTests IdentityTests PairingTests SystemTests)
         target_include_directories(${test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_definitions(${test} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
         if(MSVC)

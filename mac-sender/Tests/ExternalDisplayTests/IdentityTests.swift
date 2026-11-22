@@ -42,6 +42,26 @@ final class IdentityTests: XCTestCase {
                        HandshakeExtension.Mac(id: Data(0..<16), name: "Alif\u{2019}s Mac", appVersion: "0.2.0"))
     }
 
+    /// D8: the Mac a PC is looking for, in HELLO (tests/IdentityTests.cpp has the same bytes)
+    func testWantedMacBytesSharedWithWindows() {
+        let wantedHex = "0105302e322e3002041f0000000510000102030405060708090a0b0c0d0e0f"
+        let hello = HandshakeExtension.Hello(appVersion: "0.2.0", features: 0x1F, wantedMac: Data(0..<16))
+        XCTAssertEqual(hex(HandshakeExtension.encode(hello)), wantedHex)
+        XCTAssertEqual(HandshakeExtension.parseHello(Data(hexString: wantedHex)), hello)
+        XCTAssertEqual(HandshakeExtension.featureKeptDisplay, 16)
+        XCTAssertNil(HandshakeExtension.parseHello(Data([0x05, 15] + [UInt8](repeating: 0, count: 15))),
+                     "a wanted Mac of 15 bytes")
+        XCTAssertNil(HandshakeExtension.parseHello(Data([0x05, 16] + [UInt8](repeating: 0, count: 16)
+                                                        + [0x05, 16] + [UInt8](repeating: 1, count: 16))), "twice")
+        // A PC that names no Mac (a typed address, the command line) sends no record
+        XCTAssertEqual(hex(HandshakeExtension.encode(HandshakeExtension.Hello(appVersion: "0.2.0", features: 1))),
+                       helloExtensionHex)
+        XCTAssertEqual(PairRejectReason.notThisMac.rawValue, 7)
+        XCTAssertEqual(DisplayStatePayload.State.reconnecting.rawValue, 6)
+        let state = DisplayStatePayload(state: .reconnecting, otherName: "PC A")
+        XCTAssertEqual(DisplayStatePayload.deserialize(from: state.serialize()), state)
+    }
+
     func testTranscriptWithExtensionsMatchesWindows() throws {
         let hello = testHello(withExtension: true)
         var kx = KeyExchangePayload()

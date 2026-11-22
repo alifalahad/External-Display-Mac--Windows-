@@ -32,11 +32,11 @@ Checked in the code of version 0.1.0. "Mac list" means the *Choose a Mac* screen
 | 7 | A device pretends to be your Mac and answers "I don't know you" | The PC **deletes its pairing** and asks for a code again. The pretender sees and controls nothing, but can do this as often as it likes | D3 (done) |
 | 8 | A PC is showing the display, and any other device opens a connection to the Mac (a second PC choosing this Mac by mistake is enough) | The Mac **drops the PC that was showing**, before it knows who the newcomer is | D4 (done) |
 | 9 | Any device on the network connects to the Mac | A pairing request pops up on the Mac, with a name that device chose itself. It can do so again and again | D5 (done) |
-| 10 | You click *Forget* for a PC on the Mac while it is connected | It stays connected until it disconnects by itself | D6 |
-| 11 | You want to see or remove the PC's pairings | The PC has no list. Removing one means deleting a file by hand | D3 (done: "paired" in the list, Delete forgets), D6 |
-| 12 | A paired PC should only show the picture | Every paired PC may use the Mac's mouse, keyboard and clipboard. There is no "view only" | D6 |
-| 13 | The network blocks discovery (many office and guest networks, Windows networks set to *Public*) | The PC finds nothing. The only way is to start it from a terminal with the Mac's address | D7 |
-| 14 | The app is started twice on one machine (the Xcode build and the installed app) | The copies fight over the same port or connection and keep retrying. At most a cryptic network error shows it | D8 |
+| 10 | You click *Forget* for a PC on the Mac while it is connected | It stays connected until it disconnects by itself | D6 (done) |
+| 11 | You want to see or remove the PC's pairings | The PC has no list. Removing one means deleting a file by hand | D3 (done: "paired" in the list, Delete forgets), D6 (done: F8 lists them) |
+| 12 | A paired PC should only show the picture | Every paired PC may use the Mac's mouse, keyboard and clipboard. There is no "view only" | D6 (done) |
+| 13 | The network blocks discovery (many office and guest networks, Windows networks set to *Public*) | The PC finds nothing. The only way is to start it from a terminal with the Mac's address | D7 (done) |
+| 14 | The app is started twice on one machine (the Xcode build and the installed app) | The copies fight over the same port or connection and keep retrying. At most a cryptic network error shows it | D8 (done) |
 
 ## How it should work when the steps are done
 
@@ -88,10 +88,10 @@ give the git and build commands. I never commit or push. On top of those:
 | D3 | The PC remembers every Mac it paired with | **done here, to test on the PC** | switch Macs without a code; forget one Mac only | M | 1 Mac (plus a second copy of the app), 1 PC |
 | D4 | A connected PC cannot be pushed out | **done here, to test on the Mac and 2 PCs** | no interruptions; moving the display is deliberate | M–L | 1 Mac, 2 PCs |
 | D5 | Pairing only when you ask for it | **done here, to test on the Mac and 2 PCs** | no pairing pop-ups from strangers | M | 1 Mac, 2 PCs |
-| D6 | Manage devices and what each may do | next | lists, rename, forget at once, view-only PCs | M | 1 Mac, 2 PCs |
-| D7 | When the PC cannot find the Mac | | type the address; faster reconnects | M | 1 Mac, 1 PC |
-| D8 | Two of everything: reliability | | no surprises with several devices | M | 2 PCs; your friend's Mac and PC |
-| D9 | Security review, attack tests, the guide | | the threat table, each row tested or stated | S–M | — |
+| D6 | Manage devices and what each may do | **done here, to test on the Mac and 2 PCs** | lists, rename, forget at once, view-only PCs | M | 1 Mac, 2 PCs |
+| D7 | When the PC cannot find the Mac | **done here, to test on the Mac and the PC** | type the address; faster reconnects | M | 1 Mac, 1 PC |
+| D8 | Two of everything: reliability | **done here, to test with 2 PCs and your friend's Mac and PC** | no surprises with several devices | M | 2 PCs; your friend's Mac and PC |
+| D9 | Security review, attack tests, the guide | next | the threat table, each row tested or stated | S–M | — |
 
 Effort: S = one session, M = a few sessions, L = several sessions.
 
@@ -448,6 +448,46 @@ approved.
 
 ## D6 — Manage devices, and what each one may do
 
+**Status: done here, to test on the Mac and two PCs.** What was built:
+- **Mac: the Paired PCs window** (*Paired PCs (N) → Paired PCs…*): every PC with its name
+  (*Rename…*: the Mac's own name for it; empty = the PC's), when it was paired and last
+  connected, whether it is connected now (showing the display, or waiting for you), and four
+  checkboxes: *Mouse and keyboard* (off: view only), *Clipboard*, *Connects on its own* (off:
+  the Mac asks each time), *Ask before it takes the display*. *Forget…* disconnects it at once.
+  Changes apply at once, also to a PC that is connected.
+- **Stored with the pairing** (`DevicePermissions` in `pairings-v2.json`). Pairings from before
+  D6 load with today's behaviour (all allowed, connects on its own); an older app still reads
+  the file.
+- **Enforced on the Mac:** input and clipboard from a PC that may not send them are dropped and
+  counted, whatever the PC claims, and no clipboard is sent to it. "Ask each time": after its
+  proof the PC is held with nothing allowed while the Mac asks *Allow* / *Not now* (2 minutes;
+  a reconnect within a minute is not asked again). "Ask before it takes the display": *Move it*
+  / *Keep it* (60 s).
+- **On the wire** ([PROTOCOL.md](docs/PROTOCOL.md#what-each-pc-may-do-devicesmd-d6)):
+  PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5, all encrypted, for PCs that announce
+  HELLO feature bit 2; feature bit 3 makes a connection a *goodbye*. A PC before D6 is held or
+  turned away without being told, and not asked again for 2 minutes after a *Not now*.
+- **You see who connects:** a line in the Mac's window and a macOS notification (when the app
+  runs as an app): "‘Office PC’ connected: mouse and keyboard, clipboard." Not repeated for a
+  reconnect after a network drop. The status line says "view only" for such a PC.
+- **The PC:** "View only: … does not take this PC's mouse and keyboard." over the picture (F3 does
+  nothing then; its clipboard stays home); "Waiting for …", "… did not allow this PC" (Enter
+  asks again), "Asking …" / "… kept the display on ‘…’", "… removed this PC. Pair again?" (it
+  forgot that Mac too, on the Mac's proven word). **F8** in the list: *Paired Macs*, every Mac
+  with when it was last used and whether it is on this network; *Delete* forgets it, and a Mac
+  on the network is told (a goodbye) so its list stays tidy.
+- Tests: `DeviceRightsTests` (8 tests: the file of D5 loads with today's behaviour, an older
+  app still reads the new one, permissions, names and the last connection survive a restart,
+  renaming back, pairing again keeps them, the message bytes); Windows `AppLogicTests` 234
+  (the new cards, last used, the view-only notice), `NetworkTests` 124 and `IdentityTests` 58
+  (the Mac's bytes and feature bits). Loopback `d6-rights`: a PC's 5 clicks and its clipboard
+  arrive; made view only, its 10 clicks and 3 clipboard messages are dropped and counted and
+  nothing arrives; allowed again, they do. "Ask each time": it waits, *Not now*, it waits for
+  Enter, *Allow*. "Ask before the display": kept, then moved. Forgotten on the Mac: told and
+  disconnected after about 200 ms, and its own list is empty. A PC that forgets the Mac: the
+  Mac removes it. The notice names the PC and what it may do. `d6-restart`: both apps started
+  again, both lists as left, the renamed PC view only at once, a forgotten PC gets no pairing.
+
 **Prompt:** `Start D6`
 
 **Why.** Rows 10–12. Trust is all or nothing today, and removing it is slow on the Mac and
@@ -479,6 +519,33 @@ manual on the PC.
 
 ## D7 — When the PC cannot find the Mac
 
+**Status: done here, to test on the Mac and the PC (and on the networks below).** What was built:
+- **A: "Type the Mac's address"** in the list and while searching: IPv4 or `name.local`, with an
+  optional port (`MacAddress`, unit-tested). The Mac's window shows what to type under "If the PC
+  cannot find this Mac": its IPv4 addresses and its Bonjour name (with the port of a second
+  copy). A name works on the command line too.
+- **Remembered addresses:** each paired Mac keeps where it answered *after it proved who it is*
+  (at most four, the newest first, with its port; new lines in `pairings.dat` that older receivers
+  skip). A paired Mac that discovery has not found is listed with them ("last known address"),
+  so the Mac used last is tried at once while discovery runs, and every reconnect tries them too.
+  Nothing connects in the background: a Mac before D4 would drop its current PC for that.
+- **Every address of a Mac:** all the addresses it announces, and the remembered ones, are tried
+  at once, those in one of the PC's own networks first; the first that answers wins. Before, one
+  address per Mac was kept, and one dead address meant a 3 s wait.
+- **Exact help after 10 s** (`NetworkInfo`): no network; a network Windows treats as *Public*
+  (named, and where to make it Private); a firewall rule that blocks the receiver (where to
+  allow it); otherwise the hint that the network may block discovery, and to press A.
+- Tests: `AppLogicTests` 273 (typed addresses and their mistakes, the PC's networks first,
+  remembered addresses, a remembered Mac in the list, the help for each cause), `PairingTests`
+  64 (addresses and port in the store, the file of D6 read as before, damaged values dropped),
+  `LocalAddressesTests` (the Mac's line). Loopback `d7-address` (discovery is off in every
+  run): a typed address pairs and streams and is remembered; the next start uses it without
+  typing or a code; with an address that never answers listed first, the Mac was reached on the
+  other in 11–15 ms (limit 3 s); a name is resolved.
+- **Still to check by hand:** a PC on Ethernet with the Mac on Wi-Fi; a phone hotspot; a direct
+  cable (both get 169.254.x.x addresses; the Mac shows its one last, and the PC counts it as a
+  network).
+
 **Prompt:** `Start D7`
 
 **Why.** Row 13. Discovery uses multicast, which many networks and Windows' *Public* profile
@@ -503,6 +570,51 @@ block. Friends on such networks get "Looking for your Mac…" forever.
 ---
 
 ## D8 — Two of everything: reliability with several devices
+
+**Status: done here, to test with two PCs and your friend's devices** (the checklist in
+[TESTING.md](docs/TESTING.md#with-your-friend-two-macs-and-two-pcs)). What was built:
+- **Started twice:** the Mac app holds a lock in its data folder, the receiver a mutex for the
+  Windows session. A second start brings the first window to the front and ends before it
+  writes anything; the test copy (`tools/second-mac.sh`) has its own folder and still runs.
+- **Port taken:** the Mac listens on the next free port of ten when another program holds 9876
+  (seen on every address and on a single one), names that program in its window and its log,
+  announces the new port, and shows it in the address line. The PC's video port is exclusive
+  now (before, another program could share UDP 9877 and take part of the video) and moves to the
+  next free one; HELLO tells the Mac, as it always did.
+- **Same names:** the Mac tags a PC whose name another paired PC has ("Office PC · 3f2a") in
+  every notice, question, log line and message to other PCs, and the pairing request says when a
+  paired PC has the name. The PC keeps the list's tag for the chosen Mac (cards, code prompt,
+  log), tags F8's paired Macs, and says "another PC named ‘…’" for a PC named like itself.
+- **At the same moment:** when the PC that shows the display loses its connection, the Mac keeps
+  the display for it for 30 s (the clock stops while the Mac sleeps). Whoever is back first, it
+  shows again there; the other waits ("‘PC A’ lost its connection", DISPLAY_STATE 6), and Enter
+  still takes it. A PC whose user quits now says DISCONNECT, and nothing is kept.
+- **Moving around:** the PC's list puts the Macs that answer on this network first and chooses
+  among them; a remembered address from elsewhere never wins over a Mac that answers here (the
+  remembered rows of D7 could have kept the PC on the home Mac at the office). If the Mac used
+  last does not answer at its last addresses (discovery blocked), the next paired Mac is tried.
+  The PC names the Mac it looks for in HELLO (a new record); another Mac at that address (DHCP
+  gave the address away) answers "not this Mac" and shows nothing, and the PC also checks the ID
+  in KEY_EXCHANGE, so it never pairs with or shows the wrong Mac.
+- **Quiet waiting:** retries now vary by ±20 % (PCs that lost the Mac together do not come back
+  together), and "busy" retries by 1.7–2.3 s. Measured: closed 1 attempt in 16 s, busy 4 in 10 s,
+  a missing Mac 4–5 in 16 s, waiting for the display 0.
+- **Tests:** the Mac 112 (`SeveralDevicesTests`, the wanted-Mac bytes shared with Windows);
+  Windows 957 checks in 10 suites (`SystemTests` new, Windows only; `AppLogicTests` 301,
+  `IdentityTests` 66). Loopback: `d8-ports`, and `d8-two-by-two`, which plays the whole sequence
+  with two Macs and two PCs. The cases with the expected behaviour and the boxes for real
+  devices: [TESTING.md](docs/TESTING.md#several-devices-devicesmd-d8).
+- **Found on the way and fixed:** the remembered rows of D7 could keep the PC trying the home
+  Mac at the office; a receiver that closed with unread data reset the connection, and the reset
+  could make the Mac lose the last message (here DISCONNECT): the PC now closes cleanly and waits
+  for the Mac's close, and the Mac reads a message that comes with the end of the stream; the
+  loopback script stopped at a client that printed nothing and left its pretend Macs running.
+  Under Wine only, the 32-bit receiver crashed now and then inside Wine's WoW64 layer while video
+  arrived on the new exclusive socket (about 1 run in 12, never on a plain one, never on 64-bit):
+  a 32-bit receiver under Wine binds its port plainly; Windows keeps it exclusive.
+- **Still to check by hand:** activating the first window from a second start (macOS may keep
+  the focus where it was; the window still comes to the front of the app); a real Mac's sleep;
+  two real PCs waking; home and office; the friend's checklist.
 
 **Prompt:** `Start D8`
 

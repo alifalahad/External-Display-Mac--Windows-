@@ -60,6 +60,9 @@ enum MessageType: UInt8 {
     case cursorPosition = 0x92   // Mac → Win: pointer moved on the Mac
     case displayState   = 0x93   // Mac → Win: the display is shown elsewhere / moved / free (D4)
     case takeDisplay    = 0x94   // Win → Mac: move the display here (D4)
+    case permissions    = 0x95   // Mac → Win: what this PC may do (D6)
+    case access         = 0x96   // Mac → Win: waiting for the Mac's user to allow it, or not allowed (D6)
+    case forgotten      = 0x97   // Mac → Win: the Mac removed this PC (D6)
     case disconnect     = 0xFF   // Both: clean shutdown
 
     // Data (UDP)
@@ -251,6 +254,7 @@ enum HandshakeExtension {
         case features   = 0x02    // HELLO: u32 little-endian
         case macId      = 0x03    // KEY_EXCHANGE: 16 bytes
         case name       = 0x04    // KEY_EXCHANGE: UTF-8, 1–63 bytes
+        case wantedMac  = 0x05    // HELLO: 16 bytes, the Mac this PC is looking for (D8)
     }
 
     /// HELLO features: send the Mac's ID and name
@@ -258,6 +262,14 @@ enum HandshakeExtension {
     /// HELLO features: this PC can wait authenticated while another shows the
     /// display, and take it over (DISPLAY_STATE, TAKE_DISPLAY; D4)
     static let featureDisplayHandoff: UInt32 = 1 << 1
+    /// HELLO: this PC reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6)
+    static let featureDeviceRights: UInt32 = 1 << 2
+    /// HELLO: this connection only asks the Mac to forget this PC (D6). It is
+    /// in the transcript, so the Mac acts on it only after the PC's proof.
+    static let featureGoodbye: UInt32 = 1 << 3
+    /// HELLO: this PC reads DISPLAY_STATE 6, "kept for a PC that lost its
+    /// connection" (D8), and sends DISCONNECT when its user ends the session
+    static let featureKeptDisplay: UInt32 = 1 << 4
 
     static let macIdSize = 16
     static let maxNameBytes = 63
@@ -266,6 +278,9 @@ enum HandshakeExtension {
     struct Hello: Equatable {
         var appVersion = ""
         var features: UInt32 = 0
+        /// D8: the ID of the Mac this PC wants (from its list or its records).
+        /// Another Mac answers PAIR_REJECT "not this Mac", quietly.
+        var wantedMac: Data? = nil
     }
 
     struct Mac: Equatable {
@@ -280,6 +295,7 @@ enum HandshakeExtension {
         var features = Data()
         features.appendLE(hello.features)
         appendRecord(&data, .features, features)
+        if let wanted = hello.wantedMac, wanted.count == macIdSize { appendRecord(&data, .wantedMac, wanted) }
         return data
     }
 
@@ -302,6 +318,9 @@ enum HandshakeExtension {
                 guard value.count == 4 else { return false }
                 var offset = value.startIndex
                 hello.features = value.readLE(at: &offset)
+            case .wantedMac:
+                guard value.count == macIdSize else { return false }
+                hello.wantedMac = Data(value)
             default:
                 break   // a later version's record
             }
@@ -442,6 +461,7 @@ enum PairRejectReason: UInt8 {
     case badHandshake     = 4   // malformed handshake / commitment mismatch
     case busy             = 5   // another PC shows the display, or another PC pairs (D4/D5): retry later
     case pairingClosed    = 6   // an unknown PC outside the pairing time (D5): "Pair a new PC…" on the Mac first
+    case notThisMac       = 7   // HELLO looked for another Mac (D8): an old address; nothing shown here
 }
 
 /// PAIR_REJECT payload (Mac → Windows, 4 bytes)
@@ -671,6 +691,52 @@ struct InputEventPayload {
 /// refreshHz: the screen showing the picture (step 7); 0 from older receivers.
 /// DISPLAY_STATE payload (Mac → Windows, 68 bytes, after authentication; D4):
 /// where the display is, for a receiver that does not show it
+/// PERMISSIONS payload (Mac → Windows, 8 bytes, after authentication; D6):
+/// what this PC may do. The Mac enforces it; the PC only shows it.
+struct PermissionsPayload: Equatable {
+    static let size = 8
+    static let control: UInt32 = 1 << 0     // its mouse and keyboard reach the Mac
+    static let clipboard: UInt32 = 1 << 1   // clipboard text, both ways
+
+    var flags: UInt32 = 0
+
+    init(flags: UInt32 = 0) { self.flags = flags }
+
+    init(_ permissions: DevicePermissions) {
+        flags = (permissions.control ? Self.control : 0) | (permissions.clipboard ? Self.clipboard : 0)
+    }
+
+    func serialize() -> Data {
+        var data = Data()
+        data.appendLE(flags)
+        data.appendLE(UInt32(0))
+        return data
+    }
+
+    static func deserialize(from data: Data) -> PermissionsPayload? {
+        guard data.count >= size else { return nil }
+        var offset = data.startIndex
+        return PermissionsPayload(flags: data.readLE(at: &offset))
+    }
+}
+
+/// ACCESS payload (Mac → Windows, 4 bytes, after authentication; D6)
+struct AccessPayload: Equatable {
+    static let size = 4
+    enum State: UInt8 {
+        case waiting = 1   // the Mac's user is asked whether this PC may connect
+        case refused = 2   // they said no (or did not answer): the Mac closes the connection
+    }
+    var state: State
+
+    func serialize() -> Data { Data([state.rawValue, 0, 0, 0]) }
+
+    static func deserialize(from data: Data) -> AccessPayload? {
+        guard data.count >= size, let state = State(rawValue: data[data.startIndex]) else { return nil }
+        return AccessPayload(state: state)
+    }
+}
+
 struct DisplayStatePayload: Equatable {
     static let size = 68
 
@@ -678,6 +744,9 @@ struct DisplayStatePayload: Equatable {
         case inUse   = 1   // shown on another PC (name)
         case movedTo = 2   // it was here and moved to another PC (name)
         case free    = 3   // shown on no PC
+        case asking  = 4   // this PC asked for it: the Mac's user decides (D6)
+        case kept    = 5   // the Mac's user kept it on the other PC (D6)
+        case reconnecting = 6   // kept for the PC that showed it: it lost its connection (D8)
     }
 
     var state: State = .free

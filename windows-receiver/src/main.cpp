@@ -19,6 +19,7 @@
 #include "App/Log.h"
 #include "App/Options.h"
 #include "App/ReceiverApp.h"
+#include "App/SingleInstance.h"
 #include "App/Utf8.h"
 #include "App/Window.h"
 #include "Security/Crypto.h"
@@ -81,6 +82,13 @@ void ShowFatalError(const std::string& message) {
 int WINAPI WinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ LPSTR lpCmdLine, _In_ int) {
     // Before any window exists (docs/SMOOTHNESS.md, step 3)
     const char* dpiMode = EnablePerMonitorDpi();
+    // DEVICES.md D8: one receiver per Windows session. A second start shows
+    // the first one's window and ends, before it writes anything (the log, settings).
+    SingleInstance instance;
+    if (!instance.first()) {
+        ShowRunningReceiver();
+        return 0;
+    }
     Options options = ParseOptions(lpCmdLine ? lpCmdLine : "");
     if (options.showConsole) OpenConsole();
     InstallCrashHandler();

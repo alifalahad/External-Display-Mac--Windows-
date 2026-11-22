@@ -35,10 +35,21 @@ void Label(std::vector<MacListRow>& rows) {
     }
 }
 
+/// D8: Macs that answer on this network first, then the ones known only by
+/// their last addresses, then those that did not answer there in this run
+int Group(const MacListRow& row) {
+    return !row.mac.remembered ? 0 : row.unanswered ? 2 : 1;
+}
+
 } // namespace
 
-MacChooser::MacChooser(LastUsedMac lastUsed, bool automatic)
-    : lastUsed_(std::move(lastUsed)), automatic_(automatic) {}
+MacChooser::MacChooser(LastUsedMac lastUsed, bool automatic, std::vector<std::string> unanswered)
+    : lastUsed_(std::move(lastUsed)), automatic_(automatic), unanswered_(std::move(unanswered)) {}
+
+bool MacChooser::isUnanswered(const FoundMac& mac) const {
+    const std::string& key = mac.id.empty() ? mac.name : mac.id;
+    return !key.empty() && std::find(unanswered_.begin(), unanswered_.end(), key) != unanswered_.end();
+}
 
 bool MacChooser::isLastUsed(const FoundMac& mac) const {
     if (!lastUsed_.id.empty() && !mac.id.empty()) return mac.id == lastUsed_.id;   // renamed or not
@@ -48,9 +59,10 @@ bool MacChooser::isLastUsed(const FoundMac& mac) const {
 void MacChooser::update(const std::vector<FoundMac>& found, double nowS) {
     std::vector<MacListRow> rows;
     rows.reserve(found.size());
-    for (const FoundMac& mac : found) rows.push_back({ mac, isLastUsed(mac), {} });
+    for (const FoundMac& mac : found) rows.push_back({ mac, isLastUsed(mac), {}, mac.remembered && isUnanswered(mac) });
     Label(rows);
     std::sort(rows.begin(), rows.end(), [](const MacListRow& a, const MacListRow& b) {
+        if (Group(a) != Group(b)) return Group(a) < Group(b);   // D8
         if (a.lastUsed != b.lastUsed) return a.lastUsed;
         if (a.mac.paired != b.mac.paired) return a.mac.paired;   // D3: paired Macs first
         const std::string la = Lower(a.label), lb = Lower(b.label);
@@ -61,16 +73,23 @@ void MacChooser::update(const std::vector<FoundMac>& found, double nowS) {
     rows_ = std::move(rows);
     // Two answers claiming the last-used Mac's ID: one is a pretender. Show
     // both, choose neither by itself.
-    const bool lastUsedUnclear = rows_.size() > 1 && rows_[0].lastUsed && rows_[1].lastUsed;
+    const bool lastUsedUnclear = rows_.size() > 1 && rows_[0].lastUsed && rows_[1].lastUsed &&
+                                 Group(rows_[0]) == Group(rows_[1]);
 
     settling_ = false;
     if (rows_.empty()) {
         firstSeenS_ = -1;
+        answeringSinceS_ = -1;
         countdownFromS_ = -1;
         firstVisible_ = 0;
         return;
     }
     if (firstSeenS_ < 0) firstSeenS_ = nowS;
+    if (Group(rows_[0]) == 0) {
+        if (answeringSinceS_ < 0) answeringSinceS_ = nowS;
+    } else {
+        answeringSinceS_ = -1;
+    }
 
     // The highlight: the first row until the user touches the list, then the
     // same Mac; if that Mac left, the one that took its place
@@ -86,18 +105,48 @@ void MacChooser::update(const std::vector<FoundMac>& found, double nowS) {
         countdownFromS_ = -1;
         return;
     }
-    if (rows_.size() == 1) {
-        countdownFromS_ = -1;
-        if (nowS - firstSeenS_ >= kSettleSeconds) {
-            choose(0);
-        } else {
-            settling_ = true;
+    // D8: the candidates are the Macs that answer here (row 0 is the best of
+    // them); with none, the remembered ones not tried yet; when every one was
+    // tried, the user chooses
+    const int group = Group(rows_[0]);
+    const size_t candidates = static_cast<size_t>(std::count_if(rows_.begin(), rows_.end(),
+                                                                [group](const MacListRow& r) { return Group(r) == group; }));
+    const bool pairedListed = std::any_of(rows_.begin(), rows_.end(), [](const MacListRow& r) { return r.mac.paired; });
+    const bool lastUsedWaits = std::any_of(rows_.begin(), rows_.end(), [](const MacListRow& r) {
+        return r.lastUsed && Group(r) != 2;   // listed, and it may still answer
+    });
+    const MacListRow& best = rows_[0];
+    enum class Rule { Wait, Settle, Countdown } rule = Rule::Wait;
+    if (group == 2) {
+        rule = Rule::Wait;
+    } else if (candidates == 1) {
+        if (!best.mac.paired && pairedListed) rule = Rule::Wait;            // D3: never a new Mac then
+        else if (best.lastUsed || !lastUsedWaits) rule = Rule::Settle;      // D1
+        else rule = Rule::Countdown;                                        // D8: the Mac used last may still answer
+    } else if (best.lastUsed && best.mac.paired && !lastUsedUnclear) {      // D3: only a paired one
+        rule = Rule::Countdown;
+    }
+    const std::string bestKey = best.mac.id.empty() ? best.mac.name : best.mac.id;
+    if (rule != Rule::Countdown || bestKey != countdownFor_) countdownFromS_ = -1;   // another Mac: its own countdown
+    switch (rule) {
+        case Rule::Settle: {
+            const double since = group == 0 ? answeringSinceS_ : firstSeenS_;
+            if (nowS - since >= kSettleSeconds) {
+                choose(0);
+            } else {
+                settling_ = true;
+            }
+            break;
         }
-    } else if (rows_[0].lastUsed && rows_[0].mac.paired && !lastUsedUnclear) {   // D3: only a paired one
-        if (countdownFromS_ < 0) countdownFromS_ = nowS;
-        if (nowS - countdownFromS_ >= kCountdownSeconds) choose(0);
-    } else {
-        countdownFromS_ = -1;   // several, none used before: the user chooses
+        case Rule::Countdown:
+            if (countdownFromS_ < 0) {
+                countdownFromS_ = nowS;
+                countdownFor_ = bestKey;
+            }
+            if (nowS - countdownFromS_ >= kCountdownSeconds) choose(0);
+            break;
+        case Rule::Wait:
+            break;   // several, none used before (or every one tried): the user chooses
     }
 }
 
@@ -187,6 +236,7 @@ void MacChooser::choose(int row) {
     if (chosen_ || row < 0 || row >= static_cast<int>(rows_.size())) return;
     chosen_ = true;
     choice_ = rows_[static_cast<size_t>(row)].mac;
+    choiceLabel_ = rows_[static_cast<size_t>(row)].label;
     countdownFromS_ = -1;
     settling_ = false;
 }

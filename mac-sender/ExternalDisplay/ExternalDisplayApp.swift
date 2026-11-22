@@ -1,15 +1,31 @@
 // =============================================================================
 // ExternalDisplayApp.swift — App entry point
 // =============================================================================
+// One engine for the whole app: the main window and the Paired PCs window
+// (DEVICES.md D6) show the same connections. One copy per data folder
+// (DEVICES.md D8): a second start shows the first copy's window and ends.
+// =============================================================================
 
 import SwiftUI
 
 @main
 struct ExternalDisplayApp: App {
+    static let mainWindowId = "main"
+    @StateObject private var engine = ScreenCaptureEngine()
+
+    init() {
+        SingleInstance.claimOrHandOver()   // before the engine, the log or a window exist
+    }
+
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        WindowGroup(id: Self.mainWindowId) {
+            ContentView(engine: engine)
         }
         .defaultSize(width: 900, height: 700)
+
+        Window("Paired PCs", id: PairedPCsView.windowId) {
+            PairedPCsView(engine: engine)
+        }
+        .defaultSize(width: 640, height: 480)
     }
 }

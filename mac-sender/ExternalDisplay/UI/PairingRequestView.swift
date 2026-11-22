@@ -28,6 +28,12 @@ struct PairingRequestView: View {
                 Text(verbatim: "A PC at \(request.deviceAddress) wants to show this Mac's display.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if request.nameTaken {   // DEVICES.md D8
+                    Text(verbatim: "A paired PC already has this name: this is another PC. "
+                         + "Rename one of them on the PC (F7) to tell them apart.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 Text(request.windowsConfirmed
                      ? "That PC typed the right code. Click Pair if it is your PC."
                      : "Type this code on that PC, then click Pair here.")

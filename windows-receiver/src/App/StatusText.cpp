@@ -5,16 +5,17 @@
 #include "App/StatusText.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 
 namespace {
 
-const char* kKeys = "F7 name of this PC  ·  F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
+const char* kKeys = "A type the Mac's address  ·  F7 name of this PC  ·  F11 full screen  ·  Esc quit";
 // DEVICES.md D1: back to the list from every phase of a session
 const char* kSessionKeys = "F6 choose a Mac  ·  F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
-const char* kListKeys = "↑ ↓ choose  ·  Enter connect  ·  Del forget  ·  F7 name of this PC  ·  F11 full screen  ·  Esc quit";
+const char* kListKeys = "↑ ↓ choose  ·  Enter connect  ·  A type an address  ·  Del forget  ·  F8 paired Macs  ·  F7 PC name  ·  Esc quit";
 
 std::string Seconds(double s) {
     char buf[32];
@@ -52,12 +53,9 @@ StatusStrings BuildStatus(const StatusInputs& in) {
         case AppPhase::Searching:
             s.footer = kKeys;
             s.title = "Looking for your Mac…";
-            s.body = "Open External Display on the Mac and click Start Capture.";
-            if (in.secondsInPhase >= 10) {
-                s.body += "\n\nStill nothing after " + Seconds(in.secondsInPhase) + " s? Check that both are on "
-                          "the same network and that the firewall allows this app (mDNS, port 5353). "
-                          "You can also start the receiver with the Mac's IP address.";
-            }
+            s.body = "Open External Display on the Mac and click Start Capture.\n"
+                     "Press A to type the Mac's address (the Mac app shows it).";
+            if (in.secondsInPhase >= 10) s.body += "\n\n" + SearchHelp(in.network, in.secondsInPhase);   // D7
             s.body = WithNote(s.body, in.note);   // why the last session ended
             break;
 
@@ -87,8 +85,10 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                 StatusRowText text;
                 text.key = i < 9 ? std::to_string(i + 1) : std::string();
                 text.label = row.label.empty() ? MacDisplayName(row.mac) : row.label;
-                text.detail = row.mac.address + (row.mac.paired ? "  ·  paired" : "  ·  new") +
-                              (row.lastUsed ? "  ·  last used" : "");
+                text.detail = row.mac.address +
+                              (row.unanswered ? "  ·  did not answer at its last known address"   // D8
+                               : row.mac.remembered ? "  ·  last known address" : "") +           // D7
+                              (row.mac.paired ? "  ·  paired" : "  ·  new") + (row.lastUsed ? "  ·  last used" : "");
                 text.highlighted = i == in.highlighted;
                 s.rows.push_back(text);
             }
@@ -154,9 +154,18 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             break;
 
         case AppPhase::DisplayElsewhere: {   // D4: moving it is this PC's user's choice
-            const std::string other = in.otherPc.empty() ? std::string("another PC") : "‘" + in.otherPc + "’";
+            const std::string other = in.otherPc.empty() ? std::string("another PC") : OtherPcText(in.otherPc, in.pcName);
             const std::string who = in.macName.empty() ? std::string("The Mac") : in.macName;   // starts the title
             switch (in.elsewhere) {
+                case ElsewhereWhy::Asking:   // D6
+                    s.title = "Asking " + mac + "…";
+                    s.body = "Someone at the Mac decides whether the display moves here.";
+                    break;
+                case ElsewhereWhy::Kept:
+                    s.title = who + " kept the display" + (in.otherPc.empty() ? std::string() : " on " + other);
+                    s.body = "Press Enter to ask again.";
+                    s.footer = "Enter ask again  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+                    break;
                 case ElsewhereWhy::InUse:
                     s.title = who + " is showing on " + other;
                     s.body = "Press Enter to move the display here.";
@@ -172,6 +181,15 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                     s.body = "Press Enter to show it here.";
                     s.footer = "Enter show it here  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
                     break;
+                case ElsewhereWhy::Reconnecting: {   // D8
+                    std::string title = other + " lost its connection";
+                    if (!title.empty() && title[0] == 'a') title[0] = 'A';   // "another PC …" starts the title
+                    s.title = title;
+                    s.body = "The display is kept for it for up to 30 seconds, so that it comes back there.\n"
+                             "Press Enter to show it here instead.";
+                    s.footer = "Enter show it here  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+                    break;
+                }
             }
             s.body = WithNote(s.body, in.note);
             break;
@@ -184,6 +202,48 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             s.footer = "Enter try again  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
             break;
 
+        case AppPhase::AwaitingAccess:   // D6: "ask me each time" on the Mac
+            s.title = "Waiting for " + mac;
+            s.body = WithNote("Someone at the Mac must click Allow before this PC can connect.", in.note);
+            break;
+
+        case AppPhase::AccessRefused:
+            s.title = (in.macName.empty() ? std::string("The Mac") : in.macName) + " did not allow this PC";
+            s.body = WithNote("Press Enter to ask again, or F6 to choose another Mac.", in.note);
+            s.footer = "Enter ask again  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+            break;
+
+        case AppPhase::RemovedByMac:
+            s.title = (in.macName.empty() ? std::string("The Mac") : in.macName) + " removed this PC";
+            s.body = WithNote("This PC forgot that pairing too.\n\n"
+                              "Pair again?   Enter = yes   ·   F6 = choose another Mac", in.note);
+            s.footer = "Enter pair again  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+            break;
+
+        case AppPhase::PairedMacs: {
+            s.title = "Paired Macs";
+            s.body = in.pairedRows.empty()
+                ? std::string("This PC has not paired with any Mac yet.")
+                : std::string("Every Mac this PC paired with. Del forgets one: a Mac on this network is told "
+                              "to remove this PC too.");
+            s.body = WithNote(s.body, in.note);
+            s.footer = "↑ ↓ choose  ·  Del forget  ·  F8 back  ·  Esc quit";
+            for (size_t i = 0; i < in.pairedRows.size(); i++) {
+                StatusRowText row;
+                row.label = in.pairedRows[i].label;
+                row.detail = in.pairedRows[i].detail;
+                row.highlighted = static_cast<int>(i) == in.pairedHighlighted;
+                s.rows.push_back(row);
+            }
+            break;
+        }
+
+        case AppPhase::ForgettingMac:
+            s.title = "Forgetting " + mac + "…";
+            s.body = "Telling " + mac + " to remove this PC too.";
+            s.footer.clear();
+            break;
+
         case AppPhase::ConfirmForget:
             s.title = "Forget " + mac + "?";
             s.body = "This PC will need " + mac + "'s code to connect to it again. Other Macs stay paired.\n\n"
@@ -193,6 +253,58 @@ StatusStrings BuildStatus(const StatusInputs& in) {
     }
     if (!in.rendererNote.empty()) s.body += "\n\n" + in.rendererNote;
     return s;
+}
+
+std::string SearchHelp(const NetworkFacts& facts, double secondsSearching) {
+    const std::string still = "Still nothing after " + Seconds(secondsSearching) + " s. ";
+    if (facts.checked && !facts.connected) {
+        return still + "This PC is not connected to a network. Connect it to the same Wi-Fi or network as the "
+                       "Mac (Settings → Network & Internet).";
+    }
+    if (facts.checked && facts.publicNetwork) {
+        const std::string name = facts.networkName.empty() ? std::string("this network") : "‘" + facts.networkName + "’";
+        return still + "Windows treats " + name + " as a Public network, which hides other devices. Make it "
+                       "Private: Settings → Network & Internet → Wi-Fi (or Ethernet) → " + name +
+                       " → Network profile type: Private. Or press A and type the Mac's address.";
+    }
+    if (facts.checked && (facts.firewall == NetworkFacts::Firewall::Blocked ||
+                          facts.firewall == NetworkFacts::Firewall::NoRule)) {
+        return still + "Windows Firewall does not let this app hear the Mac. Windows Security → Firewall & "
+                       "network protection → Allow an app through firewall → ExternalDisplayReceiver: tick "
+                       "Private. Or press A and type the Mac's address.";
+    }
+    return still + "Check that both are on the same network. Some networks (guest Wi-Fi, many offices) hide "
+                   "devices from each other: press A and type the Mac's address, which the Mac app shows under "
+                   "\"If the PC cannot find this Mac\".";
+}
+
+std::string LastUsedText(int64_t lastUsedSeconds, int64_t nowSeconds) {
+    if (lastUsedSeconds <= 0) return "never used";
+    const int64_t days = (nowSeconds - lastUsedSeconds) / 86400;
+    if (days <= 0) return "last used today";
+    if (days == 1) return "last used yesterday";
+    if (days < 60) return "last used " + std::to_string(days) + " days ago";
+    if (days < 730) return "last used " + std::to_string(days / 30) + " months ago";
+    return "last used " + std::to_string(days / 365) + " years ago";
+}
+
+std::string OtherPcText(const std::string& otherPc, const std::string& thisPcName) {
+    // The Mac adds " · 3f2a" to a name two PCs share
+    const std::string separator = " \xC2\xB7 ";
+    const size_t cut = otherPc.rfind(separator);
+    const std::string name = cut == std::string::npos ? otherPc : otherPc.substr(0, cut);
+    const std::string tag = cut == std::string::npos ? std::string() : otherPc.substr(cut + separator.size());
+    auto lower = [](std::string text) {
+        for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    };
+    if (thisPcName.empty() || lower(name) != lower(thisPcName)) return "‘" + otherPc + "’";
+    return "another PC named ‘" + name + "’" + (tag.empty() ? std::string() : " (" + tag + ")");
+}
+
+std::string ViewOnlyNotice(const std::string& macName) {
+    return "View only: " + (macName.empty() ? std::string("the Mac") : macName) +
+           " does not take this PC's mouse and keyboard.";
 }
 
 std::wstring WidenUtf8(const std::string& utf8) {

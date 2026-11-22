@@ -26,7 +26,8 @@ public:
     MacFinder(const MacFinder&) = delete;
     MacFinder& operator=(const MacFinder&) = delete;
 
-    /// Macs that answer now (with an IPv4 address), in discovery order
+    /// Macs that answer now (with an IPv4 address), in discovery order. Each
+    /// with all its addresses, those in this PC's networks first (D7).
     std::vector<FoundMac> found() const;
 
 private:
@@ -36,12 +37,12 @@ private:
     std::vector<FoundMac> found_;
 };
 
-/// Look up one Mac's current address (it may have changed: DHCP, other
+/// Look up one Mac's current addresses (they may have changed: DHCP, other
 /// network): by its ID when known (it survives a rename), else by its service
 /// name. Blocks up to timeoutMs, or until keepGoing() says false (checked
-/// every 100 ms); returns "" if it does not answer.
-std::string FindMacAddress(const std::string& macId, const std::string& serviceName, int timeoutMs = 5000,
-                           const std::function<bool()>& keepGoing = {});
+/// every 100 ms); empty if it does not answer.
+std::vector<std::string> FindMacAddresses(const std::string& macId, const std::string& serviceName,
+                                          int timeoutMs = 5000, const std::function<bool()>& keepGoing = {});
 
 /// receiver-settings.txt next to the .exe (Settings.h)
 std::string ReceiverSettingsPath();

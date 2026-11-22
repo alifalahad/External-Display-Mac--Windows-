@@ -22,6 +22,13 @@
 //   - another PC that cannot (0.1.0 to D3) → PAIR_REJECT "busy": it retries
 //     quietly, as for any refusal it does not know.
 // Nothing an unproven connection does touches the PC that shows the display.
+//
+// D8: when the PC that showed the display loses its connection (it did not
+// say DISCONNECT: its PC slept, the network dropped, the Mac slept), the
+// display is kept for it for keepForSeconds. Another PC that proves itself
+// meanwhile waits as above ("kept for PC A"); PC A shows it again when it is
+// back. So when both PCs come back at once, the one that showed it shows it,
+// whichever is faster. Enter on the other PC still takes it at once.
 // =============================================================================
 
 import Foundation
@@ -34,6 +41,7 @@ struct ConnectionPolicy {
     static let failuresBeforePause = 5
     static let failureWindow: Double = 60
     static let pause: Double = 30
+    static let keepForSeconds: Double = 30
 
     /// A connection that has not proven who it is yet
     struct Pending: Equatable {
@@ -101,9 +109,14 @@ struct ConnectionPolicy {
         return .fine
     }
 
-    static func afterProof(newcomerDevice: String, newcomerCanWait: Bool, activeDevice: String?) -> AfterProof {
-        guard let activeDevice else { return .show }
-        if activeDevice == newcomerDevice { return .replaceActive }
+    /// keptFor: the PC the display is kept for after it lost its connection (D8)
+    static func afterProof(newcomerDevice: String, newcomerCanWait: Bool, activeDevice: String?,
+                           keptFor: String? = nil) -> AfterProof {
+        if let activeDevice {
+            if activeDevice == newcomerDevice { return .replaceActive }
+            return newcomerCanWait ? .standby : .busy
+        }
+        guard let keptFor, keptFor != newcomerDevice else { return .show }
         return newcomerCanWait ? .standby : .busy
     }
 }

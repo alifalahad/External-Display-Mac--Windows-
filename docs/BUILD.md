@@ -7,7 +7,7 @@
 | OS | macOS 13 Ventura or later (Apple silicon recommended; tested on M2) | Windows 10 (1803+) or 11, x64 (x86 builds and runs too) |
 | Tools | Xcode 15+ (Swift 5.9 package) | Visual Studio 2022+ (or Build Tools) with "Desktop development with C++"; CMake 3.20+ |
 | Libraries | system only: ScreenCaptureKit, VideoToolbox, CryptoKit, Network | system only: Direct3D 11, DXGI, Direct2D, DirectWrite, Media Foundation, Winsock, CNG, DPAPI, PDH |
-| Permissions | Screen Recording; Accessibility (for mouse and keyboard from the PC) | Firewall: allow the receiver on private networks (UDP 9877, mDNS 5353) |
+| Permissions | Screen Recording; Accessibility (for mouse and keyboard from the PC) | Firewall: allow the receiver on private networks (the receiver as a program: its UDP port is 9877, or the next free one when another program has that; mDNS 5353) |
 
 No third-party dependencies on either side.
 
@@ -129,11 +129,11 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
 See [TESTING.md](TESTING.md).
 
 ```bash
-# Mac (95 tests)
+# Mac (112 tests)
 cd mac-sender && xcodebuild test -scheme ExternalDisplay -destination 'platform=macOS'
 ```
 ```bat
-:: Windows (9 suites, 834 checks)
+:: Windows (10 suites, 957 checks; SystemTests runs on Windows only)
 cmake -B build -DEXDP_BUILD_TESTS=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release

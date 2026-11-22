@@ -6,12 +6,31 @@
 #include "Security/PairingRecord.h"
 #include "Network/HandshakeExtension.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <sstream>
 
 namespace {
 
 const char* kHeader = "EXDP-PAIRINGS";
+constexpr size_t kMaxAddresses = 4;   // D7: a Mac's remembered addresses
+
+/// "192.168.1.20" (D7: a remembered address; anything else is not kept)
+bool IsIPv4Text(const std::string& text) {
+    int parts = 0, digits = 0, value = 0;
+    for (char c : text) {
+        if (c == '.') {
+            if (digits == 0 || ++parts > 3) return false;
+            digits = value = 0;
+        } else if (c >= '0' && c <= '9') {
+            value = value * 10 + (c - '0');
+            if (++digits > 3 || value > 255) return false;
+        } else {
+            return false;
+        }
+    }
+    return parts == 3 && digits > 0;
+}
 
 /// A value stays on its line
 std::string OneLine(const std::string& value) {
@@ -139,6 +158,23 @@ PairingStore::Load PairingStore::parse(const std::string& text) {
         else if (name == "paired") current.pairedAt = std::atoll(value.c_str());
         else if (name == "used") current.lastUsed = std::atoll(value.c_str());
         else if (name == "service") current.serviceName = value;
+        else if (name == "addresses") {   // D7: "192.168.1.20,10.0.0.5"; anything else is dropped
+            size_t start = 0;
+            while (start <= value.size()) {
+                const size_t comma = value.find(',', start);
+                const std::string address = value.substr(start, comma == std::string::npos ? std::string::npos
+                                                                                            : comma - start);
+                if (IsIPv4Text(address) && current.addresses.size() < kMaxAddresses &&
+                    std::find(current.addresses.begin(), current.addresses.end(), address) == current.addresses.end()) {
+                    current.addresses.push_back(address);
+                }
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        } else if (name == "port") {
+            const long port = std::atol(value.c_str());
+            current.port = port > 0 && port <= 65535 ? static_cast<uint16_t>(port) : 0;
+        }
         // other names: a later version's fields, skipped
     }
     finish();
@@ -156,6 +192,12 @@ std::string PairingStore::format() const {
         text += "paired=" + std::to_string(mac.pairedAt) + "\n";
         text += "used=" + std::to_string(mac.lastUsed) + "\n";
         if (!mac.serviceName.empty()) text += "service=" + OneLine(mac.serviceName) + "\n";
+        if (!mac.addresses.empty()) {   // D7
+            std::string list;
+            for (const std::string& address : mac.addresses) list += (list.empty() ? "" : ",") + address;
+            text += "addresses=" + list + "\n";
+        }
+        if (mac.port != 0) text += "port=" + std::to_string(mac.port) + "\n";
     }
     return text;
 }
@@ -234,6 +276,15 @@ void PairingStore::attach(const std::string& macId) {
     forget("");
     forget(macId);
     macs_.push_back(attached);
+}
+
+void PairingStore::rememberAddress(const std::string& macId, const std::string& address, uint16_t port) {
+    PairedMac* mac = findMutable(macId);
+    if (!mac || !IsIPv4Text(address)) return;
+    mac->addresses.erase(std::remove(mac->addresses.begin(), mac->addresses.end(), address), mac->addresses.end());
+    mac->addresses.insert(mac->addresses.begin(), address);
+    if (mac->addresses.size() > kMaxAddresses) mac->addresses.resize(kMaxAddresses);
+    mac->port = port;
 }
 
 void PairingStore::touch(const std::string& macId, int64_t now, const std::string& name, const std::string& serviceName) {

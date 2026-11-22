@@ -400,8 +400,29 @@ static void TestDisplayStateMessage() {
     CHECK(exdp::DISPLAY_IN_USE == 1 && exdp::DISPLAY_FREE == 3);
 }
 
+/// DEVICES.md D6: the Mac's bytes (DeviceRightsTests.swift checks the same)
+static void TestDeviceRightsMessages() {
+    std::printf("PERMISSIONS, ACCESS, FORGOTTEN: the Mac's bytes (D6)\n");
+    CHECK(static_cast<uint8_t>(exdp::MessageType::Permissions) == 0x95);
+    CHECK(static_cast<uint8_t>(exdp::MessageType::Access) == 0x96);
+    CHECK(static_cast<uint8_t>(exdp::MessageType::Forgotten) == 0x97);
+    CHECK(exdp::DISPLAY_ASKING == 4 && exdp::DISPLAY_KEPT == 5);
+    // View only, clipboard allowed
+    const uint8_t viewOnly[8] = { 2, 0, 0, 0, 0, 0, 0, 0 };
+    exdp::PermissionsPayload p;
+    CHECK(sizeof(p) == sizeof(viewOnly));
+    std::memcpy(&p, viewOnly, sizeof(p));
+    CHECK(!(p.flags & exdp::PERM_CONTROL) && (p.flags & exdp::PERM_CLIPBOARD));
+    const uint8_t refused[4] = { 2, 0, 0, 0 };
+    exdp::AccessPayload a;
+    CHECK(sizeof(a) == sizeof(refused));
+    std::memcpy(&a, refused, sizeof(a));
+    CHECK(a.state == exdp::ACCESS_REFUSED && exdp::ACCESS_WAITING == 1);
+}
+
 int main() {
     TestDisplayStateMessage();
+    TestDeviceRightsMessages();
     TestReferenceVectors();
     TestAssembly();
     TestRepair();

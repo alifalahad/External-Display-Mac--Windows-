@@ -9,6 +9,7 @@
 
 #include "App/Settings.h"
 #include "Network/HandshakeExtension.h"
+#include "Network/Protocol.h"
 #include "Security/PairingRecord.h"
 
 #include <cstdio>
@@ -55,6 +56,8 @@ static void TestSharedBytes() {
     hello.appVersion = "0.2.0";
     hello.features = FEATURE_MAC_IDENTITY;
     CHECK(ToHex(EncodeHelloExtension(hello)) == kHelloExtension);
+    // The feature bits as the Mac reads them (D4, D6)
+    CHECK(FEATURE_DISPLAY_HANDOFF == 2 && FEATURE_DEVICE_RIGHTS == 4 && FEATURE_GOODBYE == 8);
 
     MacIdentity mac;
     mac.hasId = true;
@@ -76,6 +79,38 @@ static void TestSharedBytes() {
     // Nothing said: valid, empty
     MacIdentity none;
     CHECK(ParseKeyExchangeExtension(nullptr, 0, none) && !none.hasId && none.name.empty());
+}
+
+/// D8: the Mac a PC is looking for, in HELLO (IdentityTests.swift has the same bytes)
+static void TestWantedMac() {
+    std::printf("The Mac a PC looks for (D8): the same bytes as the Mac's\n");
+    static const char* kWanted = "0105302e322e3002041f0000000510000102030405060708090a0b0c0d0e0f";
+    HelloExtension hello;
+    hello.appVersion = "0.2.0";
+    hello.features = 0x1F;
+    hello.hasWantedMac = true;
+    for (size_t i = 0; i < MAC_ID_SIZE; i++) hello.wantedMac[i] = static_cast<uint8_t>(i);
+    CHECK(ToHex(EncodeHelloExtension(hello)) == kWanted);
+    CHECK(FEATURE_KEPT_DISPLAY == 16);
+    HelloExtension read;
+    const std::vector<uint8_t> bytes = Hex(kWanted);
+    CHECK(ParseHelloExtension(bytes.data(), bytes.size(), read));
+    CHECK(read.hasWantedMac && read.wantedMac == hello.wantedMac && read.features == 0x1F && read.appVersion == "0.2.0");
+    std::vector<uint8_t> shortId = { 0x05, 15 };
+    shortId.resize(17, 0);
+    CHECK(!ParseHelloExtension(shortId.data(), shortId.size(), read));   // 15 bytes
+    std::vector<uint8_t> twice = { 0x05, 16 };
+    twice.resize(18, 0);
+    twice.push_back(0x05);
+    twice.push_back(16);
+    twice.resize(36, 1);
+    CHECK(!ParseHelloExtension(twice.data(), twice.size(), read));      // twice
+    // No Mac named (a typed address): no record, the bytes of D2
+    HelloExtension plain;
+    plain.appVersion = "0.2.0";
+    plain.features = FEATURE_MAC_IDENTITY;
+    CHECK(ToHex(EncodeHelloExtension(plain)) == kHelloExtension);
+    CHECK(exdp::REJECT_NOT_THIS_MAC == 7 && exdp::DISPLAY_RECONNECTING == 6);
 }
 
 static void TestHostileRecords() {
@@ -233,6 +268,7 @@ static void TestPairingRecord() {
 
 int main() {
     TestSharedBytes();
+    TestWantedMac();
     TestHostileRecords();
     TestNames();
     TestSettings();

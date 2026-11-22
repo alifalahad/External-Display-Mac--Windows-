@@ -115,6 +115,7 @@ std::vector<uint8_t> EncodeHelloExtension(const HelloExtension& ext) {
         static_cast<uint8_t>(ext.features), static_cast<uint8_t>(ext.features >> 8),
         static_cast<uint8_t>(ext.features >> 16), static_cast<uint8_t>(ext.features >> 24) };
     AppendRecord(out, EXT_FEATURES, features, sizeof(features));
+    if (ext.hasWantedMac) AppendRecord(out, EXT_WANTED_MAC, ext.wantedMac.data(), ext.wantedMac.size());
     return out;
 }
 
@@ -128,6 +129,11 @@ bool ParseHelloExtension(const uint8_t* data, size_t length, HelloExtension& out
                 if (size != 4) return false;
                 ext.features = uint32_t(value[0]) | uint32_t(value[1]) << 8 | uint32_t(value[2]) << 16 |
                                uint32_t(value[3]) << 24;
+                return true;
+            case EXT_WANTED_MAC:
+                if (size != MAC_ID_SIZE) return false;
+                for (size_t i = 0; i < MAC_ID_SIZE; i++) ext.wantedMac[i] = value[i];
+                ext.hasWantedMac = true;
                 return true;
             default:
                 return true;   // a later version's record

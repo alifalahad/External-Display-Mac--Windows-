@@ -112,11 +112,38 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         senderChangeCancellable = sender.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
+        // D6: a PC connected (or removed its pairing): also a notification
+        noticeCancellable = sender.$deviceNotice
+            .compactMap { $0 }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notice in self?.notifier.post(notice.text) }
     }
 
     private var pairingCancellable: AnyCancellable?
     private var identityCancellable: AnyCancellable?
     private var senderChangeCancellable: AnyCancellable?
+    private var noticeCancellable: AnyCancellable?
+    private let notifier = ConnectionNotifier()
+
+    // ── Paired PCs (DEVICES.md D6) ──────────────────────────────────────────
+
+    /// What this PC may do: saved, and applied to its connection at once
+    func setPermissions(_ permissions: DevicePermissions, for deviceId: String) {
+        pairingManager.setPermissions(permissions, for: deviceId)
+        sender.permissionsChanged(deviceId: deviceId)
+    }
+
+    /// The name this Mac shows for the PC ("" = its own name again)
+    func renamePC(_ deviceId: String, to name: String) {
+        pairingManager.rename(deviceId: deviceId, to: name)
+    }
+
+    /// Forget a PC: it must pair again, and it is disconnected at once
+    func forgetPC(_ deviceId: String) {
+        pairingManager.unpair(deviceId: deviceId)
+        sender.forget(deviceId: deviceId)
+    }
 
     /// "Name shown on PCs" (main thread): announced at once, sent from the
     /// next connection on. Empty: the computer's name.

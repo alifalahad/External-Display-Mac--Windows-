@@ -9,6 +9,7 @@
 // is constrained to maintain that ratio.
 // =============================================================================
 
+#include "App/SingleInstance.h"
 #include <Windows.h>
 #include <cstdint>
 #include <vector>
@@ -87,6 +88,8 @@ public:
     bool TakePointerToggle()     { bool t = pointerToggle_; pointerToggle_ = false; return t; }
     // F7 pressed: change the name Macs show for this PC (DEVICES.md D2)
     bool TakeRenameRequest()     { bool r = renameRequested_; renameRequested_ = false; return r; }
+    /// F8: the list of paired Macs (DEVICES.md D6)
+    bool TakePairedMacsRequest() { bool r = pairedMacsRequested_; pairedMacsRequested_ = false; return r; }
 
     // ── Display path (docs/SMOOTHNESS.md, step 3) ──────────────────────────────
     // DPI of the window's monitor (96 = 100 %): the receiver is per-monitor
@@ -127,6 +130,7 @@ private:
     int  mouseX_ = -1, mouseY_ = -1;
     bool pointerToggle_   = false;
     bool renameRequested_ = false;
+    bool pairedMacsRequested_ = false;
 
     UINT dpi_             = 96;
     bool presentToggle_   = false;
@@ -143,5 +147,5 @@ private:
     // Saved windowed position for toggle
     RECT savedWindowRect_ = {};
 
-    static constexpr const wchar_t* kClassName = L"ExternalDisplayReceiverClass";
+    static constexpr const wchar_t* kClassName = kReceiverWindowClass;   // a second start finds it (D8)
 };

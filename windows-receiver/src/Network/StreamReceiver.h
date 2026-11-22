@@ -45,6 +45,7 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <random>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -73,8 +74,8 @@ public:
     using StreamInfoCallback = std::function<void(uint32_t width, uint32_t height, uint32_t fps)>;
 
     /// Called on the network thread after repeated connect failures (the Mac's
-    /// IP may have changed). Returns the Mac's current IP, or "" if not found.
-    using HostResolver = std::function<std::string()>;
+    /// IP may have changed). Returns the Mac's current addresses (empty if not found).
+    using HostResolver = std::function<std::vector<std::string>()>;
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
 
@@ -84,6 +85,12 @@ public:
     /// Connect to the Mac sender at the given IP address and TCP port (the
     /// port its Bonjour service announces; D2). Starts a background thread.
     bool connect(const std::string& hostIP, uint16_t port = exdp::TCP_PORT);
+    /// D7: a Mac with several addresses (Wi-Fi and Ethernet, remembered ones):
+    /// all are tried at once, the first that answers wins (earlier ones first
+    /// when several do). Names like studio.local are resolved each time.
+    bool connect(const std::vector<std::string>& hosts, uint16_t port = exdp::TCP_PORT);
+    /// The address this connection reached (D7; "" when not connected)
+    std::string connectedAddress() const;
 
     /// The name Macs show for this PC (sent in HELLO). "" = the computer's
     /// name. Any thread; a new name goes out with the next connection.
@@ -126,6 +133,10 @@ public:
         InUse,     // another PC shows the display: Enter moves it here
         MovedTo,   // it moved from here to another PC: Enter brings it back
         Free,      // the PC that showed it is gone: Enter shows it here
+        Asking,    // this PC asked for it, the Mac's user decides (D6)
+        Kept,      // the Mac's user kept it on the other PC (D6): Enter asks again
+        Reconnecting,   // kept for the PC that showed it, which lost its connection (D8):
+                        // Enter shows it here instead
     };
     struct DisplayElsewhere {
         DisplayWhere where = DisplayWhere::Here;
@@ -148,17 +159,55 @@ public:
     /// tried until the user clicks "Pair a new PC…" on the Mac and presses
     /// Enter here (retryPairing). Any thread.
     bool pairingClosed() const { return m_pairingClosed.load(); }
-    /// Enter: try again now. Any thread.
+    /// Enter: try again now — after "pairing closed", "not allowed" or
+    /// "removed this PC" (D6). Any thread.
     void retryPairing();
+
+    // ── What this PC may do, and being removed (DEVICES.md D6) ──
+    struct Rights {
+        bool known = false;     // the Mac said (a Mac from before D6 never does: all allowed)
+        bool control = true;    // this PC's mouse and keyboard reach the Mac
+        bool clipboard = true;
+    };
+    Rights rights() const;
+    /// Authenticated, the Mac's user is asked whether this PC may connect
+    bool accessWaiting() const { return m_accessWaiting.load(); }
+    /// They said no: nothing is tried until Enter (retryPairing)
+    bool accessRefused() const { return m_accessRefused.load(); }
+    /// The Mac removed this PC (FORGOTTEN, after its proof): this PC forgot
+    /// that pairing too. Enter pairs again (retryPairing).
+    bool removedByMac() const { return m_removedByMac.load(); }
+
+    /// A connection that only asks the Mac to forget this PC (D6): set before
+    /// connect(), together with setTargetMac(). One attempt, no video.
+    enum class Goodbye { Pending, Removed, AlreadyForgotten, MacTooOld, Failed };
+    void setGoodbyeOnly(bool on) { m_goodbyeOnly = on; if (on) m_autoReconnect.store(false); }
+    Goodbye goodbyeResult() const { return m_goodbye.load(); }
     /// TCP connections made so far (tests: no attempt without the user)
     uint32_t connectionCount() const { return m_connectionId.load(); }
+    /// Connection attempts so far, answered or not (D8 tests: waiting stays quiet)
+    uint32_t connectAttempts() const { return m_connectAttempts.load(); }
+
+    // ── Several Macs (DEVICES.md D8) ──
+    /// A Mac answered at an address this session reached: its KEY_EXCHANGE
+    /// (the Mac this PC looks for, when it named one), or a refusal other than
+    /// "not this Mac". False until then. Any thread.
+    bool macReached() const { return m_macReached.load(); }
+    /// Addresses where another Mac answered than the one this PC looks for
+    /// (an old address of it): skipped for the rest of the session
+    std::vector<std::string> wrongAddresses() const;
+    /// The UDP port the video comes in on (another one when the usual one is
+    /// taken; 0 before the first connection)
+    uint16_t boundUdpPort() const { return m_boundUdpPort.load(); }
 
     /// Tests: another UDP port, bound and announced in HELLO (two receivers
     /// on one computer). Call before connect().
     void setUdpPort(uint16_t port) { m_udpPort = port ? port : exdp::UDP_PORT; }
 
-    /// Disconnect and clean up
-    void disconnect();
+    /// Disconnect and clean up. sayGoodbye: tell the Mac the user ended the
+    /// session (DISCONNECT, D8); false only in tests, for a PC that vanishes
+    /// as when it sleeps
+    void disconnect(bool sayGoodbye = true);
 
     /// Drop the current connection and reconnect without backoff
     /// (e.g. after the laptop resumes from sleep). Safe from any thread.
@@ -304,15 +353,15 @@ public:
 private:
     // ── Network Thread ──────────────────────────────────────────────────────
 
-    void networkThread(std::string hostIP);
-    void runConnectionLoop(std::string hostIP);
+    void networkThread(std::vector<std::string> hosts);
+    void runConnectionLoop(std::vector<std::string> hosts);
 
     /// Sleep before the next connection attempt (exponential backoff,
     /// interrupted by forceReconnect / disconnect)
     void waitBeforeReconnect();
 
     /// TCP control channel operations
-    bool tcpConnect(const std::string& hostIP);
+    bool tcpConnect(const std::vector<std::string>& hosts);   // D7: the first that answers
     void tcpSendMessage(exdp::MessageType type, const void* payload, uint32_t payloadLen,
                         uint64_t timestamp = 0);
     bool tcpReceiveMessage(exdp::ProtocolHeader& header, uint8_t rawHeader[exdp::HEADER_SIZE],
@@ -379,7 +428,9 @@ private:
 
     // PIN handshake state, shared between network and UI threads
     std::atomic<uint32_t> m_connectionId{0};    // incremented per TCP connection
-    std::string m_currentHost;                  // network thread
+    std::string m_currentHost;                  // network thread: the address reached
+    mutable std::mutex m_hostMutex;
+    std::string m_connectedAddress;             // m_hostMutex: the same, for other threads
 
     // Handshake of the current connection (network thread; keys also read by
     // the UI thread when the user submits the code → m_handshakeMutex)
@@ -409,6 +460,15 @@ private:
     bool consentFor(const std::string& macId) const;                                              // with m_handshakeMutex held
     bool waitForPairAgainAnswer();
     bool waitForPairingRetry();                 // D5: until Enter after "pairing closed"
+    /// D8: another Mac answered at this address: skip it for this session
+    void markWrongMac(const std::string& why);  // network thread
+    std::atomic<bool> m_macReached{false};
+    std::vector<std::string> m_wrongHosts;      // m_hostMutex
+    std::atomic<uint32_t> m_connectAttempts{0};
+    std::atomic<uint16_t> m_boundUdpPort{0};
+    std::atomic<bool> m_leaving{false};         // DISCONNECT sent: end on the Mac's close, no reconnect
+    std::atomic<bool> m_threadDone{true};       // the network thread has finished
+    std::mt19937 m_retryRandom{std::random_device{}()};   // network thread: retries do not march in step
 
     std::mutex m_nameMutex;                     // F7 renames from the UI thread
     std::string m_receiverName;
@@ -422,6 +482,19 @@ private:
     std::atomic<bool> m_retrySoon{false};       // busy: the next attempt in 2 s, not after the backoff
     std::atomic<bool> m_pairingClosed{false};   // D5: PAIR_REJECT "pairing closed", until Enter
     std::atomic<bool> m_pairingRetry{false};    // Enter was pressed
+    // D6
+    std::atomic<bool> m_rightsKnown{false};
+    std::atomic<uint32_t> m_rights{exdp::PERM_CONTROL | exdp::PERM_CLIPBOARD};
+    std::atomic<bool> m_accessWaiting{false};
+    std::atomic<bool> m_accessRefused{false};
+    std::atomic<bool> m_removedByMac{false};
+    bool m_goodbyeOnly = false;                 // set before connect()
+    std::atomic<Goodbye> m_goodbye{Goodbye::Pending};
+    std::chrono::steady_clock::time_point m_goodbyeAcceptedAt{};   // network thread
+    void handlePermissions(const std::vector<uint8_t>& payload);
+    void handleAccess(const std::vector<uint8_t>& payload);
+    void handleForgotten();
+    void finishGoodbye(Goodbye result);
 
     // Set (under m_sendMutex) when PAIR_ACCEPT verified; read lock-free by the
     // UDP thread via std::atomic_load

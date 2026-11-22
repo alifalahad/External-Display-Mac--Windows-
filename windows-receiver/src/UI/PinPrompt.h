@@ -24,3 +24,8 @@ bool PromptForPIN(HWND owner, const std::string& macName, std::string& outPIN,
 /// be "" (the computer's name again).
 bool PromptForPcName(HWND owner, const std::string& current, const std::string& computerName,
                      std::string& outName);
+
+/// "Type the Mac's address" (DEVICES.md D7): `initial` in the box, `problem`
+/// (why the last try was not accepted, may be empty) shown first. True with
+/// outText (UTF-8, unchecked) when the user clicked Connect.
+bool PromptForMacAddress(HWND owner, const std::string& initial, const std::string& problem, std::string& outText);

@@ -54,6 +54,10 @@ public:
     /// record without an ID becomes this Mac's when its key worked for it
     void confirmPaired(const std::string& recordId, const std::string& macId, const std::string& name,
                        const std::string& serviceName);
+    /// D7: it answered at `address` and proved who it is (the record that
+    /// list shows for macId / serviceName): that address is tried first next time
+    void rememberAddress(const std::string& macId, const std::string& serviceName, const std::string& address,
+                         uint16_t port);
     /// The user said "pair again" for this Mac: a fresh device ID for it, used
     /// until that pairing succeeds (or the session ends: cancelPairAgain)
     void beginPairAgain(const std::string& macId);

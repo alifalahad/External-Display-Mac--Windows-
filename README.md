@@ -68,6 +68,8 @@ Both machines must be on the same network, and not a guest Wi-Fi.
 2. Run **ExternalDisplayReceiver.exe**.
    - If Windows says "Windows protected your PC", click **More info** → **Run anyway**.
    - When the firewall asks, allow it on **Private networks**.
+   - The PC finds the Mac by itself. On networks that block that (guest Wi-Fi, offices), press
+     **A** and type the address the Mac app shows under "If the PC cannot find this Mac".
 
 Then pair the two machines (below). Step by step, and what to do when something does not work:
 [docs/INSTALL.md](docs/INSTALL.md).
@@ -103,6 +105,12 @@ by itself after 3 seconds unless you press a key. **F6** comes back to the list 
 From then on they connect without asking. The PC remembers every Mac it paired with: switching
 with F6 needs no code. The list says "paired" or "new", and **Delete** forgets a paired Mac.
 
+**What each PC may do.** In the Mac app, **Paired PCs…** lists every PC with its own settings:
+mouse and keyboard (off: it only watches), clipboard, connect on its own or ask you each time,
+ask before it takes the display. **Forget…** disconnects it at once. When a PC connects, the Mac
+tells you which one and what it may do. On the PC, **F8** lists the paired Macs; forgetting one
+tells that Mac too.
+
 **Another PC.** Click **Pair a new PC…** in the Mac app first: a new PC may pair for 2 minutes
 after that click (the first PC does not need it). At any other time a stranger's PC gets no
 pairing request on your Mac, only a quiet line saying it tried.
@@ -131,7 +139,7 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire format, messages, handshake, encryption |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, pairing, encryption, limitations |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | What is measured, benchmarks, results |
-| [DEVICES.md](DEVICES.md) | Next: several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9 (D1–D5 done; next `Start D6`) |
+| [DEVICES.md](DEVICES.md) | Next: several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9 (D1–D8 done; next `Start D9`) |
 | [ROADMAP.md](ROADMAP.md) | After that: steps R1–R23, to give one at a time (`Start R1`) |
 | [docs/SMOOTHNESS.md](docs/SMOOTHNESS.md) | Roadmap to lower latency: the steps, their status, how each is checked |
 | [docs/INSTALL.md](docs/INSTALL.md) | Install and first start for people who only use the app (the .dmg and the .zip) |

@@ -9,7 +9,8 @@ import SwiftUI
 import ScreenCaptureKit
 
 struct ContentView: View {
-    @StateObject private var engine = ScreenCaptureEngine()
+    @ObservedObject var engine: ScreenCaptureEngine         // owned by the app (D6: two windows)
+    @Environment(\.openWindow) private var openWindow
     @AppStorage("diagnosticsLogging") private var diagnosticsLogging = false
 
     // Virtual display resolution presets
@@ -66,6 +67,11 @@ struct ContentView: View {
         .frame(minWidth: 800, minHeight: 600)
         .task {
             await engine.refreshDisplays()
+        }
+        .onAppear {
+            // D8: a second start of the app shows this window, also after it was closed
+            let open = openWindow
+            SingleInstance.openMainWindow = { open(id: ExternalDisplayApp.mainWindowId) }
         }
     }
 
@@ -176,24 +182,15 @@ struct ContentView: View {
                   : "Let a new PC pair: open for 2 minutes, or until one PC is paired")
 
             Menu {
+                Button("Paired PCs…") { openWindow(id: PairedPCsView.windowId) }
                 Button("Pair a new PC…") { engine.sender.openPairing() }
-                Divider()
-                if engine.pairingManager.pairedDevices.isEmpty {
-                    Text("No paired PCs yet")
-                } else {
-                    ForEach(engine.pairingManager.pairedDevices) { device in
-                        Button("Forget “\(device.label)”") {
-                            engine.pairingManager.unpair(deviceId: device.id)
-                        }
-                    }
-                }
             } label: {
                 Label("Paired PCs (\(engine.pairingManager.pairedDevices.count))", systemImage: "lock.laptopcomputer")
                     .font(.caption)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .help("Receivers that may connect without a new pairing")
+            .help("Receivers that may connect without a new pairing, and what each may do")
 
             Menu {
                 Toggle("Diagnostics logging (more detail)", isOn: $diagnosticsLogging)
@@ -498,6 +495,12 @@ struct ContentView: View {
                         .font(.caption)
 
                     statItem("Net", senderState.displayText)
+                    if activeIsViewOnly {   // D6
+                        Text("view only")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .help("This PC may not use the mouse and keyboard (Paired PCs)")
+                    }
 
                     if senderState.isStreaming {
                         let ns = engine.networkStats
@@ -510,6 +513,34 @@ struct ContentView: View {
 
                     Spacer()
                 }
+            }
+
+            // Row 3a: what a PC can type when discovery is blocked (DEVICES.md D7)
+            if engine.isCapturing {
+                HStack(spacing: 8) {
+                    Image(systemName: "network")
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                    Text(verbatim: "If the PC cannot find this Mac, press A on the PC and type: "
+                         + LocalAddresses.whatToType(port: engine.sender.listeningPort))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                    Spacer()
+                }
+            }
+
+            // Row 3a′: the usual port is held by another program (DEVICES.md D8)
+            if let note = engine.sender.portNote {
+                statusLine(icon: "exclamationmark.triangle", tint: .orange, text: note) { EmptyView() }
+            }
+
+            // Row 3a″: the PC that showed the display lost its connection (D8)
+            if let kept = engine.sender.displayKeptFor {
+                statusLine(icon: "arrow.triangle.2.circlepath", tint: .secondary,
+                           text: "‘\(kept)’ lost its connection. The display is kept for it for up to "
+                                 + "\(Int(ConnectionPolicy.keepForSeconds)) s, so that it comes back there.") { EmptyView() }
             }
 
             // Row 3b: this process
@@ -543,6 +574,24 @@ struct ContentView: View {
 
             // Row 4b: pairing open, closed after failures, or an unknown PC (DEVICES.md D5)
             pairingStatusRow
+
+            // Row 4c: may this PC connect / take the display; who connected (DEVICES.md D6)
+            if let question = engine.sender.question {
+                questionRow(question)
+            }
+            if let notice = engine.sender.deviceNotice {
+                statusLine(icon: "person.crop.circle.badge.checkmark", tint: .secondary,
+                           text: notice.text + " " + notice.at.formatted(date: .omitted, time: .shortened)) {
+                    Button("Paired PCs…") { openWindow(id: PairedPCsView.windowId) }
+                    Button {
+                        engine.sender.dismissDeviceNotice()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Hide this line")
+                }
+            }
 
             // Row 5: the display moved to another PC (DEVICES.md D4)
             if let handoff = engine.sender.handoff {
@@ -587,6 +636,48 @@ struct ContentView: View {
                 Button("Pair a new PC…") { engine.sender.openPairing() }
             }
         }
+    }
+
+    /// The PC that shows the display may only watch (D6)
+    private var activeIsViewOnly: Bool {
+        guard let id = engine.sender.connectedDevices.first(where: { $0.value.showsDisplay })?.key,
+              let device = engine.pairingManager.pairedDevices.first(where: { $0.id == id }) else { return false }
+        return !device.permissions.control
+    }
+
+    /// A PC that must be allowed first (D6): to connect, or to take the display
+    private func questionRow(_ question: DeviceQuestion) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "questionmark.diamond.fill")
+                .font(.title2)
+                .foregroundStyle(.orange)
+            switch question.kind {
+            case .connect:
+                Text(verbatim: "‘\(question.name)’ (\(question.address)) wants to connect.")
+                    .font(.callout)
+                Spacer()
+                Button("Not now") { engine.sender.answerConnection(peerId: question.peerId, allow: false) }
+                Button("Allow") { engine.sender.answerConnection(peerId: question.peerId, allow: true) }
+                    .buttonStyle(.borderedProminent)
+            case .takeDisplay(let from):
+                Text(verbatim: "‘\(question.name)’ wants to show this Mac's display"
+                               + (from.isEmpty ? "." : " (now on ‘\(from)’)."))
+                    .font(.callout)
+                Spacer()
+                Button(from.isEmpty ? "Not now" : "Keep it") {
+                    engine.sender.answerDisplay(peerId: question.peerId, allow: false)
+                }
+                Button("Move it") { engine.sender.answerDisplay(peerId: question.peerId, allow: true) }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.orange.opacity(0.08))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.orange.opacity(0.3), lineWidth: 1))
+        )
     }
 
     private func pairingOpenText(_ status: PairingStatus, now: Date) -> String {

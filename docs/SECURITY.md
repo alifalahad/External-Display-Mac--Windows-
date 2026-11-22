@@ -10,6 +10,7 @@ can read, inject, modify, replay and drop traffic, and can run their own copy of
 | Nobody else sees the screen | Every video packet is AES-256-GCM encrypted with per-session keys |
 | Nobody else injects mouse, keyboard or clipboard | Control messages are encrypted and authenticated; before authentication the Mac ignores everything except the handshake |
 | Only paired receivers connect | New receivers need the Mac user's approval and the verification code; paired receivers prove they hold the pairing key |
+| Trust per PC, not all or nothing (D6) | Each paired PC may or may not use the mouse and keyboard and the clipboard; it may connect on its own or need an *Allow*; it may take the display or need a *Move it*. The Mac enforces this and drops (and counts) what a PC may not send. Forgetting a PC disconnects it at once, and a new connection is announced |
 | No pairing requests from strangers (D5) | An unknown device gets a request only while the Mac user opened pairing ("Pair a new PC…", 2 minutes, or until the first PC pairs on a fresh Mac). Outside that, "pairing closed" and a quiet line on the Mac, no dialog. Five failed attempts close pairing |
 | A receiver connects only to the right Mac | The Mac proves the same keys back (PAIR_ACCEPT carries an HMAC) |
 | A connected PC cannot be pushed out (D4) | A new connection must prove who it is before it can affect the PC that shows the display. Another paired PC then waits until its user asks; an unknown device never gets past the handshake. Unproven connections are few, short-lived, and an address that keeps failing waits |
@@ -109,6 +110,48 @@ code. Five failed attempts (wrong codes, *Not my PC*, attempts that stop halfway
 someone trying codes gets five tries per click, each 1 in a million. A successful pairing closes it
 too. The request shows the PC's name and address, the code large, what to do, and *Not my PC*.
 
+**What each PC may do (DEVICES.md D6).** Before D6 a paired PC could do everything: move the
+Mac's mouse, type, read and write its clipboard, take the display, connect whenever it liked; and
+forgetting it took effect only when it next connected. Now each pairing carries its own
+permissions, kept with the key on the Mac. The Mac enforces them itself: input and clipboard
+from a PC that may not send them are dropped and counted, whatever that PC claims, and no
+clipboard is sent to it. A PC that should be asked about is held after its proof, with nothing
+allowed, until the Mac's user clicks *Allow*. Forgetting a PC disconnects it at once; a PC of D6
+is told inside its proven session and forgets that Mac too, so the next attempt is a new pairing
+(closed unless *Pair a new PC…* was clicked). Every new connection shows a line, and a macOS
+notification when the app runs as an app, naming the PC and what it may do: a connection the
+user did not start gets noticed. A PC that forgets a Mac tells it (a goodbye connection), and the
+Mac removes that pairing only after the PC proved its key.
+
+**Addresses (DEVICES.md D7).** A typed or remembered address is only a place to try. Whatever
+answers there must prove it is the paired Mac (its ID and key, in the handshake), so an address
+that now belongs to another device gets nothing but a failed handshake. The PC remembers an
+address only after the Mac proved itself; addresses from discovery answers, which anyone can
+send, are tried but never stored.
+
+**Several devices (DEVICES.md D8).** What a device on the same network can do, before and after:
+- *An old address that is another Mac's now.* Before, a PC trying a remembered address showed
+  that Mac a pairing request or a quiet line, and a PC paired with both Macs connected to the
+  wrong one and showed it. Now the PC names the Mac it wants in HELLO; a Mac of D8 that is not it
+  says "not this Mac" and shows nothing, and the PC also refuses a Mac whose ID in KEY_EXCHANGE
+  is not the one it wants. The name it sends is the Mac's ID, which the Mac announces anyway. A
+  device that lies "not this Mac" only makes the PC skip that address, which it could achieve by
+  not answering.
+- *The display kept for a PC that lost its connection.* For 30 s only the PC that showed it can
+  take it back, and only by proving its key, as any paired PC; an unknown device cannot use it.
+  A waiting paired PC can still take it with Enter. It ends early when the Mac's user forgets
+  that PC, and a PC that says DISCONNECT keeps nothing.
+- *A program that holds the Mac's port.* Before, two programs could share TCP 9876 (both with
+  SO_REUSEPORT) and connections went to either; the Mac retried silently when it could not
+  listen at all. Now it listens on the next free port, announces that one, and names the program
+  holding the usual one (this user's programs; another user's shows as "another program"). A
+  program on the old port cannot pass for the Mac: whatever answers must prove the Mac's ID and
+  key. On the PC the video port is exclusive: before, another program could bind UDP 9877 too
+  (SO_REUSEADDR) and receive part of the video. It still could not decrypt it.
+- *The app started twice.* A second copy of the same app on one machine (the same data folder on
+  the Mac, the same Windows session on the PC) shows the first one's window and ends before it
+  writes anything. The lock is local; nothing on the network changes.
+
 D5 narrows *when* a request can appear; the code and the *Pair* click stay as they were ("Why
 both the code and an approval click", above). Whoever gets a request can compute that request's
 code, so only the click says it is the user's PC.
@@ -143,6 +186,14 @@ every receiver pairs again once.
   display only after Enter; the Mac's Move back and A's Enter bring it back; A reconnects after
   both kinds of drop within a second. The limits themselves are unit-tested
   (`ConnectionPolicyTests.swift`).
+- **What each PC may do (D6).** The loopback test makes a streaming PC view only and has it send
+  clicks, keys and clipboard text anyway, as an older or hostile PC would: the Mac drops and
+  counts every one, and nothing arrives until it is allowed again. "Ask each time": the PC waits,
+  authenticated; *Not now* leaves it waiting for its user; *Allow* lets it in. "Ask before it
+  takes the display": kept, then moved. Forgetting a PC on the Mac disconnects it within a second,
+  and it forgets the Mac too; a PC that forgets the Mac makes the Mac remove it. After both apps
+  restart, both lists are as they were left (`DeviceRightsTests.swift` checks the storage and its
+  update from the file of D5).
 - **Pairing only when you ask for it (D5).** On a fresh Mac the first PC pairs without a click.
   Then an unknown PC gets no request (the Mac writes no code), waits for Enter without trying
   again, and is closed out again on an early Enter; after *Pair a new PC…* it pairs. Two unknown
@@ -158,7 +209,15 @@ every receiver pairs again once.
   one without a code).
 - **Identity vectors.** The extended HELLO and KEY_EXCHANGE bytes, their transcript hash, code
   and keys are computed three times: by an independent script, by the Mac
-  (`IdentityTests.swift`) and by Windows (`SecureChannelTests.cpp`, `IdentityTests.cpp`).
+  (`IdentityTests.swift`) and by Windows (`SecureChannelTests.cpp`, `IdentityTests.cpp`). The
+  wanted-Mac record of D8 too.
+- **Several devices (D8).** The loopback test runs two Macs and two PCs at once. A PC looking for
+  Mac 1 at Mac 2's address (one paired with both, one paired with neither, while pairing is open
+  there) uses nothing there, and Mac 2 shows nothing: no request, no line. Both PCs vanishing at
+  once and the Mac sleeping with two PCs waiting leave the display with the PC that had it; it
+  is kept only for its time; a PC whose user quits keeps nothing. With the Mac's TCP port and the
+  PC's UDP port held by other programs, pairing and streaming work on others, and a second
+  receiver never shares the first one's port (`SystemTests.cpp`, `SeveralDevicesTests.swift`).
 
 ## Limitations (known, accepted for now)
 

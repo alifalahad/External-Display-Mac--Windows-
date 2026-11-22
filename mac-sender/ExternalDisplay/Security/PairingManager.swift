@@ -10,6 +10,11 @@
 //   3. The user clicks "Pair" here. Only now is the receiver trusted.
 // The pairing key is derived on both sides — it never crosses the network.
 //
+// Per PC (DEVICES.md D6): a name chosen on the Mac, the last connection, and
+// what it may do (DevicePermissions). Pairings from before D6 load with
+// today's behaviour: mouse, keyboard and clipboard allowed, it connects on its
+// own. An older app reading the file ignores the new fields.
+//
 // Storage: ~/Library/Application Support/ExternalDisplay/pairings-v2.json,
 // owner-only (0600). The Keychain would be the choice for a signed release
 // build; ad-hoc signed development builds get a Keychain prompt after every
@@ -19,6 +24,41 @@
 
 import Foundation
 
+/// What a paired PC may do (DEVICES.md D6). The defaults are the behaviour
+/// before D6, also for pairings stored then.
+struct DevicePermissions: Codable, Equatable {
+    var control = true                 // its mouse and keyboard reach the Mac; off: view only
+    var clipboard = true               // clipboard text, both ways
+    var connectsOnItsOwn = true        // off: the Mac asks each time it connects
+    var askBeforeTakingDisplay = false // the Mac asks before the display moves to it (D4)
+
+    init(control: Bool = true, clipboard: Bool = true, connectsOnItsOwn: Bool = true,
+         askBeforeTakingDisplay: Bool = false) {
+        self.control = control
+        self.clipboard = clipboard
+        self.connectsOnItsOwn = connectsOnItsOwn
+        self.askBeforeTakingDisplay = askBeforeTakingDisplay
+    }
+
+    /// A key a later version adds is missing in this one's file: its default
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = DevicePermissions()
+        control = try c.decodeIfPresent(Bool.self, forKey: .control) ?? defaults.control
+        clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? defaults.clipboard
+        connectsOnItsOwn = try c.decodeIfPresent(Bool.self, forKey: .connectsOnItsOwn) ?? defaults.connectsOnItsOwn
+        askBeforeTakingDisplay = try c.decodeIfPresent(Bool.self, forKey: .askBeforeTakingDisplay)
+            ?? defaults.askBeforeTakingDisplay
+    }
+
+    /// "mouse and keyboard, clipboard" / "view only" — for notices and the log
+    var summary: String {
+        var parts: [String] = [control ? "mouse and keyboard" : "view only"]
+        if clipboard { parts.append("clipboard") }
+        return parts.joined(separator: ", ")
+    }
+}
+
 /// A pairing waiting for the user (UI state)
 struct PairingRequest: Equatable {
     let deviceId: String
@@ -26,6 +66,7 @@ struct PairingRequest: Equatable {
     let deviceAddress: String        // where the request comes from (DEVICES.md D2)
     let verificationCode: String     // shown to the user only, never logged
     var windowsConfirmed: Bool       // Windows entered the right code
+    var nameTaken = false            // D8: a paired PC already has this name
 }
 
 final class PairingManager: ObservableObject {
@@ -40,10 +81,24 @@ final class PairingManager: ObservableObject {
 
     struct PairedDeviceInfo: Identifiable, Equatable {
         let id: String
-        let name: String
+        let name: String                     // shown: the name chosen on the Mac, else the PC's own
+        let pcName: String                   // what the PC calls itself
         let pairedAt: Date
+        var lastConnected: Date?
+        var permissions: DevicePermissions
         /// The name, with a short tag from the ID when two PCs share it
         var label: String = ""
+
+        init(id: String, name: String, pairedAt: Date, pcName: String? = nil, lastConnected: Date? = nil,
+             permissions: DevicePermissions = DevicePermissions(), label: String = "") {
+            self.id = id
+            self.name = name
+            self.pcName = pcName ?? name
+            self.pairedAt = pairedAt
+            self.lastConnected = lastConnected
+            self.permissions = permissions
+            self.label = label
+        }
     }
 
     /// Called on the main thread when the user approves or rejects `request`
@@ -52,9 +107,35 @@ final class PairingManager: ObservableObject {
     // ── Storage ─────────────────────────────────────────────────────────────
 
     private struct StoredDevice: Codable {
-        let name: String
-        let pairingKey: Data     // 32 bytes, derived during pairing
+        var name: String                     // what the PC calls itself (kept up to date)
+        let pairingKey: Data                 // 32 bytes, derived during pairing
         let pairedAt: Date
+        var localName: String?               // D6: chosen on the Mac
+        var lastConnected: Date?             // D6
+        var permissions = DevicePermissions()   // D6
+
+        init(name: String, pairingKey: Data, pairedAt: Date, localName: String? = nil,
+             lastConnected: Date? = nil, permissions: DevicePermissions = DevicePermissions()) {
+            self.name = name
+            self.pairingKey = pairingKey
+            self.pairedAt = pairedAt
+            self.localName = localName
+            self.lastConnected = lastConnected
+            self.permissions = permissions
+        }
+
+        /// Pairings stored before D6 have only name, key and date
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = try c.decode(String.self, forKey: .name)
+            pairingKey = try c.decode(Data.self, forKey: .pairingKey)
+            pairedAt = try c.decode(Date.self, forKey: .pairedAt)
+            localName = try c.decodeIfPresent(String.self, forKey: .localName)
+            lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
+            permissions = try c.decodeIfPresent(DevicePermissions.self, forKey: .permissions) ?? DevicePermissions()
+        }
+
+        var shownName: String { localName ?? name }
     }
 
     private var devices: [String: StoredDevice] = [:]   // keyed by device ID
@@ -85,11 +166,40 @@ final class PairingManager: ObservableObject {
         return devices.count
     }
 
+    /// What this paired PC may do (D6); nil when it is not paired
+    func permissions(for deviceId: String) -> DevicePermissions? {
+        lock.lock()
+        defer { lock.unlock() }
+        return devices[deviceId]?.permissions
+    }
+
+    /// The name the Mac shows for it: chosen on the Mac, else its own
+    func shownName(for deviceId: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return devices[deviceId]?.shownName
+    }
+
+    /// D8: the name the Mac shows for a PC, with the tag of the Paired PCs list
+    /// when another paired PC has the same name ("Office PC · 3f2a"); a PC that
+    /// is not paired yet keeps its own name, tagged when a paired PC has it.
+    /// At most 63 bytes: it also goes to other PCs (DISPLAY_STATE).
+    func label(for deviceId: String, name: String) -> String {
+        lock.lock()
+        let shown = devices[deviceId]?.shownName ?? name
+        let clash = devices.contains { $0.key != deviceId && $0.value.shownName.lowercased() == shown.lowercased() }
+        lock.unlock()
+        return Self.tagged(shown, deviceId: deviceId, clash: clash)
+    }
+
     // ── Pairing requests (network queue → main) ─────────────────────────────
 
     func beginRequest(deviceId: String, deviceName: String, address: String, verificationCode: String) {
+        lock.lock()
+        let taken = devices.contains { $0.key != deviceId && $0.value.shownName.lowercased() == deviceName.lowercased() }
+        lock.unlock()
         let request = PairingRequest(deviceId: deviceId, deviceName: deviceName, deviceAddress: address,
-                                     verificationCode: verificationCode, windowsConfirmed: false)
+                                     verificationCode: verificationCode, windowsConfirmed: false, nameTaken: taken)
         DispatchQueue.main.async { [weak self] in self?.request = request }
         Log.info(.pairing, "Pairing request from '\(deviceName)' at \(address) — waiting for the code on Windows")
     }
@@ -125,7 +235,11 @@ final class PairingManager: ObservableObject {
 
     func savePairing(deviceId: String, deviceName: String, pairingKey: Data) {
         lock.lock()
-        devices[deviceId] = StoredDevice(name: deviceName, pairingKey: pairingKey, pairedAt: Date())
+        // Paired again under the same device ID: its name and permissions stay
+        let before = devices[deviceId]
+        devices[deviceId] = StoredDevice(name: deviceName, pairingKey: pairingKey, pairedAt: Date(),
+                                         localName: before?.localName, lastConnected: Date(),
+                                         permissions: before?.permissions ?? DevicePermissions())
         lock.unlock()
         save()
         Log.info(.pairing, "Paired with '\(deviceName)'")
@@ -138,10 +252,58 @@ final class PairingManager: ObservableObject {
             lock.unlock()
             return
         }
-        devices[deviceId] = StoredDevice(name: name, pairingKey: stored.pairingKey, pairedAt: stored.pairedAt)
+        var renamed = stored
+        renamed.name = name
+        devices[deviceId] = renamed
         lock.unlock()
         save()
-        Log.info(.pairing, "'\(stored.name)' is now called '\(name)'")
+        Log.info(.pairing, "'\(stored.name)' now calls itself '\(name)'")
+    }
+
+    // ── What each PC may do (DEVICES.md D6) ─────────────────────────────────
+
+    /// Any thread; saved at once
+    func setPermissions(_ permissions: DevicePermissions, for deviceId: String) {
+        lock.lock()
+        guard var stored = devices[deviceId], stored.permissions != permissions else {
+            lock.unlock()
+            return
+        }
+        stored.permissions = permissions
+        devices[deviceId] = stored
+        lock.unlock()
+        save()
+        Log.info(.pairing, "'\(stored.shownName)' may now use: \(permissions.summary)"
+                 + (permissions.connectsOnItsOwn ? "" : "; asked each time it connects")
+                 + (permissions.askBeforeTakingDisplay ? "; asked before it takes the display" : ""))
+    }
+
+    /// The name the Mac shows for this PC. Empty: the PC's own name again.
+    func rename(deviceId: String, to name: String) {
+        let chosen = DeviceName.sanitized(name)
+        lock.lock()
+        guard var stored = devices[deviceId] else {
+            lock.unlock()
+            return
+        }
+        stored.localName = chosen.isEmpty || chosen == stored.name ? nil : chosen
+        devices[deviceId] = stored
+        lock.unlock()
+        save()
+        Log.info(.pairing, "'\(stored.name)' is shown as '\(stored.shownName)'")
+    }
+
+    /// It connected (authenticated and allowed) just now
+    func markConnected(deviceId: String) {
+        lock.lock()
+        guard var stored = devices[deviceId] else {
+            lock.unlock()
+            return
+        }
+        stored.lastConnected = Date()
+        devices[deviceId] = stored
+        lock.unlock()
+        save()
     }
 
     /// Forget a receiver: it must pair again
@@ -151,7 +313,7 @@ final class PairingManager: ObservableObject {
         lock.unlock()
         if let removed {
             save()
-            Log.info(.pairing, "Forgot '\(removed.name)'")
+            Log.info(.pairing, "Forgot '\(removed.shownName)'")
         }
     }
 
@@ -191,8 +353,10 @@ final class PairingManager: ObservableObject {
 
     private func publishDeviceList() {
         lock.lock()
-        let list = Self.labelled(devices.map { PairedDeviceInfo(id: $0.key, name: $0.value.name, pairedAt: $0.value.pairedAt) })
-            .sorted { $0.pairedAt > $1.pairedAt }
+        let list = Self.labelled(devices.map {
+            PairedDeviceInfo(id: $0.key, name: $0.value.shownName, pairedAt: $0.value.pairedAt, pcName: $0.value.name,
+                             lastConnected: $0.value.lastConnected, permissions: $0.value.permissions)
+        }).sorted { $0.pairedAt > $1.pairedAt }
         lock.unlock()
         DispatchQueue.main.async { [weak self] in self?.pairedDevices = list }
     }
@@ -204,11 +368,17 @@ final class PairingManager: ObservableObject {
         for device in list { count[device.name.lowercased(), default: 0] += 1 }
         return list.map { device in
             var labelled = device
-            let tag = String(device.id.filter { $0.isHexDigit }.prefix(4)).lowercased()
-            labelled.label = count[device.name.lowercased(), default: 0] > 1 && !tag.isEmpty
-                ? "\(device.name) · \(tag)" : device.name
+            labelled.label = tagged(device.name, deviceId: device.id, clash: count[device.name.lowercased(), default: 0] > 1)
             return labelled
         }
+    }
+
+    /// "Office PC · 3f2a": the start of the device ID, when the name is not enough
+    static func tagged(_ name: String, deviceId: String, clash: Bool) -> String {
+        let tag = String(deviceId.filter { $0.isHexDigit }.prefix(4)).lowercased()
+        guard clash, !tag.isEmpty else { return name }
+        let suffix = " · \(tag)"
+        return DeviceName.sanitized(name, maxBytes: HandshakeExtension.maxNameBytes - suffix.utf8.count) + suffix
     }
 
     private func removeLegacyPairings() {

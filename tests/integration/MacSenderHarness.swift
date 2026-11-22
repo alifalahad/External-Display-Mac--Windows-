@@ -20,7 +20,22 @@
 // that file to "click Pair a new PC…" (the harness opens pairing and removes
 // it). EXDP_PAIRING_OPEN_AFTER=<s> clicks it after that many seconds.
 // EXDP_NOT_MY_PC=<name> clicks "Not my PC" 1.5 s after that PC's request
-// appears (its code is written first).
+// appears (its code is written first). D6, what each PC may do: the paired
+// list is printed at the start; EXDP_ASK_GRACE=<s> shortens the time in which
+// a reconnect is not asked again; the test acts as the Mac's user through
+// EXDP_MAC_COMMAND_FILE (one line, removed once done):
+//   rights <name>|control=0|clipboard=1|own=1|askDisplay=0   the Paired PCs toggles
+//   rename <name>|<new name>      forget <name>
+//   allow | notnow                the question "may it connect?"
+//   movedisplay | keepdisplay     the question "may it take the display?"
+//   report                        writes EXDP_MAC_REPORT_FILE: input and
+//                                 clipboard delivered/dropped, the paired list
+// D8, several devices: EXDP_PORT_FILE gets the port the Mac really listens on
+// (another one when a program holds the usual one); EXDP_KEEP_SECONDS shortens
+// the time the display is kept for a PC that lost its connection; commands:
+//   sleep <seconds>               the Mac sleeps: every connection fails, nothing listens
+// and the report adds: labels (the Paired PCs list), otherMacLookups, requests
+// (pairing requests shown), unknownAttempts, kept (who the display is kept for)
 //
 //   harness <seconds> <code-file> <pairing-dir>
 // =============================================================================
@@ -86,6 +101,102 @@ if let after = Double(environment["EXDP_PAIRING_OPEN_AFTER"] ?? "") {
 }
 let notMyPc = environment["EXDP_NOT_MY_PC"]
 
+// D6: what each PC may do, as the Paired PCs window would change it
+if let grace = Double(environment["EXDP_ASK_GRACE"] ?? "") { sender.askGraceSeconds = grace }
+if let keep = Double(environment["EXDP_KEEP_SECONDS"] ?? "") { sender.keepForSeconds = keep }   // D8
+var requestsSeen = 0, unknownAttempts = 0                       // main queue (D8)
+func pairedListText() -> String {
+    pairing.pairedDevices.map { device in
+        let p = device.permissions
+        return "\(device.name)|pc=\(device.pcName)|control=\(p.control ? 1 : 0)|clipboard=\(p.clipboard ? 1 : 0)"
+            + "|own=\(p.connectsOnItsOwn ? 1 : 0)|askDisplay=\(p.askBeforeTakingDisplay ? 1 : 0)"
+            + "|lastConnected=\(device.lastConnected == nil ? "no" : "yes")"
+    }.sorted().joined(separator: ";")
+}
+DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {   // the list is published on the main queue
+    print("[Harness] paired: \(pairedListText())")
+}
+var inputDelivered = 0, clipboardDelivered = 0                  // main queue
+sender.onInputEvent = { _ in DispatchQueue.main.async { inputDelivered += 1 } }
+sender.onClipboardData = { _ in DispatchQueue.main.async { clipboardDelivered += 1 } }
+func deviceId(named name: String) -> String? {
+    pairing.pairedDevices.first(where: { $0.name == name || $0.pcName == name })?.id
+}
+func runCommand(_ line: String) {
+    let parts = line.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 1).map(String.init)
+    guard let verb = parts.first else { return }
+    let fields = parts.count > 1 ? parts[1].split(separator: "|").map(String.init) : []
+    print("[Harness] command: \(line.trimmingCharacters(in: .whitespacesAndNewlines))")
+    switch verb {
+    case "rights":
+        guard let name = fields.first, let id = deviceId(named: name) else { return print("[Harness]   no such PC") }
+        var p = pairing.permissions(for: id) ?? DevicePermissions()
+        for field in fields.dropFirst() {
+            let kv = field.split(separator: "=").map(String.init)
+            guard kv.count == 2 else { continue }
+            let on = kv[1] == "1"
+            switch kv[0] {
+            case "control": p.control = on
+            case "clipboard": p.clipboard = on
+            case "own": p.connectsOnItsOwn = on
+            case "askDisplay": p.askBeforeTakingDisplay = on
+            default: break
+            }
+        }
+        pairing.setPermissions(p, for: id)
+        sender.permissionsChanged(deviceId: id)
+    case "rename":
+        guard fields.count == 2, let id = deviceId(named: fields[0]) else { return print("[Harness]   no such PC") }
+        pairing.rename(deviceId: id, to: fields[1])
+    case "forget":
+        guard let name = fields.first, let id = deviceId(named: name) else { return print("[Harness]   no such PC") }
+        pairing.unpair(deviceId: id)
+        sender.forget(deviceId: id)
+    case "allow", "notnow":
+        guard let question = sender.question, question.kind == .connect else { return print("[Harness]   no question") }
+        sender.answerConnection(peerId: question.peerId, allow: verb == "allow")
+    case "movedisplay", "keepdisplay":
+        guard let question = sender.question, question.kind != .connect else { return print("[Harness]   no question") }
+        sender.answerDisplay(peerId: question.peerId, allow: verb == "movedisplay")
+    case "sleep":   // D8
+        let seconds = Double(fields.first ?? "") ?? Double(parts.count > 1 ? parts[1] : "") ?? 3
+        sender.simulateSleep(seconds: seconds)
+    case "report":
+        let ns = sender.statsSnapshot()
+        let report = "inputDelivered=\(inputDelivered)\ninputDropped=\(ns.inputDropped)\n"
+            + "clipboardDelivered=\(clipboardDelivered)\nclipboardDropped=\(ns.clipboardDropped)\n"
+            + "question=\(sender.question.map { "\($0.name)" } ?? "")\npaired=\(pairedListText())\n"
+            + "notice=\(sender.deviceNotice?.text ?? "")\n"
+            + "labels=\(pairing.pairedDevices.map(\.label).sorted().joined(separator: ";"))\n"   // D8
+            + "otherMacLookups=\(ns.otherMacLookups)\nrequests=\(requestsSeen)\nunknownAttempts=\(unknownAttempts)\n"
+            + "kept=\(sender.displayKeptFor ?? "")\n"
+        if let file = environment["EXDP_MAC_REPORT_FILE"] {
+            try? report.write(toFile: file, atomically: true, encoding: .utf8)
+        }
+    default:
+        print("[Harness]   unknown command")
+    }
+}
+var commandWatcher: DispatchSourceTimer?
+if let file = environment["EXDP_MAC_COMMAND_FILE"] {
+    let watcher = DispatchSource.makeTimerSource(queue: .main)
+    watcher.schedule(deadline: .now(), repeating: .milliseconds(100))
+    watcher.setEventHandler {
+        guard let line = try? String(contentsOfFile: file, encoding: .utf8), !line.isEmpty else { return }
+        try? FileManager.default.removeItem(atPath: file)   // taken: no second run
+        runCommand(line)
+        // Done once the network queue has applied it, and the list is published
+        sender.probeNetworkQueue {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                let done = file + ".done"
+                try? "ok".write(toFile: done, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+    watcher.resume()
+    commandWatcher = watcher
+}
+
 var cancellables = Set<AnyCancellable>()
 pairing.$request.receive(on: DispatchQueue.main).sink { request in
     guard let request else { return }
@@ -94,7 +205,9 @@ pairing.$request.receive(on: DispatchQueue.main).sink { request in
         if rejectPairings { pairing.reject() } else { pairing.approve() }
     } else {
         try? request.verificationCode.write(toFile: codeFile, atomically: true, encoding: .utf8)
-        print("[Harness] Pairing request from \(request.deviceName); code written")
+        requestsSeen += 1
+        print("[Harness] Pairing request from \(request.deviceName); code written"
+              + (request.nameTaken ? " (a paired PC has this name)" : ""))
         if request.deviceName == notMyPc {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 guard pairing.request?.deviceId == request.deviceId else { return }
@@ -106,7 +219,29 @@ pairing.$request.receive(on: DispatchQueue.main).sink { request in
 }.store(in: &cancellables)
 sender.$state.receive(on: DispatchQueue.main).sink { st in
     print("[Harness] state: \(st.displayText)")
+    if case .listening(let port) = st, let file = environment["EXDP_PORT_FILE"] {   // D8
+        try? "\(port)".write(toFile: file, atomically: true, encoding: .utf8)
+    }
     if case .connected = st { governor.reset(); sender.startStreaming() }
+}.store(in: &cancellables)
+// D8: the line the Mac window shows when a program holds the usual port
+sender.$portNote.compactMap { $0 }.removeDuplicates().receive(on: DispatchQueue.main).sink { note in
+    print("[Harness] port: \(note)")
+}.store(in: &cancellables)
+sender.$displayKeptFor.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { kept in
+    print("[Harness] " + (kept.map { "the display is kept for '\($0)'" } ?? "nothing kept"))
+}.store(in: &cancellables)
+// D6: the questions the Mac's window would show
+sender.$question.receive(on: DispatchQueue.main).sink { question in
+    guard let question else { return }
+    switch question.kind {
+    case .connect: print("[Harness] question: '\(question.name)' wants to connect")
+    case .takeDisplay(let from): print("[Harness] question: '\(question.name)' wants the display (now on '\(from)')")
+    }
+}.store(in: &cancellables)
+sender.$deviceNotice.receive(on: DispatchQueue.main).sink { notice in
+    guard let notice else { return }
+    print("[Harness] notice: \(notice.text)")
 }.store(in: &cancellables)
 // D5: what the Mac's window would show about pairing
 sender.$pairingStatus.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { status in
@@ -115,6 +250,7 @@ sender.$pairingStatus.dropFirst().removeDuplicates().receive(on: DispatchQueue.m
 }.store(in: &cancellables)
 sender.$unknownAttempt.receive(on: DispatchQueue.main).sink { attempt in
     guard let attempt else { return }
+    unknownAttempts = attempt.count
     print("[Harness] quiet line: an unknown PC ('\(attempt.name)' at \(attempt.address)) tried to connect "
           + "(\(attempt.count) time\(attempt.count == 1 ? "" : "s")), no dialog")
 }.store(in: &cancellables)

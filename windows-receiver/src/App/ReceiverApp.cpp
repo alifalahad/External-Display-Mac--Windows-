@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "App/ReceiverApp.h"
+#include "App/NetworkInfo.h"
 #include "App/Dpi.h"
 #include "App/Log.h"
 #include "App/Utf8.h"
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <ctime>
 
 namespace {
@@ -111,7 +113,7 @@ ReceiverApp::~ReceiverApp() {
 
 void ReceiverApp::startChoosing(bool automatic) {
     finder_ = std::make_unique<MacFinder>();
-    chooser_ = std::make_unique<MacChooser>(rememberedMac_, automatic);
+    chooser_ = std::make_unique<MacChooser>(rememberedMac_, automatic, unanswered_);
     forgetPending_ = false;
     LOG_INFO("Discovery") << "Searching for Macs on the network"
                           << (rememberedMac_.serviceName.empty() ? std::string()
@@ -144,13 +146,17 @@ void ReceiverApp::handleListInput() {
             if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ && receiver_->pairAgainPending(question)) {
                 receiver_->pairAgain();
                 setNote("");
-            } else if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ && receiver_->pairingClosed()) {
-                receiver_->retryPairing();   // D5: after "Pair a new PC…" on the Mac
+            } else if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ &&
+                       (receiver_->pairingClosed() || receiver_->accessRefused() || receiver_->removedByMac())) {
+                receiver_->retryPairing();   // D5/D6: after "Pair a new PC…", "Not now" or being removed
                 setNote("");
             } else if (input.kind == Kind::Key && input.key == VK_RETURN && receiver_ &&
-                       elsewhereArmed(PipelineClock::NowUs())) {
+                       elsewhereArmed(PipelineClock::NowUs()) &&
+                       receiver_->displayElsewhere().where != StreamReceiver::DisplayWhere::Asking) {
                 // D4: the display shows on another PC; this user asks for it
                 if (receiver_->takeDisplay()) setNote("");
+            } else if (input.kind == Kind::Key && input.key == VK_F3 && receiver_ && !controlAllowed_.load()) {
+                showNotice(ViewOnlyNotice(macName_), PipelineClock::NowUs());   // D6: F3 has nothing to switch on
             }
             continue;   // otherwise a session: those were for the Mac
         }
@@ -159,11 +165,16 @@ void ReceiverApp::handleListInput() {
             if (input.kind == Kind::Key || input.kind == Kind::Click) {
                 forgetPending_ = false;
                 lastStatusUs_ = 0;
-                if (input.kind == Kind::Key && input.key == VK_RETURN && pairing_ &&
-                    pairing_->forget(forgetMac_.id, forgetMac_.name)) {
-                    setNote("Forgot " + MacDisplayName(forgetMac_) + ". Other Macs stay paired.");
-                }
+                if (input.kind == Kind::Key && input.key == VK_RETURN && pairing_) startForget(forgetMac_);
             }
+            continue;
+        }
+        if (showingPairedMacs_) {   // D6
+            handlePairedMacsInput(input);
+            continue;
+        }
+        if (input.kind == Kind::Key && input.key == 'A') {   // D7: type the Mac's address
+            addressRequested_ = true;
             continue;
         }
         switch (input.kind) {
@@ -200,10 +211,23 @@ int ReceiverApp::statusRowAt(int x, int y) const {
 }
 
 void ReceiverApp::updateFinding() {
+    // D6: F8 opens and closes the paired Macs (from the list only)
+    if (window_.TakePairedMacsRequest() && chooser_ && !forgetPending_ && !goodbye_) {
+        showingPairedMacs_ = !showingPairedMacs_;
+        pairedHighlight_ = 0;
+        chooser_->key(MacChooser::Key::Other);   // no Mac is chosen by itself behind it
+        lastStatusUs_ = 0;
+    }
     // Input first: a click means the rows as they were drawn
     handleListInput();
     if (!chooser_ || !finder_) return;
-    std::vector<FoundMac> found = finder_->found();
+    if (addressRequested_) {   // D7
+        addressRequested_ = false;
+        askForAddress();
+        if (!chooser_) return;   // connecting to the typed address
+    }
+    // D7: paired Macs discovery has not found (yet) are listed by their last addresses
+    std::vector<FoundMac> found = MergeRemembered(finder_->found(), rememberedMacs());
     for (FoundMac& mac : found) mac.paired = pairing_ && pairing_->isPaired(mac.id, mac.name);   // D3
     chooser_->update(found, PipelineClock::NowUs() / 1e6);
     FoundMac toForget;
@@ -214,16 +238,41 @@ void ReceiverApp::updateFinding() {
     }
     FoundMac chosen;
     if (!chooser_->takeChoice(chosen)) return;
+    const std::string label = chooser_->choiceLabel();
+    const bool byItself = chooser_->automatic();
 
-    LOG_INFO("Discovery") << "Chose " << MacDisplayName(chosen) << " at " << chosen.address
-                          << (chooser_->automatic() ? " (by itself)" : " (by the user)");
+    LOG_INFO("Discovery") << "Chose " << (label.empty() ? MacDisplayName(chosen) : label) << " at " << chosen.address
+                          << (chosen.remembered ? " (its last known address)" : "")
+                          << (byItself ? " (by itself)" : " (by the user)");
     chooser_.reset();
     finder_.reset();   // stop browsing
     settings_.lastMacName = chosen.name;
     settings_.lastMacId = chosen.id;   // a renamed Mac stays the one used last (D2)
     SaveSettings(ReceiverSettingsPath(), settings_);
     rememberedMac_ = LastUsedMac(chosen.name, chosen.id);
-    connectTo(chosen);
+    connectTo(chosen, label);
+    // D8: chosen by itself at an address from another time: if nobody answers
+    // there, the next paired Mac (checkFirstContact)
+    if (byItself && chosen.remembered) firstContactDeadlineUs_ = PipelineClock::NowUs() + kFirstContactUs;
+}
+
+void ReceiverApp::checkFirstContact(int64_t nowUs) {
+    if (!firstContactDeadlineUs_ || !receiver_) return;
+    if (receiver_->macReached()) {
+        firstContactDeadlineUs_ = 0;   // it is there
+        return;
+    }
+    const StreamReceiver::State state = receiver_->getState();
+    if (nowUs < firstContactDeadlineUs_ || state == StreamReceiver::State::Connected ||
+        state == StreamReceiver::State::Streaming) {
+        return;   // still trying, or a connection waits for its answer
+    }
+    const std::string name = macName_;
+    unanswered_.push_back(macId_.empty() ? macServiceName_ : macId_);
+    LOG_INFO("Discovery") << name << " did not answer at its last known address: looking for another paired Mac";
+    endSession();
+    startChoosing(true);
+    setNote(name + " did not answer at its last known address.");
 }
 
 void ReceiverApp::checkVerifiedMac() {
@@ -240,8 +289,8 @@ void ReceiverApp::checkVerifiedMac() {
                               << id.substr(0, 4) << "… — using the proven one";
     }
     macId_ = id;
-    if (!name.empty() && name != macName_) {
-        macName_ = name;
+    if (!name.empty() && name + macTag_ != macName_) {   // D8: the list's tag stays
+        macName_ = name + macTag_;
         lastStatusUs_ = 0;
     }
     if (!macServiceName_.empty() && settings_.lastMacName == macServiceName_ && settings_.lastMacId != id) {
@@ -249,6 +298,60 @@ void ReceiverApp::checkVerifiedMac() {
         SaveSettings(ReceiverSettingsPath(), settings_);
         rememberedMac_ = LastUsedMac(macServiceName_, id);
     }
+    if (macServiceName_.empty() && settings_.lastMacId != id) {
+        // D7: a typed address: this Mac is the one used last, known by its ID
+        // (its remembered address brings it back at the next start)
+        settings_.lastMacName.clear();
+        settings_.lastMacId = id;
+        SaveSettings(ReceiverSettingsPath(), settings_);
+        rememberedMac_ = LastUsedMac("", id);
+    }
+}
+
+// ── When the PC cannot find the Mac (DEVICES.md D7) ─────────────────────────
+
+std::vector<FoundMac> ReceiverApp::rememberedMacs() const {
+    std::vector<FoundMac> macs;
+    if (!pairing_) return macs;
+    const int64_t now = PipelineClock::NowUs();
+    if (localNetworksUs_ == 0 || now - localNetworksUs_ > 5'000'000) {   // the list asks ten times a second
+        localNetworks_ = LocalNetworks();
+        localNetworksUs_ = now;
+    }
+    for (const PairedMac& record : pairing_->pairedMacs()) {
+        if (record.addresses.empty()) continue;
+        FoundMac mac;
+        mac.name = record.serviceName;
+        mac.port = record.port;
+        mac.id = record.macId;
+        mac.displayName = record.name;
+        mac.paired = true;
+        mac.addresses = OrderByNetwork(record.addresses, localNetworks_);
+        macs.push_back(mac);
+    }
+    return macs;
+}
+
+void ReceiverApp::askForAddress() {
+    if (chooser_) chooser_->key(MacChooser::Key::Other);   // nothing is chosen by itself behind the dialog
+    std::string text = lastTypedAddress_, problem;
+    TypedAddress typed;
+    for (;;) {
+        if (!PromptForMacAddress(window_.GetHandle(), text, problem, text)) return;   // cancelled
+        if (ParseTypedAddress(text, typed, problem)) break;
+    }
+    lastTypedAddress_ = text;
+    LOG_INFO("Discovery") << "Connecting to the typed address " << typed.host
+                          << (typed.port ? ":" + std::to_string(typed.port) : std::string());
+    FoundMac mac;
+    mac.address = typed.host;          // a name (studio.local) is resolved when connecting
+    mac.addresses = { typed.host };
+    mac.port = typed.port;
+    mac.displayName = typed.host;      // until the Mac says who it is
+    chooser_.reset();
+    finder_.reset();
+    settings_.lastMacName.clear();     // known by its ID once it proved who it is
+    connectTo(mac);
 }
 
 void ReceiverApp::handleRenameRequest() {
@@ -291,6 +394,169 @@ bool ReceiverApp::elsewhereArmed(int64_t nowUs) {
         lastStatusUs_ = 0;   // another PC's name, or another state: the card follows at once
     }
     return where.where != StreamReceiver::DisplayWhere::Here && nowUs - elsewhereSinceUs_ >= kTakeArmUs;
+}
+
+// ── What this PC may do, and the paired Macs (DEVICES.md D6) ────────────────
+
+std::vector<PairedMacRow> ReceiverApp::pairedMacRows() const {
+    std::vector<PairedMacRow> rows;
+    if (!pairing_) return rows;
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    const std::vector<FoundMac> found = finder_ ? finder_->found() : std::vector<FoundMac>();
+    const std::vector<PairedMac> records = pairing_->pairedMacs();
+    for (const PairedMac& mac : records) {
+        const bool here = std::any_of(found.begin(), found.end(), [&](const FoundMac& f) {
+            return (!mac.macId.empty() && f.id == mac.macId) || (!mac.serviceName.empty() && f.name == mac.serviceName);
+        });
+        PairedMacRow row;
+        row.label = mac.name.empty() ? FriendlyMacName(mac.serviceName) : mac.name;
+        // D8: two paired Macs with one name: the start of their IDs, as in the list
+        const int sameName = static_cast<int>(std::count_if(records.begin(), records.end(), [&](const PairedMac& other) {
+            return (other.name.empty() ? FriendlyMacName(other.serviceName) : other.name) == row.label;
+        }));
+        if (sameName > 1 && !mac.macId.empty()) row.label += "  ·  " + mac.macId.substr(0, 4);
+        row.detail = LastUsedText(mac.lastUsed, now) + (here ? "  ·  on this network" : "");
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+FoundMac ReceiverApp::pairedMacAt(int index) const {
+    FoundMac mac;
+    if (!pairing_) return mac;
+    const std::vector<PairedMac> records = pairing_->pairedMacs();
+    if (index < 0 || index >= static_cast<int>(records.size())) return mac;
+    const PairedMac& record = records[static_cast<size_t>(index)];
+    mac.id = record.macId;
+    mac.name = record.serviceName;
+    mac.displayName = record.name;
+    mac.paired = true;
+    if (finder_) {   // on this network now: it can be told
+        for (const FoundMac& f : finder_->found()) {
+            if ((!record.macId.empty() && f.id == record.macId) ||
+                (!record.serviceName.empty() && f.name == record.serviceName)) {
+                mac.address = f.address;
+                mac.port = f.port;
+                if (mac.name.empty()) mac.name = f.name;
+                break;
+            }
+        }
+    }
+    return mac;
+}
+
+void ReceiverApp::handlePairedMacsInput(const Window::ListInput& input) {
+    using Kind = Window::ListInput::Kind;
+    const int count = static_cast<int>(pairedMacRows().size());
+    auto highlight = [&](int index) {
+        pairedHighlight_ = count == 0 ? 0 : (std::max)(0, (std::min)(count - 1, index));
+        lastStatusUs_ = 0;
+    };
+    switch (input.kind) {
+        case Kind::Key:
+            if (input.key == VK_UP) highlight(pairedHighlight_ - 1);
+            else if (input.key == VK_DOWN) highlight(pairedHighlight_ + 1);
+            else if (input.key == VK_HOME) highlight(0);
+            else if (input.key == VK_END) highlight(count - 1);
+            else if (input.key == VK_DELETE && count > 0) {
+                forgetMac_ = pairedMacAt(pairedHighlight_);
+                forgetPending_ = true;
+                lastStatusUs_ = 0;
+            }
+            break;
+        case Kind::Click:
+        case Kind::Move: {
+            const int row = statusRowAt(input.x, input.y);
+            if (row >= 0) highlight(row);
+            break;
+        }
+        case Kind::Wheel:
+            highlight(pairedHighlight_ - input.steps);
+            break;
+        case Kind::ChooseMac:
+            break;
+    }
+}
+
+void ReceiverApp::startForget(const FoundMac& mac) {
+    const std::string name = MacDisplayName(mac);
+    if (mac.address.empty() || !pairing_) {
+        // Not on this network: it cannot be told
+        if (pairing_) pairing_->forget(mac.id, mac.name);
+        LOG_INFO("Pairing") << "Forgot " << name << " here; it is not on this network";
+        setNote("Forgot " + name + " here. It is not on this network: remove this PC in its Paired PCs too.");
+        pairedHighlight_ = 0;
+        return;
+    }
+    // On this network: a short connection asks it to remove this PC as well
+    LOG_INFO("Pairing") << "Forgetting " << name << ": telling it at " << mac.address;
+    goodbyeMac_ = mac;
+    goodbye_ = std::make_unique<StreamReceiver>();
+    goodbye_->setPairingManager(pairing_.get());
+    goodbye_->setTargetMac(mac.id, mac.name);
+    goodbye_->setReceiverName(settings_.pcName);
+    goodbye_->setGoodbyeOnly(true);
+    goodbye_->connect(mac.address, mac.port ? mac.port : exdp::TCP_PORT);
+    goodbyeDeadlineUs_ = PipelineClock::NowUs() + 8'000'000;
+    lastStatusUs_ = 0;
+}
+
+void ReceiverApp::updateGoodbye(int64_t nowUs) {
+    if (!goodbye_) return;
+    StreamReceiver::Goodbye result = goodbye_->goodbyeResult();
+    if (result == StreamReceiver::Goodbye::Pending && nowUs < goodbyeDeadlineUs_) return;
+    goodbye_->disconnect();
+    goodbye_.reset();
+    const std::string name = MacDisplayName(goodbyeMac_);
+    if (result != StreamReceiver::Goodbye::Removed && pairing_) pairing_->forget(goodbyeMac_.id, goodbyeMac_.name);
+    switch (result) {
+        case StreamReceiver::Goodbye::Removed:
+            setNote("Forgot " + name + ". It removed this PC too.");
+            break;
+        case StreamReceiver::Goodbye::AlreadyForgotten:
+            setNote("Forgot " + name + ". It had already removed this PC.");
+            break;
+        case StreamReceiver::Goodbye::MacTooOld:
+            setNote("Forgot " + name + " here. Its app is older and was not told: remove this PC there too.");
+            break;
+        default:
+            setNote("Forgot " + name + " here. It did not answer: remove this PC in its Paired PCs too.");
+            break;
+    }
+    LOG_INFO("Pairing") << "Forgot " << name << " (" << static_cast<int>(result) << ")";
+    pairedHighlight_ = 0;
+    lastStatusUs_ = 0;
+}
+
+void ReceiverApp::updateRights(int64_t nowUs) {
+    if (!receiver_) return;
+    const StreamReceiver::Rights rights = receiver_->rights();
+    const bool control = !rights.known || rights.control;     // a Mac from before D6 allows everything
+    const bool clipboard = !rights.known || rights.clipboard;
+    if (control != controlAllowed_.load()) {
+        controlAllowed_.store(control);
+        // View only: F3 has nothing to switch on, and nothing is captured
+        if (!control && input_) input_->setEnabled(false);
+        window_.SetInputCapture(control ? input_.get() : nullptr);
+        LOG_INFO("Input") << (control ? "The Mac takes this PC's mouse and keyboard again"
+                                      : "View only: the Mac does not take this PC's mouse and keyboard");
+        showNotice(control ? macName_ + " takes this PC's mouse and keyboard again (F3)." : ViewOnlyNotice(macName_),
+                   nowUs);
+    }
+    if (clipboard != clipboardAllowed_.load()) {
+        clipboardAllowed_.store(clipboard);
+        LOG_INFO("Clipboard") << (clipboard ? "Clipboard shared with the Mac again" : "The Mac does not share the clipboard");
+    }
+    if (noticeUntilUs_ && nowUs >= noticeUntilUs_) {   // the notice has been up long enough
+        noticeUntilUs_ = 0;
+        forceRender_ = true;
+    }
+}
+
+void ReceiverApp::showNotice(const std::string& text, int64_t nowUs) {
+    notice_ = WidenUtf8(text);
+    noticeUntilUs_ = nowUs + 5'000'000;
+    forceRender_ = true;
 }
 
 std::string ReceiverApp::endSession() {
@@ -347,8 +613,12 @@ std::string ReceiverApp::endSession() {
 
     codeSent_ = false;
     elsewhereSerial_ = 0;   // the next receiver counts from the start (D4)
+    controlAllowed_.store(true);   // D6: the next Mac says for itself
+    clipboardAllowed_.store(true);
     elsewhereSinceUs_ = 0;
     macName_.clear();
+    macTag_.clear();
+    firstContactDeadlineUs_ = 0;
     macAddress_.clear();
     macServiceName_.clear();
     macId_.clear();
@@ -358,7 +628,7 @@ std::string ReceiverApp::endSession() {
     return lastMessage;
 }
 
-void ReceiverApp::connectTo(const FoundMac& mac) {
+void ReceiverApp::connectTo(const FoundMac& mac, const std::string& label) {
     const std::string address = mac.address;
     const std::string serviceName = mac.name;
     const std::string macId = mac.id;
@@ -368,6 +638,11 @@ void ReceiverApp::connectTo(const FoundMac& mac) {
     macId_ = macId;
     macVerified_ = false;
     macName_ = serviceName.empty() ? address : MacDisplayName(mac);
+    // D8: two Macs with one name: the list's tag ("MacBook Air · 3f2a") everywhere
+    if (!serviceName.empty() && label.size() > macName_.size() && label.compare(0, macName_.size(), macName_) == 0) {
+        macTag_ = label.substr(macName_.size());
+        macName_ = label;
+    }
     LOG_INFO("Main") << "Connecting to " << macName_ << " at " << address << ":" << port;
     setNote("");   // a note about the last Mac does not apply to this one
 
@@ -458,15 +733,22 @@ void ReceiverApp::connectTo(const FoundMac& mac) {
     // looks for this Mac by its ID (D2), or a 0.1.0 Mac by its service name.
     // With an address on the command line there is neither, and any other Mac
     // would be the wrong one.
+    // D7: the addresses it was found or remembered at, besides what discovery finds later
+    const std::vector<std::string> hosts = mac.addresses.empty() ? std::vector<std::string>{ address } : mac.addresses;
     if (!serviceName.empty() || !macId.empty()) {
         resolverCancel_ = std::make_shared<std::atomic<bool>>(false);
         std::shared_ptr<std::atomic<bool>> cancelled = resolverCancel_;
-        receiver_->setHostResolver([macId, serviceName, cancelled] {
-            return FindMacAddress(macId, serviceName, 5000, [cancelled] { return !cancelled->load(); });
+        receiver_->setHostResolver([macId, serviceName, cancelled, hosts] {
+            std::vector<std::string> found =
+                FindMacAddresses(macId, serviceName, 5000, [cancelled] { return !cancelled->load(); });
+            for (const std::string& known : hosts) {   // what worked before stays worth a try
+                if (std::find(found.begin(), found.end(), known) == found.end()) found.push_back(known);
+            }
+            return found;
         });
     }
     receiver_->setReceiverName(settings_.pcName);   // "" = the computer's name
-    if (!receiver_->connect(address, port)) LOG_ERROR("Net") << "Failed to start connecting to " << address;
+    if (!receiver_->connect(hosts, port)) LOG_ERROR("Net") << "Failed to start connecting to " << address;
 
     input_ = std::make_unique<InputCapture>();
     input_->setSendCallback([this](const exdp::InputEventPayload& evt) {
@@ -479,7 +761,7 @@ void ReceiverApp::connectTo(const FoundMac& mac) {
         if (clipboard_) clipboard_->receiveRemoteClipboard(text);
     });
     clipboard_->setClipboardCallback([this](const std::string& text) {  // Windows → Mac
-        if (receiver_) receiver_->sendClipboardData(text);
+        if (receiver_ && clipboardAllowed_.load()) receiver_->sendClipboardData(text);   // D6
     });
     clipboard_->start(GetModuleHandle(nullptr));
     forceRender_ = true;
@@ -693,6 +975,9 @@ void ReceiverApp::run() {
             if (!message.empty()) setNote(message);
         }
         checkSessionEnded();
+        checkFirstContact(PipelineClock::NowUs());   // D8
+        updateGoodbye(PipelineClock::NowUs());   // D6
+        updateRights(PipelineClock::NowUs());
         if (clipboard_) clipboard_->poll();
         if (input_) input_->flushPendingMove();
         decodePending();
@@ -832,12 +1117,16 @@ void ReceiverApp::setNote(const std::string& note) {
 
 AppPhase ReceiverApp::currentPhase() const {
     if (!receiver_) {
+        if (goodbye_) return AppPhase::ForgettingMac;   // D6
         if (chooser_ && forgetPending_) return AppPhase::ConfirmForget;
+        if (chooser_ && showingPairedMacs_) return AppPhase::PairedMacs;
         if (chooser_ && !chooser_->rows().empty() && !chooser_->settling()) return AppPhase::Choosing;
         return AppPhase::Searching;
     }
     StreamReceiver::PairAgainRequest question;
     if (receiver_->pairAgainPending(question)) return AppPhase::PairAgain;
+    if (receiver_->removedByMac()) return AppPhase::RemovedByMac;      // D6: waits for Enter
+    if (receiver_->accessRefused()) return AppPhase::AccessRefused;
     if (receiver_->pairingClosed()) return AppPhase::PairingClosed;   // D5: waits for Enter
     switch (receiver_->getState()) {
         case StreamReceiver::State::Connecting:
@@ -854,6 +1143,7 @@ AppPhase ReceiverApp::currentPhase() const {
         return receiver_->isAwaitingCode() ? AppPhase::Pairing : AppPhase::Securing;
     }
     // D4: connected, while another PC shows the display (the Mac said so)
+    if (receiver_->accessWaiting()) return AppPhase::AwaitingAccess;   // D6: the Mac's user is asked
     if (receiver_->displayElsewhere().where != StreamReceiver::DisplayWhere::Here) return AppPhase::DisplayElsewhere;
     if (receiver_->getState() == StreamReceiver::State::Streaming && renderer_->HasVideoFrame()) {
         return AppPhase::Streaming;
@@ -875,6 +1165,8 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
             note_.clear();
         }
         if (phase != AppPhase::WaitingForApproval) codeSent_ = false;   // approved, or the connection dropped
+        // D6: the picture appears on a view-only PC: say so once
+        if (phase == AppPhase::Streaming && !controlAllowed_.load()) showNotice(ViewOnlyNotice(macName_), nowUs);
         lastPhase_ = phase;
         phaseSinceUs_ = nowUs;
         lastStatusUs_ = 0;
@@ -907,6 +1199,31 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         in.countdownLeft = chooser_->countdownLeft(nowUs / 1e6);
     }
     if (phase == AppPhase::ConfirmForget) in.macName = MacDisplayName(forgetMac_);
+    if (phase == AppPhase::ForgettingMac) in.macName = MacDisplayName(goodbyeMac_);   // D6
+    // D7: after 10 s without a Mac, what this PC can check (every 15 s)
+    if (phase == AppPhase::Searching && nowUs - phaseSinceUs_ >= 10'000'000 &&
+        (!network_.checked || nowUs - lastNetworkCheckUs_ >= 15'000'000)) {
+        const NetworkFacts before = network_;
+        network_ = CheckNetwork();
+        lastNetworkCheckUs_ = nowUs;
+        if (!before.checked || before.connected != network_.connected || before.publicNetwork != network_.publicNetwork ||
+            before.firewall != network_.firewall) {
+            LOG_INFO("Discovery") << "No Mac found yet: " << (!network_.connected ? "no network"
+                : network_.publicNetwork ? "a Public network ('" + network_.networkName + "')" : "network not Public")
+                << ", firewall for this app: "
+                << (network_.firewall == NetworkFacts::Firewall::Allowed ? "allowed"
+                    : network_.firewall == NetworkFacts::Firewall::Blocked ? "blocked"
+                    : network_.firewall == NetworkFacts::Firewall::NoRule ? "no rule" : "unknown");
+        }
+    }
+    in.network = network_;
+    if (phase == AppPhase::PairedMacs) {
+        in.pairedRows = pairedMacRows();
+        if (pairedHighlight_ >= static_cast<int>(in.pairedRows.size())) {
+            pairedHighlight_ = (std::max)(0, static_cast<int>(in.pairedRows.size()) - 1);
+        }
+        in.pairedHighlighted = pairedHighlight_;
+    }
     StreamReceiver::PairAgainRequest question;
     if (phase == AppPhase::PairAgain && receiver_ && receiver_->pairAgainPending(question)) {
         in.pairAgainWhy = question.reason == StreamReceiver::PairAgainReason::NoKeyHere ? PairAgainWhy::NoKeyHere
@@ -919,8 +1236,12 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         const StreamReceiver::DisplayElsewhere where = receiver_->displayElsewhere();
         in.elsewhere = where.where == StreamReceiver::DisplayWhere::MovedTo ? ElsewhereWhy::MovedTo
                      : where.where == StreamReceiver::DisplayWhere::Free    ? ElsewhereWhy::Free
+                     : where.where == StreamReceiver::DisplayWhere::Asking  ? ElsewhereWhy::Asking
+                     : where.where == StreamReceiver::DisplayWhere::Kept    ? ElsewhereWhy::Kept
+                     : where.where == StreamReceiver::DisplayWhere::Reconnecting ? ElsewhereWhy::Reconnecting   // D8
                                                                             : ElsewhereWhy::InUse;
         in.otherPc = where.otherPc;
+        in.pcName = settings_.pcName.empty() ? DefaultReceiverName() : settings_.pcName;
     }
     if (renderer_->GetMode() != RendererMode::Full) {
         in.rendererNote = std::string("Graphics: ") + RendererModeName(renderer_->GetMode()) +
@@ -1115,7 +1436,7 @@ void ReceiverApp::renderIfNeeded(int64_t& nowUs) {
     float elapsed = std::chrono::duration<float>(std::chrono::high_resolution_clock::now() - startTime_).count();
     const int64_t renderStartUs = PipelineClock::NowUs();
     renderer_->Render(elapsed, static_cast<float>(frameCounter_),
-                      window_.ShowStats() ? &overlayText_ : nullptr,
+                      window_.ShowStats() ? &overlayText_ : noticeUntilUs_ > nowUs ? &notice_ : nullptr,
                       showStatus_ ? &status_ : nullptr,
                       spriteShown_ ? &sprite_ : nullptr);
     nowUs = PipelineClock::NowUs();

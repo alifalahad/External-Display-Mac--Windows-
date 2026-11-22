@@ -181,6 +181,17 @@ void PairingManager::confirmPaired(const std::string& recordId, const std::strin
     writeStore();
 }
 
+void PairingManager::rememberAddress(const std::string& macId, const std::string& serviceName,
+                                     const std::string& address, uint16_t port) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const PairedMac* mac = m_store.forList(macId, serviceName);
+    if (!mac) return;
+    const std::string id = mac->macId;
+    if (!mac->addresses.empty() && mac->addresses.front() == address && mac->port == port) return;   // as before
+    m_store.rememberAddress(id, address, port);
+    writeStore();
+}
+
 void PairingManager::beginPairAgain(const std::string& macId) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_pairAgainIds[macId] = RandomDeviceId();

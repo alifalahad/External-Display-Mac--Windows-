@@ -14,6 +14,7 @@
 // Without a picture the window shows a status card instead of a console.
 // =============================================================================
 
+#include "App/MacAddress.h"
 #include "App/MacChooser.h"
 #include "App/MacFinder.h"
 #include "App/Options.h"
@@ -63,7 +64,8 @@ private:
     void updateFinding();
     /// The list's row (index in MacChooser::rows) under a window pixel, or -1
     int statusRowAt(int x, int y) const;
-    void connectTo(const FoundMac& mac);
+    /// label: its name as the list showed it (a tag when two Macs share a name, D8)
+    void connectTo(const FoundMac& mac, const std::string& label = {});
     /// After the handshake proved who the Mac is (D2): its name and ID count
     /// from now on, whatever the network announced
     void checkVerifiedMac();
@@ -75,6 +77,27 @@ private:
     /// True when Enter may move it here: not a key typed for the Mac just as
     /// the display moved away.
     bool elsewhereArmed(int64_t nowUs);
+    // ── What this PC may do, and the paired Macs (DEVICES.md D6) ──
+    /// F8 from the list: every paired Mac; Del forgets one
+    void handlePairedMacsInput(const Window::ListInput& input);
+    std::vector<PairedMacRow> pairedMacRows() const;
+    /// The record under the highlight, as a FoundMac (its address if found now)
+    FoundMac pairedMacAt(int index) const;
+    /// Forget a Mac here; one on this network is asked to remove this PC too
+    void startForget(const FoundMac& mac);
+    void updateGoodbye(int64_t nowUs);
+    /// The Mac's word on mouse, keyboard and clipboard: applied here too
+    void updateRights(int64_t nowUs);
+    void showNotice(const std::string& text, int64_t nowUs);
+    // ── When the PC cannot find the Mac (DEVICES.md D7) ──
+    /// Paired Macs with remembered addresses, as list entries
+    std::vector<FoundMac> rememberedMacs() const;
+    /// A: type the Mac's address, then connect to it
+    void askForAddress();
+    /// D8: a Mac chosen by itself by its remembered address did not answer
+    /// there: the list again, without it, so that another paired Mac that
+    /// answers (the office's, not home's) is chosen
+    void checkFirstContact(int64_t nowUs);
     /// Stop and forget the session, keep the window and renderer. Returns the
     /// receiver's last message for the user (may be empty).
     std::string endSession();
@@ -132,6 +155,7 @@ private:
     std::string macId_;              // from its TXT record, then proven by the handshake (D2)
     std::string macName_;            // shown
     std::string macAddress_;
+    std::string macTag_;             // D8: " · 3f2a" when two Macs in the list shared its name
     bool macVerified_ = false;       // checkVerifiedMac() ran for this session
 
     // Every Mac this PC paired with (D3): for the whole run, the list shows it.
@@ -202,6 +226,27 @@ private:
     int64_t lastStatusUs_ = 0;
     std::string note_;
     bool codeSent_ = false;                  // waiting for the Mac user to click Pair
+    // D7: a typed address; why nothing is found
+    bool addressRequested_ = false;
+    std::string lastTypedAddress_;
+    NetworkFacts network_;
+    int64_t lastNetworkCheckUs_ = 0;
+    // D8: Macs that did not answer at their remembered addresses in this run
+    std::vector<std::string> unanswered_;
+    int64_t firstContactDeadlineUs_ = 0;        // 0: not watching
+    static constexpr int64_t kFirstContactUs = 4'000'000;   // one round of connection attempts
+    mutable std::vector<LocalNetwork> localNetworks_;   // this PC's networks, asked for every 5 s
+    mutable int64_t localNetworksUs_ = 0;
+    // D6: paired Macs, forgetting, what this PC may do
+    bool showingPairedMacs_ = false;
+    int pairedHighlight_ = 0;
+    std::unique_ptr<StreamReceiver> goodbye_;   // asks a Mac to remove this PC
+    FoundMac goodbyeMac_;
+    int64_t goodbyeDeadlineUs_ = 0;
+    std::atomic<bool> controlAllowed_{true};
+    std::atomic<bool> clipboardAllowed_{true};
+    std::wstring notice_;                       // over the picture, top left, a few seconds
+    int64_t noticeUntilUs_ = 0;
     // D4: the display shows on another PC (StreamReceiver::displayElsewhere)
     uint32_t elsewhereSerial_ = 0;
     int64_t elsewhereSinceUs_ = 0;

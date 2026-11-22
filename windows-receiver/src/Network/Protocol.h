@@ -63,6 +63,9 @@ enum class MessageType : uint8_t {
     CursorPosition = 0x92,  // Mac → Win: pointer moved on the Mac
     DisplayState  = 0x93,   // Mac → Win: the display is shown on another PC, moved, or free (D4)
     TakeDisplay   = 0x94,   // Win → Mac: move the display here (D4; the user pressed Enter)
+    Permissions   = 0x95,   // Mac → Win: what this PC may do (D6)
+    Access        = 0x96,   // Mac → Win: the Mac's user is asked whether this PC may connect, or said no (D6)
+    Forgotten     = 0x97,   // Mac → Win: the Mac removed this PC (D6)
     Disconnect    = 0xFF,
 
     // Data (UDP)
@@ -266,6 +269,8 @@ enum PairRejectReason : uint8_t {
                                    // try again later (a 0.1.0 PC retries quietly)
     REJECT_PAIRING_CLOSED   = 6,   // an unknown PC outside the pairing time (D5): click
                                    // "Pair a new PC…" on the Mac first (a 0.1.0 PC retries quietly)
+    REJECT_NOT_THIS_MAC     = 7,   // HELLO looked for another Mac (D8): an old address of the
+                                   // one this PC wants; that Mac showed nothing
 };
 
 /// PAIR_REJECT payload (Mac → Windows, 4 bytes)
@@ -317,6 +322,10 @@ enum DisplayStateKind : uint8_t {
     DISPLAY_IN_USE   = 1,   // another PC shows the display: Enter moves it here
     DISPLAY_MOVED_TO = 2,   // it moved from here to another PC: Enter brings it back
     DISPLAY_FREE     = 3,   // the PC that showed it is gone: Enter shows it here
+    DISPLAY_ASKING   = 4,   // this PC asked for it: the Mac's user decides (D6)
+    DISPLAY_KEPT     = 5,   // the Mac's user kept it on the other PC (D6): Enter asks again
+    DISPLAY_RECONNECTING = 6,   // kept for the PC that showed it, which lost its connection (D8):
+                                // Enter shows it here instead
 };
 
 /// DISPLAY_STATE payload (Mac → Windows, 68 bytes, only after authentication).
@@ -327,6 +336,30 @@ struct DisplayStatePayload {
     char    otherName[64] = {};   // the other PC's name, UTF-8, NUL-padded ("" with DISPLAY_FREE)
 };
 static_assert(sizeof(DisplayStatePayload) == 68, "DisplayStatePayload must be 68 bytes");
+
+// ── What each PC may do (DEVICES.md D6) ─────────────────────────────────────
+
+/// PERMISSIONS payload (Mac → Windows, 8 bytes, only after authentication).
+/// The Mac enforces it; this PC shows it and keeps its input and clipboard home.
+struct PermissionsPayload {
+    uint32_t flags = 0;           // PERM_*
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(PermissionsPayload) == 8, "PermissionsPayload must be 8 bytes");
+constexpr uint32_t PERM_CONTROL   = 1 << 0;   // this PC's mouse and keyboard reach the Mac
+constexpr uint32_t PERM_CLIPBOARD = 1 << 1;   // clipboard text, both ways
+
+enum AccessState : uint8_t {
+    ACCESS_WAITING = 1,   // the Mac's user is asked whether this PC may connect
+    ACCESS_REFUSED = 2,   // they said no (or did not answer): the Mac closes the connection
+};
+
+/// ACCESS payload (Mac → Windows, 4 bytes, only after authentication)
+struct AccessPayload {
+    uint8_t state = 0;            // AccessState
+    uint8_t reserved[3] = {};
+};
+static_assert(sizeof(AccessPayload) == 4, "AccessPayload must be 4 bytes");
 
 #pragma pack(pop)
 

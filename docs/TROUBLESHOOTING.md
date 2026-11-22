@@ -28,10 +28,16 @@ code was 0.)
 
 **"Looking for your Mac…" for a long time.**
 - On the Mac, External Display must be running with **Start Capture** on.
-- Both machines must be on the same network (no guest Wi-Fi isolation).
-- Windows Firewall must allow the receiver on *private* networks, including mDNS (UDP 5353)
-  and UDP 9877.
-- Or skip discovery: `ExternalDisplayReceiver.exe <Mac IP>`.
+- After 10 s the PC says what it found itself: no network, a network Windows treats as
+  *Public* (it hides other devices: make it *Private* in Settings → Network & Internet → the
+  network → Network profile type), or a firewall rule that blocks the receiver (Windows Security
+  → Firewall & network protection → Allow an app through firewall → tick *Private*).
+- Many networks (guest Wi-Fi, offices, hotels) block finding devices even then. Press **A** on
+  the PC and type the address the Mac app shows under "If the PC cannot find this Mac", e.g.
+  `192.168.1.20` or `Alifs-MacBook-Air.local` (a second copy of the app adds its port:
+  `192.168.1.20:9886`). The same works on the command line: `ExternalDisplayReceiver.exe 192.168.1.20`.
+- Once connected, the PC remembers where the Mac answered: next time that Mac is in the list at
+  once ("last known address") and is tried while discovery still looks.
 
 **A Mac is missing from the list, or one that quit is still in it.** The PC asks every 3 s. A
 Mac that quits the app says goodbye and leaves at once; one that just stops answering (crash,
@@ -81,13 +87,63 @@ Mac's display. This PC is connected and waits; nothing changes on the other PC u
 **"The display moved to ‘…’. Enter = bring it back."** Someone pressed Enter on another PC, and
 the picture went there. **Enter** brings it back; **F6** chooses another Mac.
 
-**"… is not showing on any PC."** The PC that showed the display was closed or lost its network.
-**Enter** shows it here. If that PC comes back first, it gets the display again by itself.
+**"… is not showing on any PC."** The PC that showed the display was closed, or it lost its
+network more than 30 seconds ago. **Enter** shows it here.
+
+**"‘…’ lost its connection. The display is kept for it…"** The PC that showed the display dropped
+off without being closed (it went to sleep, its Wi-Fi dropped, or the Mac slept). The Mac keeps
+the display for it for up to 30 seconds, so that it comes back there and not on whichever PC
+reconnects first. **Enter** shows it here at once. The Mac's window says the same in a grey line.
+
+**"another PC named ‘…’ (3f2a)".** Two PCs have the same name; the Mac adds the start of each
+one's ID to tell them apart. Give one of them another name with **F7**.
+
+**"… did not answer at its last known address."** The receiver tried the Mac it used last at the
+address where it last answered, and nothing answered there (another place, the Mac is off, or its
+address changed). It then looks for another paired Mac. If the right Mac is on this network and
+not found: press **A** and type the address its window shows.
+
+**"The Mac at … is not the one this PC looks for" in `receiver.log`.** The address belongs to
+another Mac now (its router gave the address away). The receiver skips it for this session and
+finds the Mac by discovery or its other addresses. Nothing happens on that other Mac.
+
+**Starting the receiver again shows the open window instead.** Only one receiver runs per
+Windows session: a second start brings the first one's window to the front and ends. Quit the
+first (Esc) to start it with other options.
+
+**"UDP port 9877 is used by … : the video comes in on port … instead" in `receiver.log`.** Another
+program holds the usual video port; the receiver uses the next free one and tells the Mac. If
+your firewall has a rule for UDP 9877 only (not for the receiver as a program), allow the
+receiver as a program instead (Windows Security → Firewall → Allow an app through firewall).
 
 **An older receiver keeps saying "Reconnecting" while another PC shows the display.** Receivers
 before D4 cannot wait their turn: the Mac turns them away ("busy"; `receiver.log`: "The Mac
 refused the handshake (reason 5)") and they try again every few seconds. Update that receiver,
 or close the receiver on the other PC.
+
+**"View only: … does not take this PC's mouse and keyboard."** In the Mac app's **Paired PCs**,
+"Mouse and keyboard" is off for this PC. The picture still shows; F3 does nothing. The Mac's user
+can switch it on there; the PC follows at once.
+
+**Copy and paste stops working with one PC.** "Clipboard" is off for it in **Paired PCs** on the
+Mac.
+
+**"Waiting for …" (Someone at the Mac must click Allow).** "Connects on its own" is off for this
+PC: the Mac asks each time it connects. Click **Allow** in the Mac app. A reconnect within a
+minute is not asked again.
+
+**"… did not allow this PC."** Someone clicked **Not now** on the Mac, or nobody answered within
+2 minutes. Press **Enter** on the PC to ask again.
+
+**"… kept the display on ‘…’."** "Ask before it takes the display" is on for this PC, and the
+Mac's user chose **Keep it**. Press Enter to ask again.
+
+**"… removed this PC."** Someone forgot this PC in the Mac's **Paired PCs**; the PC forgot that
+Mac too. **Enter** pairs again (click **Pair a new PC…** on the Mac first).
+
+**"Forgot … here. It did not answer: remove this PC in its Paired PCs too."** A PC that forgets a
+Mac (F8, Delete) asks that Mac to remove the PC as well, when the Mac is on the network. When
+it is not, or its app is older, remove the PC there by hand.
 
 **"Pairing is closed on …"** The Mac does not know this PC yet, and it lets a new PC pair only
 after someone clicks **Pair a new PC…** in the Mac app (for 2 minutes, or until one PC is paired).
@@ -235,6 +291,17 @@ Security → Screen Recording, then click ↺.
 **No pairing request appears.**
 - The receiver may already be paired: check the "Paired PCs" menu.
 - After *Forget*, the receiver has to pair again on its next connection.
+
+**"Port 9876 is used by … This Mac listens on port 9877 instead."** Another program listens on
+the app's usual port. The Mac uses the next free one and announces it, so PCs find it by
+themselves; a typed address needs the new port (the line under "If the PC cannot find this Mac"
+shows it). Quit that program and click Start Capture again to get 9876 back. "Another program"
+without a name: it belongs to another user (or the system).
+
+**Starting the app again only brings its window to the front.** One copy runs per Mac user: a
+second start (the Xcode build while the installed app runs, or the other way round) shows the
+first one and ends. For a second Mac on this Mac, use `tools/second-mac.sh` (its own data, name
+and port).
 
 **The virtual display does not appear.** It uses a private macOS API; see
 [ARCHITECTURE.md](ARCHITECTURE.md#virtual-display). Look for `[Display]` errors in

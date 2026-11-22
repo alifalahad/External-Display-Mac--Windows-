@@ -91,6 +91,42 @@
 //               Five wrong codes (Z) close pairing: the sixth attempt is told
 //               so. After its time (W) pairing is closed. A keeps showing the
 //               display all along.
+// What each PC may do (DEVICES.md D6). The test acts as the Mac's user through
+// the harness's command file (EXDP_MAC_COMMAND_FILE_WIN) and reads its counts
+// (EXDP_MAC_REPORT_FILE_WIN):
+//   d6-rights   PC A, B, C pair with a fresh Mac. A's input and clipboard
+//               arrive; view only: A sends them anyway (as an older or hostile
+//               PC would) and the Mac drops and counts every one; allowed again.
+//               "Ask each time" for B: it waits, "Not now", it waits for Enter,
+//               "Allow". "Ask before it takes the display": kept, then moved.
+//               Forget B on the Mac: B is told and disconnected within a
+//               second, and forgets the Mac too. A forgets the Mac: a goodbye
+//               removes A there. C renamed "Office", view only, for:
+//   d6-restart  a new harness on the same folder: both lists as left (A and
+//               B gone on both sides, C kept with its name and permissions; C
+//               is view only at once), A gets no pairing
+// When the PC cannot find the Mac (DEVICES.md D7; discovery is off in every run):
+//   d7-address  a typed address pairs and streams, and the Mac's address is
+//               remembered once it proved who it is; the next start connects
+//               on the remembered address without typing or a code; a Mac with
+//               an address that does not answer listed first is reached on the
+//               other within 3 s; a name is resolved
+// Several devices (DEVICES.md D8):
+//   d8-ports    another program holds the Mac's TCP port (run-loopback.sh) and
+//               this PC's UDP port (here): the Mac listens on the next port, the
+//               video comes in on another UDP port (HELLO says which), pairing
+//               and the picture work; a second receiver here gets its own port
+//   d8-two-by-two  two Macs (the second on EXDP_MAC2_PORT), PC A and PC B, the
+//               whole sequence: both pair with both; two pictures at once; each
+//               to the other Mac without a code; both PCs vanish at once (as when
+//               they sleep) and the one that did not show the display is back
+//               first: told the display is kept for the other, which shows it
+//               again; a PC whose user quits keeps nothing; kept only for its
+//               time (EXDP_KEEP_SECONDS); the Mac sleeps with two PCs waiting;
+//               two PCs with one name are told apart (a tag); a PC looking for
+//               Mac 1 at an address that is Mac 2's now uses nothing there, and
+//               Mac 2 shows nothing; waiting for a closed, a busy and a missing
+//               Mac stays quiet (attempts counted)
 //
 //   ReceiverClient <host[:port]> <seconds> <code-file> <mode>
 // =============================================================================
@@ -105,15 +141,18 @@
 #include "App/Log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -646,6 +685,685 @@ int RunPairingTimes(const std::string& host, uint16_t port, const std::string& c
     return failures ? 1 : 0;
 }
 
+/// The Mac's user, through the harness (D6): one command, then its answer
+struct MacUser {
+    std::string commandFile, reportFile;
+    bool command(std::vector<TestPc*> pcs, const std::string& line) {
+        const std::string done = commandFile + ".done";
+        std::remove(done.c_str());
+        {
+            std::ofstream file(commandFile);
+            file << line;
+        }
+        return WaitFor(std::move(pcs), 5000, [&] {
+            if (!std::ifstream(done)) return false;
+            std::remove(done.c_str());
+            return true;
+        });
+    }
+    std::map<std::string, std::string> report(std::vector<TestPc*> pcs) {
+        std::map<std::string, std::string> values;
+        std::remove(reportFile.c_str());
+        if (!command(std::move(pcs), "report")) return values;
+        std::ifstream file(reportFile);
+        std::string line;
+        while (std::getline(file, line)) {
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos) values[line.substr(0, eq)] = line.substr(eq + 1);
+        }
+        return values;
+    }
+};
+
+int Count(const std::map<std::string, std::string>& values, const char* key) {
+    auto it = values.find(key);
+    return it == values.end() ? -1 : atoi(it->second.c_str());
+}
+
+/// D6 (run-loopback.sh, d6-rights)
+int RunDeviceRights(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    auto pairANewPc = [&]() {
+        { std::ofstream file(openFile); file << "open"; }
+        for (int i = 0; i < 50; i++) {
+            if (!std::ifstream(openFile)) return true;
+            Sleep(100);
+        }
+        return false;
+    };
+    auto pair = [&](TestPc& pc, std::vector<TestPc*> all) {
+        uint32_t request = 0;
+        if (!WaitFor(all, 10000, [&] { return pc.rx.takeCodeRequest(request); })) return false;
+        std::string code;
+        for (int i = 0; i < 100 && code.size() != 6; i++) {
+            std::ifstream file(codeFile);
+            std::getline(file, code);
+            if (code.size() != 6) Sleep(50);
+        }
+        std::remove(codeFile.c_str());
+        return pc.rx.submitVerificationCode(request, code) == StreamReceiver::CodeResult::Sent &&
+               WaitFor(all, 10000, [&] { return pc.rx.isSecure(); });
+    };
+    auto sendInput = [](TestPc& pc, int count) {
+        for (int i = 0; i < count; i++) {
+            exdp::InputEventPayload event{};
+            event.eventType = static_cast<uint8_t>(exdp::InputEventType::MouseMove);
+            event.x = event.y = 0.5f;
+            pc.rx.sendInputEvent(event);
+        }
+    };
+    std::remove(codeFile.c_str());
+
+    // Three PCs pair: A on the fresh Mac by itself, B and C after "Pair a new PC…"
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    a.rx.connect(host, port);
+    expect(pair(a, { &a }), "PC A pairs");
+    expect(pairANewPc(), "pairing opened");
+    b.rx.connect(host, port);
+    expect(pair(b, { &a, &b }), "PC B pairs");
+    expect(pairANewPc(), "pairing opened");
+    c.rx.connect(host, port);
+    expect(pair(c, { &a, &b, &c }), "PC C pairs");
+    std::vector<TestPc*> all = { &a, &b, &c };
+    const bool aShows = WaitFor(all, 10000, [&] {
+        return a.frames() >= 60 && a.rx.getState() == StreamReceiver::State::Streaming;
+    });
+    if (!aShows) {   // what PC A got, to tell a slow start from a stream that does not arrive
+        const StreamReceiver::Stats st = a.rx.getStats();
+        std::printf("[Client] PC A so far: %zu frames, state %d; %llu packets, %llu lost, %llu frames dropped\n",
+                    a.frames(), static_cast<int>(a.rx.getState()), (unsigned long long)st.packetsReceived,
+                    (unsigned long long)st.packetsLost, (unsigned long long)st.framesDropped);
+    }
+    expect(aShows, "PC A shows the display");
+    expect(WaitFor(all, 3000, [&] { return a.rx.rights().known && a.rx.rights().control; }),
+           "PC A is told: mouse, keyboard and clipboard (a pairing gets today's behaviour)");
+    auto first = mac.report(all);
+    std::printf("[Client] the Mac's notice: %s\n", first["notice"].c_str());
+    expect(first["notice"] == "‘PC C’ connected: mouse and keyboard, clipboard.",
+           "the Mac says which PC connected and what it may do");
+
+    // 1. Allowed: A's input and clipboard reach the Mac
+    sendInput(a, 5);
+    a.rx.sendClipboardData("from PC A");
+    Pause(all, 500);
+    auto counts = mac.report(all);
+    std::printf("[Client] allowed: input %d delivered, clipboard %d delivered\n", Count(counts, "inputDelivered"),
+                Count(counts, "clipboardDelivered"));
+    expect(Count(counts, "inputDelivered") == 5 && Count(counts, "clipboardDelivered") == 1,
+           "an allowed PC's input and clipboard reach the Mac");
+
+    // 2. View only: A sends anyway; nothing reaches the Mac, every message is counted
+    expect(mac.command(all, "rights PC A|control=0|clipboard=0"), "the Mac's user makes PC A view only");
+    expect(WaitFor(all, 3000, [&] { return !a.rx.rights().control && !a.rx.rights().clipboard; }),
+           "PC A is told at once: view only, no clipboard");
+    sendInput(a, 10);
+    for (int i = 0; i < 3; i++) a.rx.sendClipboardData("from a view-only PC");
+    Pause(all, 500);
+    counts = mac.report(all);
+    std::printf("[Client] view only: input %d delivered, %d dropped; clipboard %d delivered, %d dropped\n",
+                Count(counts, "inputDelivered"), Count(counts, "inputDropped"), Count(counts, "clipboardDelivered"),
+                Count(counts, "clipboardDropped"));
+    expect(Count(counts, "inputDelivered") == 5 && Count(counts, "inputDropped") >= 10,
+           "a view-only PC's clicks and keys have no effect on the Mac: dropped and counted");
+    expect(Count(counts, "clipboardDelivered") == 1 && Count(counts, "clipboardDropped") >= 3,
+           "its clipboard has no effect either: dropped and counted");
+    expect(a.frames() > 0 && a.rx.getState() == StreamReceiver::State::Streaming, "it still sees the display");
+
+    // 3. Allowed again
+    expect(mac.command(all, "rights PC A|control=1|clipboard=1"), "the Mac's user allows PC A again");
+    expect(WaitFor(all, 3000, [&] { return a.rx.rights().control; }), "PC A is told");
+    sendInput(a, 2);
+    Pause(all, 500);
+    counts = mac.report(all);
+    expect(Count(counts, "inputDelivered") == 7, "its input arrives again");
+
+    // 4. "Ask me each time" for B: it waits; "Not now"; it waits for Enter; "Allow"
+    expect(mac.command(all, "rights PC B|own=0"), "the Mac's user asks to be asked for PC B");
+    b.rx.disconnect();
+    b.rx.connect(host, port);
+    const bool bWaits = WaitFor(all, 8000, [&] { return b.rx.accessWaiting(); });
+    counts = mac.report(all);
+    std::printf("[Client] PC B connects: %s; the Mac asks about '%s'\n", bWaits ? "waits for the Mac's user" : "NOT waiting",
+                counts["question"].c_str());
+    expect(bWaits && counts["question"] == "PC B", "it waits, authenticated, and the Mac asks about it");
+    expect(b.rx.getState() != StreamReceiver::State::Streaming && !b.rx.rights().known, "no display, nothing allowed yet");
+    // Meanwhile the display changes hands: a PC still asked about hears nothing of it
+    const int64_t dropUs = PipelineClock::NowUs();
+    a.rx.forceReconnect();
+    expect(WaitFor(all, 5000, [&] {
+               const int64_t start = a.startAfter(dropUs);
+               return start != 0 && a.firstFrameAfter(start) != 0;
+           }), "A drops and shows the display again");
+    expect(b.rx.accessWaiting() && b.rx.displayElsewhere().where == StreamReceiver::DisplayWhere::Here,
+           "B, still waiting for the Mac's user, is told nothing about the display");
+    expect(mac.command(all, "notnow"), "the Mac's user says Not now");
+    const bool bRefused = WaitFor(all, 3000, [&] { return b.rx.accessRefused(); });
+    const uint32_t bConnections = b.rx.connectionCount();
+    Pause(all, 2000);
+    expect(bRefused && b.rx.connectionCount() == bConnections, "it is told, and waits for Enter: no attempt on its own");
+    b.rx.retryPairing();
+    expect(WaitFor(all, 8000, [&] { return b.rx.accessWaiting(); }), "Enter asks again");
+    expect(mac.command(all, "allow"), "the Mac's user allows it");
+    expect(WaitFor(all, 5000, [&] { return !b.rx.accessWaiting() && b.rx.rights().known &&
+                                           b.told(StreamReceiver::DisplayWhere::InUse, "PC A"); }),
+           "allowed: it is told what it may do, and waits for the display");
+    expect(mac.report(all)["notice"] == "‘PC B’ connected: mouse and keyboard, clipboard.", "and the Mac says so");
+
+    // 5. "Ask before it takes the display": kept on A, then moved
+    expect(mac.command(all, "rights PC B|askDisplay=1"), "the Mac's user wants to be asked before B takes the display");
+    b.rx.takeDisplay();
+    expect(WaitFor(all, 3000, [&] { return b.rx.displayElsewhere().where == StreamReceiver::DisplayWhere::Asking; }),
+           "B asks: the Mac's user is asked");
+    expect(mac.command(all, "keepdisplay"), "the Mac's user keeps it on A");
+    expect(WaitFor(all, 3000, [&] { return b.told(StreamReceiver::DisplayWhere::Kept, "PC A"); }), "B is told: kept on PC A");
+    const int64_t keptUs = PipelineClock::NowUs();
+    Pause(all, 500);
+    expect(a.framesBetween(keptUs, PipelineClock::NowUs()) > 0 && b.frames() == 0, "A kept the display");
+    b.rx.takeDisplay();
+    expect(WaitFor(all, 3000, [&] { return b.rx.displayElsewhere().where == StreamReceiver::DisplayWhere::Asking; }),
+           "B asks again");
+    expect(mac.command(all, "movedisplay"), "the Mac's user moves it");
+    expect(WaitFor(all, 5000, [&] { return b.frames() > 0 && a.told(StreamReceiver::DisplayWhere::MovedTo, "PC B"); }),
+           "the display moves to B");
+
+    // 6. Forget B on the Mac: told and disconnected within a second; it forgets the Mac too
+    const int64_t forgetUs = PipelineClock::NowUs();
+    mac.command({}, "forget PC B");
+    const bool removed = WaitFor(all, 3000, [&] { return b.rx.removedByMac(); });
+    const double removedMs = removed ? (PipelineClock::NowUs() - forgetUs) / 1000.0 : -1;
+    std::printf("[Client] forgotten on the Mac: PC B told and disconnected after %.0f ms; its own list: %zu Mac(s)\n",
+                removedMs, b.pm.pairedMacs().size());
+    expect(removed && removedMs < 1000, "Forget disconnects within a second");
+    expect(b.pm.pairedMacs().empty(), "the PC forgot that Mac too (its word came inside the proven session)");
+    expect(WaitFor(all, 3000, [&] { return a.told(StreamReceiver::DisplayWhere::Free, ""); }), "A hears the display is free");
+
+    // 7. A forgets the Mac: a goodbye asks the Mac to remove A
+    a.rx.disconnect();
+    const std::vector<PairedMac> aRecords = a.pm.pairedMacs();
+    expect(aRecords.size() == 1, "A has one paired Mac");
+    StreamReceiver goodbye;
+    goodbye.setPairingManager(&a.pm);
+    if (!aRecords.empty()) goodbye.setTargetMac(aRecords[0].macId, aRecords[0].serviceName);
+    goodbye.setReceiverName("PC A");
+    goodbye.setGoodbyeOnly(true);
+    goodbye.connect(host, port);
+    const bool told = WaitFor(all, 8000, [&] { return goodbye.goodbyeResult() != StreamReceiver::Goodbye::Pending; });
+    const bool goodbyeRemoved = goodbye.goodbyeResult() == StreamReceiver::Goodbye::Removed;
+    goodbye.disconnect();
+    counts = mac.report(all);
+    std::printf("[Client] PC A forgets the Mac: %s; the Mac's list: %s\n",
+                goodbyeRemoved ? "the Mac removed it too" : told ? "NOT removed" : "no answer", counts["paired"].c_str());
+    expect(goodbyeRemoved && a.pm.pairedMacs().empty(), "a PC that forgets a Mac on its network tells it");
+    expect(counts["paired"].find("PC A") == std::string::npos && counts["paired"].find("PC B") == std::string::npos,
+           "the Mac's list no longer has A or B");
+
+    // 8. C renamed and restricted, for the restart (d6-restart)
+    expect(mac.command(all, "rename PC C|Office"), "renamed on the Mac");
+    expect(mac.command(all, "rights Office|control=0|askDisplay=1"), "C made view only, asked before the display");
+    counts = mac.report(all);
+    expect(counts["paired"] == "Office|pc=PC C|control=0|clipboard=1|own=1|askDisplay=1|lastConnected=yes",
+           "the Mac's list: Office (PC C), view only, last connected");
+    expect(WaitFor(all, 3000, [&] { return c.rx.rights().known && !c.rx.rights().control; }), "C is told at once");
+    c.rx.disconnect();
+    b.rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}
+
+/// D6: both lists after a restart of both apps (run-loopback.sh, d6-restart)
+int RunAfterRestart(const std::string& host, uint16_t port) {
+    int failures = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    std::vector<TestPc*> all = { &a, &b, &c };
+    std::printf("[Client] after a restart: the PCs' lists hold %zu, %zu and %zu Mac(s)\n", a.pm.pairedMacs().size(),
+                b.pm.pairedMacs().size(), c.pm.pairedMacs().size());
+    expect(a.pm.pairedMacs().empty() && b.pm.pairedMacs().empty() && c.pm.pairedMacs().size() == 1,
+           "the PCs' lists after a restart: A and B forgot the Mac, C still has it");
+    const auto counts = mac.report(all);
+    std::printf("[Client] the Mac's list after a restart: %s\n", counts.count("paired") ? counts.at("paired").c_str() : "?");
+    expect(counts.count("paired") && counts.at("paired") == "Office|pc=PC C|control=0|clipboard=1|own=1|askDisplay=1|lastConnected=yes",
+           "the Mac's list after a restart: only Office (PC C), with its name and permissions");
+    c.rx.connect(host, port);
+    expect(WaitFor(all, 10000, [&] { return c.rx.rights().known && !c.rx.rights().control; }),
+           "C connects without a code and is view only at once");
+    a.rx.connect(host, port);
+    expect(WaitFor(all, 8000, [&] { return a.rx.pairingClosed(); }), "A is unknown to the Mac now: no pairing, no code");
+    a.rx.disconnect();
+    c.rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}
+
+/// D7 (run-loopback.sh, d7-address)
+int RunAddresses(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
+    const std::string dir = Env("EXDP_PC_DIR");
+    std::remove(codeFile.c_str());
+
+    // 1. The address the user typed: pairing and the picture, as with a found Mac
+    {
+        TestPc a("PC A", dir, exdp::UDP_PORT);
+        a.rx.connect(std::vector<std::string>{ host }, port);
+        uint32_t request = 0;
+        const bool asked = WaitFor({ &a }, 10000, [&] { return a.rx.takeCodeRequest(request); });
+        std::string code;
+        for (int i = 0; asked && i < 100 && code.size() != 6; i++) {
+            std::ifstream file(codeFile);
+            std::getline(file, code);
+            if (code.size() != 6) Sleep(50);
+        }
+        const bool paired = asked && a.rx.submitVerificationCode(request, code) == StreamReceiver::CodeResult::Sent &&
+                            WaitFor({ &a }, 10000, [&] { return a.rx.isSecure() && a.frames() >= 30; });
+        std::printf("[Client] typed address %s:%u: %s\n", host.c_str(), port, paired ? "paired, the picture shows" : "NOT paired");
+        expect(paired, "pairing and streaming work through a typed address");
+        a.rx.disconnect();
+    }
+    PairingManager reread(dir);
+    reread.initialize();
+    const std::vector<PairedMac> records = reread.pairedMacs();
+    const bool kept = records.size() == 1 && records[0].addresses == std::vector<std::string>{ host } &&
+                      records[0].port == port;
+    std::printf("[Client] remembered with the pairing: %s port %u\n",
+                records.empty() || records[0].addresses.empty() ? "nothing" : records[0].addresses[0].c_str(),
+                records.empty() ? 0u : static_cast<unsigned>(records[0].port));
+    expect(kept, "the Mac's address and port are remembered with the pairing");
+
+    // 2. The next start: nothing typed, the remembered address, no code
+    if (kept) {
+        TestPc again("PC A", dir, exdp::UDP_PORT);
+        again.rx.connect(records[0].addresses, records[0].port);
+        uint32_t request = 0;
+        bool asked = false;
+        const bool back = WaitFor({ &again }, 10000, [&] {
+            asked = asked || again.rx.takeCodeRequest(request);
+            return again.rx.isSecure() && again.frames() > 0;
+        });
+        std::printf("[Client] next start on the remembered address: %s\n", back ? "connected, no code" : "NOT connected");
+        expect(back && !asked, "the next start reconnects without typing (and without a code)");
+        again.rx.disconnect();
+    }
+
+    // 3. A Mac with two addresses, one that does not answer listed first
+    {
+        TestPc two("PC A", dir, exdp::UDP_PORT);
+        const int64_t startUs = PipelineClock::NowUs();
+        two.rx.connect(std::vector<std::string>{ "192.0.2.1", host }, port);   // TEST-NET-1: never answers
+        const bool reached = WaitFor({ &two }, 6000, [&] { return two.rx.isSecure(); });
+        const double ms = (PipelineClock::NowUs() - startUs) / 1000.0;
+        std::printf("[Client] two addresses (192.0.2.1 first): authenticated on %s after %.0f ms\n",
+                    two.rx.connectedAddress().c_str(), ms);
+        expect(reached && ms < 3000 && two.rx.connectedAddress() == host,
+               "a Mac with two addresses connects on the reachable one within 3 s");
+        two.rx.disconnect();
+    }
+
+    // 4. A name instead of an address (studio.local works the same way)
+    {
+        TestPc named("PC A", dir, exdp::UDP_PORT);
+        named.rx.connect(std::vector<std::string>{ "localhost" }, port);
+        const bool reached = WaitFor({ &named }, 6000, [&] { return named.rx.isSecure(); });
+        std::printf("[Client] by name (localhost): %s %s\n", reached ? "reached" : "NOT reached",
+                    named.rx.connectedAddress().c_str());
+        expect(reached, "a name is resolved to the Mac's address");
+        named.rx.disconnect();
+    }
+    std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}
+
+// ── Several devices (DEVICES.md D8) ─────────────────────────────────────────
+
+bool Contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+// Where the test is, for the watchdog: a step that takes over a minute is a hang,
+// reported as such instead of a run that never ends
+std::atomic<const char*> gStep{"start"};
+std::atomic<int64_t> gStepSinceUs{0};
+void Step(const char* what) {
+    gStep.store(what);
+    gStepSinceUs.store(PipelineClock::NowUs());
+}
+void StartWatchdog() {
+    gStepSinceUs.store(PipelineClock::NowUs());
+    std::thread([] {
+        for (;;) {
+            Sleep(1000);
+            if (PipelineClock::NowUs() - gStepSinceUs.load() > 60'000'000) {
+                std::printf("  FAIL: stuck for a minute at: %s\n[Client] FAILED (stuck)\n", gStep.load());
+                std::fflush(stdout);
+                ExitProcess(3);
+            }
+        }
+    }).detach();
+}
+
+/// The code request on this PC, the code from the Mac's file typed: true once secure
+bool PairWithCode(TestPc& pc, const std::string& codeFile, std::vector<TestPc*> all) {
+    uint32_t request = 0;
+    Step("pairing: waiting for the code request");
+    if (!WaitFor(all, 10000, [&] { return pc.rx.takeCodeRequest(request); })) return false;
+    Step("pairing: reading the code");
+    std::string code;
+    for (int i = 0; i < 100 && code.size() != 6; i++) {
+        std::ifstream file(codeFile);
+        std::getline(file, code);
+        if (code.size() != 6) Sleep(50);
+    }
+    std::remove(codeFile.c_str());
+    Step("pairing: typing the code");
+    const bool sent = pc.rx.submitVerificationCode(request, code) == StreamReceiver::CodeResult::Sent;
+    Step("pairing: waiting for the session");
+    const bool secure = sent && WaitFor(all, 10000, [&] { return pc.rx.isSecure(); });
+    Step("pairing: done");
+    return secure;
+}
+
+/// "Pair a new PC…" on a harness: it opens pairing and removes the file
+bool OpenPairing(const std::string& file) {
+    { std::ofstream out(file); out << "open"; }
+    for (int i = 0; i < 50; i++) {
+        if (!std::ifstream(file)) return true;
+        Sleep(100);
+    }
+    return false;
+}
+
+/// Another program on a UDP port, holding it the way the receiver does now
+SOCKET HoldUdpExclusive(uint16_t port) {
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    BOOL on = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof(on));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+/// D8 (run-loopback.sh, d8-ports): another program holds the Mac's TCP port
+/// (the script) and this PC's UDP port (here)
+int RunPorts(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
+    std::remove(codeFile.c_str());
+    expect(port != exdp::TCP_PORT, "the Mac listens on another port than the usual one (held by another program)");
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);   // first: its receiver starts Winsock
+    SOCKET squatter = HoldUdpExclusive(exdp::UDP_PORT);
+    expect(squatter != INVALID_SOCKET, "this test holds the usual UDP port");
+    a.rx.connect(host, port);
+    const bool paired = PairWithCode(a, codeFile, { &a });
+    const bool picture = paired && WaitFor({ &a }, 10000, [&] { return a.frames() >= 60; });
+    std::printf("[Client] the Mac on TCP %u (%u taken), the video on UDP %u (%u taken): %s, %zu frames\n", port,
+                exdp::TCP_PORT, a.rx.boundUdpPort(), exdp::UDP_PORT, paired ? "paired" : "NOT paired", a.frames());
+    expect(paired && picture, "pairing and the picture work on the other ports");
+    expect(a.rx.boundUdpPort() != 0 && a.rx.boundUdpPort() != exdp::UDP_PORT, "the video comes in on another UDP port");
+    // A second receiver on this computer: never a share of the first one's port
+    TestPc second("PC A2", Env("EXDP_PC_B_DIR"), exdp::UDP_PORT);
+    second.rx.setUdpPort(a.rx.boundUdpPort());
+    second.rx.connect(host, port);
+    WaitFor({ &a, &second }, 6000, [&] { return second.rx.boundUdpPort() != 0; });
+    std::printf("[Client] a second receiver here: UDP %u (the first has %u)\n", second.rx.boundUdpPort(),
+                a.rx.boundUdpPort());
+    expect(second.rx.boundUdpPort() != 0 && second.rx.boundUdpPort() != a.rx.boundUdpPort(),
+           "a second receiver on this computer gets its own UDP port");
+    second.rx.disconnect();
+    a.rx.disconnect();
+    if (squatter != INVALID_SOCKET) closesocket(squatter);
+    std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}
+
+/// D8 (run-loopback.sh, d8-two-by-two): two Macs, two PCs, the whole sequence
+int RunTwoByTwo(const std::string& host, uint16_t port1, const std::string& codeFile1) {
+    int failures = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
+    const uint16_t port2 = static_cast<uint16_t>(atoi(Env("EXDP_MAC2_PORT", "19886").c_str()));
+    const std::string codeFile2 = Env("EXDP_CODE_FILE_2_WIN");
+    const std::string open1 = Env("EXDP_OPEN_PAIRING_FILE_WIN"), open2 = Env("EXDP_OPEN_PAIRING_FILE_2_WIN");
+    MacUser mac1{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    MacUser mac2{ Env("EXDP_MAC2_COMMAND_FILE_WIN"), Env("EXDP_MAC2_REPORT_FILE_WIN") };
+    std::remove(codeFile1.c_str());
+    std::remove(codeFile2.c_str());
+    using Where = StreamReceiver::DisplayWhere;
+    StartWatchdog();
+
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    std::vector<TestPc*> both = { &a, &b };
+    auto shows = [&](TestPc& pc, int64_t sinceUs, int timeoutMs) {
+        return WaitFor(both, timeoutMs, [&] { return pc.firstFrameAfter(sinceUs) != 0 && pc.framesBetween(sinceUs, PipelineClock::NowUs()) >= 30; });
+    };
+    auto go = [&](TestPc& pc, uint16_t port) {   // to another Mac, as F6 and a choice do
+        pc.rx.disconnect();
+        pc.rx.setTargetMac("", "");
+        pc.rx.connect(host, port);
+    };
+
+    // 1. Both PCs pair with both Macs (each Mac: the first PC by itself, the second after "Pair a new PC…")
+    Step("1: A pairs with Mac 1");
+    a.rx.connect(host, port1);
+    expect(PairWithCode(a, codeFile1, both), "PC A pairs with Mac 1");
+    Step("1: A leaves Mac 1");
+    a.rx.disconnect();
+    Step("1: Mac 1 opens pairing");
+    expect(OpenPairing(open1), "Mac 1: Pair a new PC…");
+    Step("1: B pairs with Mac 1");
+    b.rx.connect(host, port1);
+    expect(PairWithCode(b, codeFile1, both), "PC B pairs with Mac 1");
+    Step("1: B leaves Mac 1");
+    b.rx.disconnect();
+    Step("1: A pairs with Mac 2");
+    a.rx.connect(host, port2);
+    expect(PairWithCode(a, codeFile2, both), "PC A pairs with Mac 2");
+    Step("1: A leaves Mac 2");
+    a.rx.disconnect();
+    Step("1: Mac 2 opens pairing");
+    expect(OpenPairing(open2), "Mac 2: Pair a new PC…");
+    Step("1: B pairs with Mac 2");
+    b.rx.connect(host, port2);
+    expect(PairWithCode(b, codeFile2, both), "PC B pairs with Mac 2");
+    Step("1: B leaves Mac 2");
+    b.rx.disconnect();
+    std::string mac1Id;
+    for (const PairedMac& record : a.pm.pairedMacs()) {
+        if (record.name == Env("EXDP_MAC_NAME_1", "Loopback Mac 1")) mac1Id = record.macId;
+    }
+    std::printf("[Client] PC A holds %zu pairings, PC B %zu\n", a.pm.pairedMacs().size(), b.pm.pairedMacs().size());
+    expect(a.pm.pairedMacs().size() == 2 && b.pm.pairedMacs().size() == 2 && !mac1Id.empty(),
+           "each PC is paired with both Macs");
+
+    // 2. Two Macs, two PCs at once, then each PC to the other Mac: no code, both pictures
+    Step("2: two pictures at once");
+    int64_t t = PipelineClock::NowUs();
+    a.rx.connect(host, port1);
+    b.rx.connect(host, port2);
+    bool ok = shows(a, t, 10000) && shows(b, t, 10000);
+    std::printf("[Client] A on Mac 1 and B on Mac 2 at once: %s\n", ok ? "both pictures" : "NOT both");
+    expect(ok, "two Macs stream to two PCs at the same time");
+    t = PipelineClock::NowUs();
+    go(a, port2);
+    go(b, port1);
+    uint32_t request = 0;
+    ok = shows(a, t, 10000) && shows(b, t, 10000) && !a.rx.takeCodeRequest(request) && !b.rx.takeCodeRequest(request);
+    std::printf("[Client] then A on Mac 2 and B on Mac 1: %s\n", ok ? "both pictures, no code" : "NOT both");
+    expect(ok, "each PC switches to the other Mac without a code");
+
+    // 3. Both PCs wake together (Mac 1): B showed it, A waited. They vanish at
+    //    once (no DISCONNECT, as when they sleep); A is back first, B 2 s later
+    Step("3: both PCs wake together");
+    go(a, port1);
+    expect(WaitFor(both, 6000, [&] { return a.told(Where::InUse, "PC B"); }), "A waits on Mac 1 (in use by PC B)");
+    a.rx.disconnect(false);
+    b.rx.disconnect(false);
+    const int64_t dropUs = PipelineClock::NowUs();
+    a.rx.connect(host, port1);
+    ok = WaitFor(both, 6000, [&] { return a.told(Where::Reconnecting, "PC B"); });
+    std::printf("[Client] both PCs vanished; A back first: %s, %zu frames for A\n",
+                ok ? "told the display is kept for PC B" : "NOT told", a.framesBetween(dropUs, PipelineClock::NowUs()));
+    expect(ok, "A, back first, is told the display is kept for PC B");
+    Pause(both, 2000);
+    const int64_t bBackUs = PipelineClock::NowUs();
+    b.rx.connect(host, port1);
+    ok = shows(b, bBackUs, 6000);
+    const double backMs = b.firstFrameAfter(bBackUs) ? Ms(b.firstFrameAfter(bBackUs) - bBackUs) : -1;
+    std::printf("[Client] B back 2 s later: %s (first frame after %.0f ms)\n", ok ? "it shows again" : "NOT shown", backMs);
+    expect(ok, "B, which showed the display, shows it again although A came back first");
+    expect(a.framesBetween(dropUs, PipelineClock::NowUs()) == 0, "A got no picture meanwhile");
+    expect(WaitFor(both, 3000, [&] { return a.told(Where::InUse, "PC B"); }), "A waits again (in use by PC B)");
+    const uint32_t attempts = a.rx.connectAttempts();
+    Pause(both, 4000);
+    std::printf("[Client] A waiting: %u new connection attempts in 4 s\n", a.rx.connectAttempts() - attempts);
+    expect(a.rx.connectAttempts() == attempts, "a PC that waits for the display makes no new connections");
+
+    // 4. B's user quits (DISCONNECT): nothing is kept, A may show it at once
+    Step("4: B quits");
+    b.rx.disconnect();
+    ok = WaitFor(both, 2000, [&] { return a.told(Where::Free, ""); });
+    std::printf("[Client] B quits: %s\n", ok ? "A told the display is free at once" : "NOT free");
+    expect(ok, "a PC whose user quits does not keep the display");
+
+    // 5. Kept for a while only (Mac 1: EXDP_KEEP_SECONDS=6): A shows it, B
+    //    waits, A vanishes for good: B is told it is free after 6 s
+    Step("5: the kept display runs out");
+    t = PipelineClock::NowUs();
+    expect(a.rx.takeDisplay() && shows(a, t, 6000), "A takes the display (Enter)");
+    b.rx.connect(host, port1);
+    expect(WaitFor(both, 6000, [&] { return b.told(Where::InUse, "PC A"); }), "B waits (in use by PC A)");
+    a.rx.disconnect(false);
+    const int64_t goneUs = PipelineClock::NowUs();
+    expect(WaitFor(both, 3000, [&] { return b.told(Where::Reconnecting, "PC A"); }), "B is told it is kept for PC A");
+    ok = WaitFor(both, 12000, [&] { return b.told(Where::Free, ""); });
+    const double freeS = (PipelineClock::NowUs() - goneUs) / 1e6;
+    std::printf("[Client] A vanished for good: the display free for B after %.1f s\n", freeS);
+    expect(ok && freeS >= 5.0 && freeS <= 9.0, "the display is kept only for its time (6 s here), then free");
+    b.rx.disconnect();
+
+    // 6. Mac 2 sleeps with two PCs waiting on it (A shows, B waits). On waking,
+    //    B is back first (A later): the display is kept for A, A shows again
+    Step("6: Mac 2 sleeps");
+    t = PipelineClock::NowUs();
+    go(a, port2);
+    expect(shows(a, t, 8000), "A shows Mac 2");
+    go(b, port2);
+    expect(WaitFor(both, 6000, [&] { return b.told(Where::InUse, "PC A"); }), "B waits on Mac 2 (in use by PC A)");
+    expect(mac2.command(both, "sleep 3"), "Mac 2 goes to sleep");
+    a.rx.disconnect(false);   // A comes back later than B
+    const int64_t sleepUs = PipelineClock::NowUs();
+    ok = WaitFor(both, 15000, [&] { return b.rx.isSecure() && b.told(Where::Reconnecting, "PC A"); });
+    std::printf("[Client] Mac 2 slept 3 s; B back first after %.1f s: %s\n", (PipelineClock::NowUs() - sleepUs) / 1e6,
+                ok ? "told the display is kept for PC A" : "NOT told");
+    expect(ok, "after the Mac's sleep, B (back first) is told the display is kept for PC A");
+    const int64_t aBackUs = PipelineClock::NowUs();
+    a.rx.connect(host, port2);
+    ok = shows(a, aBackUs, 6000);
+    std::printf("[Client] A back: %s\n", ok ? "it shows Mac 2 again" : "NOT shown");
+    expect(ok, "A, which showed the display before the Mac slept, shows it again");
+    expect(b.framesBetween(sleepUs, PipelineClock::NowUs()) == 0, "B got no picture meanwhile");
+
+    // 7. Two PCs with one name: B calls itself "PC A" too. Every list and
+    //    message tells them apart (a tag from the device ID)
+    Step("7: two PCs with one name");
+    b.rx.disconnect();
+    b.rx.setReceiverName("PC A");
+    b.rx.connect(host, port2);
+    std::string seen;
+    ok = WaitFor(both, 6000, [&] {
+        const StreamReceiver::DisplayElsewhere where = b.rx.displayElsewhere();
+        seen = where.otherPc;
+        return where.where == Where::InUse && seen.rfind("PC A \xC2\xB7 ", 0) == 0;
+    });
+    std::map<std::string, std::string> report = mac2.report(both);
+    std::printf("[Client] two PCs named 'PC A': B is told the display is on '%s'; Mac 2 lists %s\n", seen.c_str(),
+                report["labels"].c_str());
+    expect(ok, "the other PC with this PC's name is named with a tag");
+    expect(Contains(report["labels"], "PC A \xC2\xB7 ") && report["labels"].find("PC A;") == std::string::npos &&
+           report["labels"].find(';') != std::string::npos, "the Mac lists both PCs, each with a tag");
+    b.rx.disconnect();
+    b.rx.setReceiverName("PC B");
+    a.rx.disconnect();
+
+    // 8. Moving around: PC A looks for Mac 1 at an old address that is Mac 2's
+    //    now. Mac 2 says "not this Mac" and shows nothing, not even with pairing open
+    Step("8: an address that is the other Mac's");
+    std::map<std::string, std::string> before = mac2.report(both);
+    a.rx.setTargetMac(mac1Id, "");
+    a.rx.connect(host, port2);
+    ok = WaitFor(both, 6000, [&] { return !a.rx.wrongAddresses().empty(); });
+    const bool securedWrong = a.rx.isSecure();
+    a.rx.disconnect();
+    a.rx.setTargetMac("", "");
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));   // paired with neither
+    expect(OpenPairing(open2), "Mac 2: Pair a new PC…");
+    c.rx.setTargetMac(mac1Id, "");
+    c.rx.connect(host, port2);
+    const bool cTold = WaitFor({ &c }, 6000, [&] { return !c.rx.wrongAddresses().empty(); });
+    const bool cAsked = c.rx.takeCodeRequest(request);
+    c.rx.disconnect();
+    std::map<std::string, std::string> after = mac2.report(both);
+    std::printf("[Client] looking for Mac 1 at Mac 2's address: PC A %s, PC C %s; Mac 2 answered %d time(s) quietly, "
+                "requests %d → %d, unknown-PC lines %d → %d\n", ok ? "skipped it" : "did NOT skip it",
+                cTold ? "skipped it" : "did NOT skip it", Count(after, "otherMacLookups") - Count(before, "otherMacLookups"),
+                Count(before, "requests"), Count(after, "requests"), Count(before, "unknownAttempts"),
+                Count(after, "unknownAttempts"));
+    expect(ok && cTold && !securedWrong && !cAsked, "a PC never uses or pairs with the Mac it did not look for");
+    expect(Count(after, "otherMacLookups") - Count(before, "otherMacLookups") >= 2, "Mac 2 told both PCs 'not this Mac'");
+    expect(Count(after, "requests") == Count(before, "requests") &&
+           Count(after, "unknownAttempts") == Count(before, "unknownAttempts"),
+           "Mac 2 showed nothing: no pairing request, no unknown-PC line");
+
+    // 9. Waiting quietly. Mac 1: pairing closed for D; a pairing in progress
+    //    (D, after "Pair a new PC…") makes E wait as "busy"; F waits for a Mac
+    //    that is not there at all. Counted over 16 s.
+    Step("9: waiting quietly");
+    TestPc d("PC D", Env("EXDP_PC_D_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 4));
+    TestPc e("PC E", Env("EXDP_PC_E_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 5));
+    TestPc f("PC F", Env("EXDP_PC_F_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 6));
+    std::vector<TestPc*> waiting = { &d, &e, &f };
+    d.rx.connect(host, port1);
+    ok = WaitFor(waiting, 6000, [&] { return d.rx.pairingClosed(); });
+    const int64_t quietUs = PipelineClock::NowUs();
+    f.rx.connect(host, 19899);   // nobody listens there
+    Pause(waiting, 6000);
+    const uint32_t closedAttempts = d.rx.connectAttempts();
+    expect(ok && closedAttempts == 1, "a PC that waits for a closed Mac does not try again until Enter");
+    expect(OpenPairing(open1), "Mac 1: Pair a new PC…");
+    d.rx.retryPairing();   // Enter: D asks, and holds the pairing slot (it never types the code)
+    expect(WaitFor(waiting, 6000, [&] { return d.rx.isAwaitingCode(); }), "D's code request (the Mac pairs with D)");
+    e.rx.connect(host, port1);
+    expect(WaitFor(waiting, 6000, [&] { return e.rx.macBusy(); }), "E is told the Mac is busy pairing");
+    const uint32_t busyFrom = e.rx.connectAttempts();
+    Pause(waiting, 10000);
+    const uint32_t busyAttempts = e.rx.connectAttempts() - busyFrom;
+    const uint32_t goneAttempts = f.rx.connectAttempts();
+    const double quietS = (PipelineClock::NowUs() - quietUs) / 1e6;
+    std::printf("[Client] waiting quietly: closed %u attempt(s) in %.0f s; busy %u in 10 s; no Mac %u in %.0f s\n",
+                closedAttempts, quietS, busyAttempts, goneAttempts, quietS);
+    expect(busyAttempts >= 3 && busyAttempts <= 7, "a PC that waits for a busy Mac comes back about every 2 s, no more");
+    expect(goneAttempts >= 3 && goneAttempts <= 7, "a PC that waits for a Mac that is gone backs off (1, 2, 4, 8 s)");
+    Step("9: leaving");
+    d.rx.disconnect();
+    e.rx.disconnect();
+    f.rx.disconnect();
+    Step("end");
+
+    std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}
+
 /// PC A streams for the whole run; an old receiver tries meanwhile (run-loopback.sh)
 int RunSteady(const std::string& host, uint16_t port, int seconds) {
     int failures = 0;
@@ -703,6 +1421,11 @@ int main(int argc, char** argv) {
     if (mode == "d4-steady") return RunSteady(host, port, seconds);
     if (mode == "d4-reconnect") return RunReconnect(host, port);
     if (mode == "d5-pairing") return RunPairingTimes(host, port, codeFile);
+    if (mode == "d6-rights") return RunDeviceRights(host, port, codeFile);   // DEVICES.md D6
+    if (mode == "d6-restart") return RunAfterRestart(host, port);
+    if (mode == "d7-address") return RunAddresses(host, port, codeFile);   // DEVICES.md D7
+    if (mode == "d8-ports") return RunPorts(host, port, codeFile);         // DEVICES.md D8
+    if (mode == "d8-two-by-two") return RunTwoByTwo(host, port, codeFile);
 
     PairingManager pm(Env("EXDP_PC_DIR"));   // "": next to the .exe
     pm.initialize();
