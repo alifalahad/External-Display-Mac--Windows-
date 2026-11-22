@@ -77,7 +77,16 @@ struct ContentView: View {
 
     // ── Controls (Phase 18) ─────────────────────────────────────────────────
 
+    /// Two rows: the quality, then sharing and devices. In one row, at the
+    /// window's minimum width SwiftUI squeezed the texts to a letter per line.
     private var controlsBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            qualityRow
+            devicesRow
+        }
+    }
+
+    private var qualityRow: some View {
         HStack(spacing: 14) {
             Text("Quality")
                 .font(.caption)
@@ -94,6 +103,9 @@ struct ContentView: View {
             Text(engine.qualityPreset.summary)
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
             if engine.isCapturing {
                 // What runs now, and why (docs/SMOOTHNESS.md, step 7)
                 Text("now " + engine.frameRateNote)
@@ -103,19 +115,27 @@ struct ContentView: View {
                     .help("120 FPS needs the High preset, a PC screen at 120 Hz or more, and an encoder that keeps up at this size")
             }
 
-            Spacer()
+            Spacer(minLength: 0)
+        }
+    }
 
+    private var devicesRow: some View {
+        HStack(spacing: 14) {
             Toggle("Share clipboard", isOn: $engine.shareClipboard)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.caption)
+                .fixedSize()
                 .help("Copy and paste between the Mac and the PC (text). Off: nothing is shared either way")
 
             Toggle("Preview while streaming", isOn: $engine.previewWhileStreaming)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.caption)
+                .fixedSize()
                 .help("The preview copies frames from the GPU; leave it off to save CPU and battery")
+
+            Spacer(minLength: 8)
 
             Button {
                 nameDraft = engine.identity.chosenName.isEmpty ? engine.identity.computerName
@@ -125,9 +145,10 @@ struct ContentView: View {
                 Label(engine.identity.name, systemImage: "laptopcomputer")
                     .font(.caption)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .buttonStyle(.borderless)
-            .fixedSize()
+            .frame(maxWidth: 220, alignment: .trailing)   // a long name gives way, never the other controls
             .help("The name PCs show for this Mac. Click to change it.")
             .popover(isPresented: $editingName, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 8) {
