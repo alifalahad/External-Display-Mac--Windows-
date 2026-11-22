@@ -4,7 +4,8 @@
 // Two sinks:
 //   - Unified logging (os.Logger), subsystem "com.externaldisplay.sender":
 //       log stream --predicate 'subsystem == "com.externaldisplay.sender"' --level debug
-//   - ~/Library/Logs/ExternalDisplay/sender.log (rotated at 5 MB → sender.log.1)
+//   - ~/Library/Logs/ExternalDisplay/sender.log (5 MB at most, then it becomes
+//     sender.log.1: also while the app runs, so nothing can fill the disk, D9)
 //
 //   Log.info(.net, "Connected to \(peer)")
 //   Log.every(1, key: "udp-drop", .warning, .net, "dropping packets")   // hot paths
@@ -47,6 +48,7 @@ enum LogCategory: String, CaseIterable {
     case app = "App", capture = "Capture", encoder = "Encoder", net = "Net"
     case pairing = "Pairing", input = "Input", clipboard = "Clipboard"
     case display = "Display", quality = "Quality", perf = "Perf"
+    case security = "Security"   // the lines of SecurityLog (D9)
 }
 
 enum Log {
@@ -95,12 +97,17 @@ enum Log {
 
 /// Mutable logging state behind a lock (loggers, file, rate limits)
 private final class LogState: @unchecked Sendable {
+    static let maxFileBytes: UInt64 = 5 * 1024 * 1024
+    /// Rate-limit keys kept at most (keys can name addresses: a flood from many
+    /// addresses must not grow this without end, D9)
+    static let maxKeys = 1024
+
     private let lock = NSLock()
     private var loggers: [LogCategory: Logger] = [:]
     private var lastLogged: [String: TimeInterval] = [:]
     private var _level: LogLevel
     private let fileQueue = DispatchQueue(label: "com.externaldisplay.log", qos: .utility)
-    private var fileHandle: FileHandle?
+    private let file: RotatingFile
     let fileURL: URL
     private let formatter: DateFormatter
 
@@ -111,7 +118,7 @@ private final class LogState: @unchecked Sendable {
         fileURL = logs.appendingPathComponent(AppInstance.logFileName)   // sender-2.log for a second copy
         formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        openFile(directory: logs)
+        file = RotatingFile(url: fileURL, maxBytes: Self.maxFileBytes)
     }
 
     var level: LogLevel {
@@ -133,30 +140,66 @@ private final class LogState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let last = lastLogged[key], now - last < interval { return false }
+        if lastLogged.count >= Self.maxKeys {
+            lastLogged = lastLogged.filter { now - $0.value < 300 }   // no interval is longer
+            if lastLogged.count >= Self.maxKeys { lastLogged.removeAll() }
+        }
         lastLogged[key] = now
         return true
     }
 
     func appendToFile(level: LogLevel, category: LogCategory, text: String) {
         let line = "\(formatter.string(from: Date())) \(level.name.padding(toLength: 5, withPad: " ", startingAt: 0)) [\(category.rawValue)] \(text)\n"
-        fileQueue.async { [weak self] in
-            self?.fileHandle?.write(Data(line.utf8))
+        fileQueue.async { [file] in
+            file.append(line)
         }
     }
+}
 
-    private func openFile(directory: URL) {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        if let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? UInt64,
-           size > 5 * 1024 * 1024 {
-            let previous = fileURL.appendingPathExtension("1")
-            try? fm.removeItem(at: previous)
-            try? fm.moveItem(at: fileURL, to: previous)
+/// A log file that never grows past maxBytes: it then becomes "<name>.1"
+/// (replacing the one before) and a new one starts, also while the app runs.
+/// Not thread-safe: one queue writes (DEVICES.md D9).
+final class RotatingFile {
+    let url: URL
+    let maxBytes: UInt64
+    private var handle: FileHandle?
+    private var size: UInt64 = 0
+
+    init(url: URL, maxBytes: UInt64) {
+        self.url = url
+        self.maxBytes = maxBytes
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let existing = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64 ?? 0
+        if existing > maxBytes { rotate() } else { open() }
+    }
+
+    deinit { try? handle?.close() }
+
+    var previousURL: URL { url.appendingPathExtension("1") }
+
+    /// A line that would take the file past maxBytes starts the next one
+    /// (the newest lines are always in the file itself)
+    func append(_ line: String) {
+        let data = Data(line.utf8)
+        if size > 0 && size + UInt64(data.count) > maxBytes { rotate() }
+        guard let handle else { return }
+        handle.write(data)
+        size += UInt64(data.count)
+    }
+
+    private func open() {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
         }
-        if !fm.fileExists(atPath: fileURL.path) {
-            fm.createFile(atPath: fileURL.path, contents: nil)
-        }
-        fileHandle = try? FileHandle(forWritingTo: fileURL)
-        fileHandle?.seekToEndOfFile()
+        handle = try? FileHandle(forWritingTo: url)
+        size = handle?.seekToEndOfFile() ?? 0
+    }
+
+    private func rotate() {
+        try? handle?.close()
+        handle = nil
+        try? FileManager.default.removeItem(at: previousURL)
+        try? FileManager.default.moveItem(at: url, to: previousURL)
+        open()
     }
 }

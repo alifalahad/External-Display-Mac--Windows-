@@ -226,6 +226,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                 ? std::string("This PC has not paired with any Mac yet.")
                 : std::string("Every Mac this PC paired with. Del forgets one: a Mac on this network is told "
                               "to remove this PC too.");
+            s.body += "\nSecurity events (paired, forgotten, refused): security.log, next to this program.";
             s.body = WithNote(s.body, in.note);
             s.footer = "↑ ↓ choose  ·  Del forget  ·  F8 back  ·  Esc quit";
             for (size_t i = 0; i < in.pairedRows.size(); i++) {

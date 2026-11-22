@@ -4,6 +4,7 @@
 
 #include "StreamReceiver.h"
 #include "App/Log.h"
+#include "App/SecurityLog.h"
 #include "Network/UdpPort.h"
 #include "../Performance/PipelineClock.h"
 #include <iostream>
@@ -130,11 +131,14 @@ void StreamReceiver::disconnect(bool sayGoodbye) {
         m_pairAgainPending = false;
     }
 
+    // The TCP socket wakes the network thread; the video thread stops by itself
+    // (within 100 ms) and only then its socket closes (D9)
     closeTcpSocket();
-    closeUdpSocket();
+    m_udpStop.store(true);
 
     if (m_networkThread.joinable()) m_networkThread.join();
     if (m_udpThread.joinable()) m_udpThread.join();
+    closeUdpSocket();
 }
 
 void StreamReceiver::forceReconnect() {
@@ -228,6 +232,7 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
         m_state.store(State::Connected);
 
         // Step 4: Start UDP receive thread
+        m_udpStop.store(false);
         if (!m_goodbyeOnly) m_udpThread = std::thread(&StreamReceiver::udpReceiveLoop, this);
 
         // Step 5: TCP receive loop (control messages)
@@ -261,19 +266,30 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
                 std::vector<uint8_t> plaintext;
                 if (!session || !session->openControl(rawHeader, exdp::HEADER_SIZE, payload.data(),
                                                       payload.size(), plaintext)) {
-                    LOG_ERROR("Net") << "Control message failed authentication — dropping connection";
+                    LOG_EVERY_MS(10000, LogLevel::Error, "Net") << "Control message failed authentication — dropping connection";
+                    SecurityLog::RecordEvery("failed-auth-" + m_currentHost, 60000,
+                        session ? "Closed: a message from the Mac at " + m_currentHost +
+                                      " failed authentication (changed on the way, or a damaged connection)"
+                                : "Refused: the Mac at " + m_currentHost + " sent an encrypted message before the handshake");
                     break;
                 }
                 payload.swap(plaintext);
             } else if (session) {
-                LOG_WARN("Net") << "Unencrypted message (type " << int(header.type)
-                                << ") after authentication — dropping connection";
+                LOG_EVERY_MS(10000, LogLevel::Warning, "Net") << "Unencrypted message (type " << int(header.type)
+                                                              << ") after authentication — dropping connection";
+                SecurityLog::RecordEvery("plain-after-" + m_currentHost, 60000,
+                                         "Closed: the Mac at " + m_currentHost + " sent an unencrypted message after "
+                                         "its proof (someone in between, or a damaged connection)");
                 break;
-            } else if (type != exdp::MessageType::KeyExchange && type != exdp::MessageType::PairAccept &&
-                       type != exdp::MessageType::PairReject && type != exdp::MessageType::Ping &&
-                       type != exdp::MessageType::Pong && type != exdp::MessageType::Disconnect) {
-                LOG_WARN("Net") << "Ignoring message type " << int(header.type) << " before authentication";
-                continue;
+            } else if (!exdp::AllowedBeforeProof(header.type)) {
+                // D9: before its proof a Mac sends only the handshake: anything
+                // else ends the connection (before, it was skipped, a line each)
+                LOG_EVERY_MS(10000, LogLevel::Warning, "Net") << "Message type " << int(header.type)
+                                                              << " before the Mac proved who it is — dropping the connection";
+                SecurityLog::RecordEvery("unproven-" + m_currentHost, 60000,
+                                         "Refused: the Mac at " + m_currentHost + " sent message type " +
+                                             std::to_string(int(header.type)) + " before proving who it is");
+                break;
             }
 
             switch (type) {
@@ -344,11 +360,14 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
             }
         }
 
-        // Cleanup sockets for potential reconnect
+        // Cleanup sockets for potential reconnect. The video thread stops
+        // first (within its 100 ms receive timeout), then its socket closes:
+        // never a socket closed under a thread that still reads it (D9)
         m_pinWantedFor.store(0);
         closeTcpSocket();
-        closeUdpSocket();
+        m_udpStop.store(true);
         if (m_udpThread.joinable()) m_udpThread.join();
+        closeUdpSocket();
         {
             std::lock_guard<std::mutex> lock(m_handshakeMutex);
             m_ephemeral.reset();
@@ -563,6 +582,13 @@ void StreamReceiver::tcpSendMessage(exdp::MessageType type, const void* payload,
 
     auto session = std::atomic_load(&m_session);
     if (!session) {
+        // D9: before PAIR_ACCEPT only the handshake and keepalives; a mistake
+        // elsewhere must never put input or clipboard on the wire in plaintext
+        if (!exdp::PlaintextAllowed(type)) {
+            LOG_EVERY_MS(10000, LogLevel::Error, "Net") << "Not sending message type " << int(type)
+                                                        << " before the session is encrypted";
+            return;
+        }
         auto msg = exdp::buildMessage(type, 0, m_sequence++, timestamp, payload, payloadLen);
         send(m_tcpSocket, (const char*)msg.data(), (int)msg.size(), 0);
         return;
@@ -624,10 +650,18 @@ bool StreamReceiver::tcpReceiveMessage(exdp::ProtocolHeader& header, uint8_t hea
         LOG_ERROR("Net") << "Bad message header (stream out of sync)";
         return false;
     }
-    // Never trust the length field: a corrupt value would allocate gigabytes
-    if (header.payloadLength > MAX_CONTROL_PAYLOAD + exdp::AEAD_TAG_SIZE) {
-        LOG_ERROR("Net") << "Control payload too large (" << header.payloadLength
-                  << " bytes) — dropping connection";
+    // Never trust the length field: a corrupt value would allocate gigabytes.
+    // Before the Mac proved who it is, only the handshake: a few hundred bytes (D9).
+    const bool proven = std::atomic_load(&m_session) != nullptr;
+    const uint32_t limit = proven ? MAX_CONTROL_PAYLOAD + exdp::AEAD_TAG_SIZE : exdp::MAX_HANDSHAKE_PAYLOAD;
+    if (header.payloadLength > limit) {
+        LOG_EVERY_MS(10000, LogLevel::Error, "Net") << "Control payload too large (" << header.payloadLength
+                                                    << " bytes) — dropping connection";
+        if (!proven) {
+            SecurityLog::RecordEvery("unproven-" + m_currentHost, 60000,
+                                     "Refused: the Mac at " + m_currentHost + " announced a message of " +
+                                         std::to_string(header.payloadLength) + " bytes before proving who it is");
+        }
         return false;
     }
 
@@ -690,7 +724,7 @@ void StreamReceiver::udpReceiveLoop() {
 
         m_linkSimulator.reset();
         std::vector<uint8_t> leftLink;
-        while (m_running.load()) {
+        while (m_running.load() && !m_udpStop.load()) {
             // --simulate-link: wait for the next datagram only until the next held
             // packet leaves the simulated link (then the select timer's precision;
             // the packet keeps its exact exit time as its arrival time)
@@ -755,12 +789,14 @@ void StreamReceiver::handleDatagram(const uint8_t* data, size_t n, int64_t rxUs,
     exdp::ProtocolHeader header;
     auto session = std::atomic_load(&m_session);
     if (!exdp::parseHeader(data, n, header)) {
-        // not ours
+        countRejectedPacket();   // not ours
     } else if (!session || !(header.flags & exdp::FLAG_ENCRYPTED) ||
                header.version != exdp::PROTOCOL_VERSION) {
+        countRejectedPacket();
         LOG_EVERY_MS(5000, LogLevel::Warning, "Net") << "Dropping unauthenticated UDP packet";
     } else if (!session->openVideo(data, n, exdp::HEADER_SIZE, plaintext)) {
         // Forged, corrupted or replayed: never reaches the decoder
+        countRejectedPacket();
         LOG_EVERY_MS(5000, LogLevel::Warning, "Net")
             << "Video packet failed authentication or was replayed ("
             << session->videoRejected() << " so far)";
@@ -787,6 +823,11 @@ void StreamReceiver::handleDatagram(const uint8_t* data, size_t n, int64_t rxUs,
             handleVideoParity(header, payload, payloadLen, rxUs);
         }
     }
+}
+
+void StreamReceiver::countRejectedPacket() {
+    std::lock_guard<std::mutex> lock(m_statsMutex);
+    m_stats.packetsRejected++;
 }
 
 void StreamReceiver::trackUdpSequence(uint32_t sequence) {
@@ -918,6 +959,7 @@ void StreamReceiver::handleDisplayState(const std::vector<uint8_t>& payload) {
             break;
         case exdp::DISPLAY_MOVED_TO:
             LOG_INFO("Net") << "The display moved to '" << other << "': Enter brings it back";
+            SecurityLog::Record("Display moved to ‘" + other + "’ (the Mac at " + m_currentHost + ")");
             setDisplayElsewhere(DisplayWhere::MovedTo, other);
             break;
         case exdp::DISPLAY_FREE:
@@ -964,6 +1006,19 @@ void StreamReceiver::handlePermissions(const std::vector<uint8_t>& payload) {
     memcpy(&p, payload.data(), sizeof(p));
     m_rights.store(p.flags);
     m_rightsKnown.store(true);
+    // The security record: the first time, and when they change (not at every reconnect)
+    if (m_recordedRights.exchange(static_cast<int64_t>(p.flags)) != static_cast<int64_t>(p.flags)) {
+        exdp::MacIdentity mac;
+        {
+            std::lock_guard<std::mutex> lock(m_handshakeMutex);
+            mac = m_macIdentity;
+        }
+        const std::string name = exdp::SanitizeName(mac.name);
+        SecurityLog::Record("Permissions from ‘" + (name.empty() ? std::string("the Mac") : name) + "’" +
+                            (mac.hasId ? " (" + exdp::MacIdToHex(mac.id).substr(0, 4) + ")" : std::string()) + ": " +
+                            ((p.flags & exdp::PERM_CONTROL) ? "mouse and keyboard" : "view only") +
+                            ((p.flags & exdp::PERM_CLIPBOARD) ? ", clipboard" : ", no clipboard"));
+    }
     m_accessWaiting.store(false);   // allowed: the Mac says what it may do
     LOG_INFO("Net") << "The Mac allows: " << ((p.flags & exdp::PERM_CONTROL) ? "mouse and keyboard" : "view only")
                     << ((p.flags & exdp::PERM_CLIPBOARD) ? ", clipboard" : ", no clipboard");
@@ -997,12 +1052,15 @@ void StreamReceiver::handleForgotten() {
         service = m_targetService;
     }
     if (m_pairingManager) m_pairingManager->forget(macId, service);
+    const std::string mac = "the Mac" + (macId.empty() ? std::string() : " " + macId.substr(0, 4)) + " at " + m_currentHost;
     if (m_goodbyeOnly) {
         LOG_INFO("Pairing") << "The Mac removed this PC, as asked";
+        SecurityLog::Record("Forgotten: " + mac + " removed this PC, as this PC asked");
         finishGoodbye(Goodbye::Removed);
         return;
     }
     LOG_WARN("Pairing") << "The Mac removed this PC — this PC forgot that pairing too";
+    SecurityLog::Record("Forgotten: " + mac + " removed this PC (inside the proven session); this PC forgot it too");
     m_removedByMac.store(true);
 }
 
@@ -1029,6 +1087,8 @@ bool StreamReceiver::takeDisplay() {
     if (now.where == DisplayWhere::Here || !isSecure()) return false;
     LOG_INFO("Net") << "Moving the display here"
                     << (now.otherPc.empty() ? std::string() : " from '" + now.otherPc + "'") << " (Enter)";
+    SecurityLog::Record("Display taken here (Enter)" +
+                        (now.otherPc.empty() ? std::string() : " from ‘" + now.otherPc + "’"));
     tcpSendMessage(exdp::MessageType::TakeDisplay, nullptr, 0);
     return true;
 }
@@ -1310,6 +1370,8 @@ void StreamReceiver::pairAgain() {
     }
     LOG_INFO("Pairing") << "Pairing again with Mac " << (macId.empty() ? std::string("(no ID)") : macId.substr(0, 4) + "…")
                         << ", as the user asked";
+    SecurityLog::Record("The user agreed to pair again with the Mac " +
+                        (macId.empty() ? std::string("(no ID)") : macId.substr(0, 4)) + " (a new code is needed)");
     if (revealNow) {
         // This connection waited: now the Mac may show its code
         tcpSendMessage(exdp::MessageType::KeyReveal, reveal.data(), static_cast<uint32_t>(reveal.size()));
@@ -1342,6 +1404,8 @@ void StreamReceiver::markWrongMac(const std::string& why) {
     const std::string host = m_currentHost;
     LOG_WARN("Net") << "The Mac at " << host << " is not the one this PC looks for (" << why
                     << "): that address is skipped from now on";
+    SecurityLog::RecordEvery("wrong-mac-" + host, 60000,
+                             "Not used: the Mac at " + host + " is not the one this PC looks for (" + why + ")");
     {
         std::lock_guard<std::mutex> lock(m_hostMutex);
         if (std::find(m_wrongHosts.begin(), m_wrongHosts.end(), host) == m_wrongHosts.end()) m_wrongHosts.push_back(host);
@@ -1463,16 +1527,22 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
     if (macReadsExtensions) {
         if (!exdp::ParseKeyExchangeExtension(payload.data() + sizeof(kx), extensionSize, identity)) {
             LOG_ERROR("Pairing") << "The Mac's identity in KEY_EXCHANGE is malformed — not trusting this connection";
+            SecurityLog::RecordEvery("changed-" + m_currentHost, 60000,
+                                     "Refused: the Mac at " + m_currentHost + " sent a malformed identity");
             return false;
         }
         if (!identity.hasId) {
             // Our HELLO asked for it, and a Mac that reads extensions always sends it
             LOG_ERROR("Pairing") << "The Mac's ID is missing from KEY_EXCHANGE — the handshake was changed on the "
                                     "way. Not trusting this connection";
+            SecurityLog::RecordEvery("changed-" + m_currentHost, 60000,
+                                     "Refused: the Mac at " + m_currentHost + " — its ID was removed on the way");
             return false;
         }
     } else if (extensionSize > 0) {
         LOG_ERROR("Pairing") << "KEY_EXCHANGE is longer than a 0.1.0 Mac sends — not trusting this connection";
+        SecurityLog::RecordEvery("changed-" + m_currentHost, 60000,
+                                 "Refused: the Mac at " + m_currentHost + " — its handshake was changed on the way");
         return false;
     }
     // D8: the Mac this PC looks for (from its list, its records, or this
@@ -1571,6 +1641,7 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
             {
                 std::lock_guard<std::mutex> lock(m_handshakeMutex);
                 m_handshakeKeys = std::move(keys);
+                m_handshakeIsNewPairing = false;
                 m_usedRecordId = decision.recordId;
             }
             tcpSendMessage(exdp::MessageType::PairConfirm, mac.data(), (uint32_t)mac.size());
@@ -1587,6 +1658,7 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
     {
         std::lock_guard<std::mutex> lock(m_handshakeMutex);
         m_handshakeKeys = std::move(keys);
+        m_handshakeIsNewPairing = true;
         if (decision.action == PairingAction::AskFirst && !consentFor(facts.macId)) {
             // The Mac does not know this PC although this PC holds its key: it
             // forgot this PC, or it is not that Mac. KEY_REVEAL waits, so the
@@ -1594,6 +1666,8 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
             m_pendingReveal = ourKey;
             askPairAgain(PairAgainReason::MacForgotUs, facts.macId, true);
             LOG_WARN("Pairing") << "The Mac does not know this PC although this PC holds its key — asking the user";
+            SecurityLog::Record("Asked the user: the Mac at " + m_currentHost + " asks for a new pairing although this PC "
+                                "holds its key (it forgot this PC, or it is not that Mac); KEY_REVEAL held back");
             return true;
         }
     }
@@ -1654,17 +1728,34 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
     m_macBusy.store(false);
 
     std::unique_ptr<SessionKeys> keys;
+    bool newlyPaired = false;
     {
         std::lock_guard<std::mutex> lock(m_handshakeMutex);
         keys = std::move(m_handshakeKeys);
+        newlyPaired = m_handshakeIsNewPairing;
         m_ephemeral.reset();
     }
     // The Mac proves it derived the same keys (mutual authentication)
     if (!keys || !KeySchedule::Verify(accept.mac, keys->confirmMac, keys->transcriptHash)) {
         LOG_ERROR("Pairing") << "The Mac could not prove the shared keys — not trusting this connection";
+        SecurityLog::RecordEvery("proof-" + m_currentHost, 60000,
+                                 "Refused: the Mac at " + m_currentHost + " did not prove the shared keys "
+                                 "(not the Mac it claims, or the handshake was changed on the way)");
         return false;
     }
 
+    // D9: whether this was a new pairing is what this PC did (the code, or the
+    // stored key; the transcript covers KEY_EXCHANGE's mode). PAIR_ACCEPT's
+    // flag is outside the proof: someone in between could flip it and make a
+    // PC replace a working key, or never store a new one.
+    if ((accept.newlyPaired != 0) != newlyPaired) {
+        LOG_WARN("Pairing") << "PAIR_ACCEPT says " << (accept.newlyPaired ? "new pairing" : "paired")
+                            << ", this handshake was " << (newlyPaired ? "a new pairing" : "with the stored key")
+                            << " — going by the handshake";
+        SecurityLog::RecordEvery("accept-flag-" + m_currentHost, 60000,
+                                 "The Mac at " + m_currentHost + " sent PAIR_ACCEPT with a changed flag (someone "
+                                 "in between?): ignored, the pairing is kept as the handshake proved it");
+    }
     auto session = std::make_shared<SecureSession>(*keys);
     if (!session->valid()) {
         LOG_CRITICAL("Pairing") << "Could not set up AES-GCM (Windows CNG)";
@@ -1689,7 +1780,7 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
         m_pairAgainPending = false;
         m_reconnectedForDeviceId = false;
     }
-    if (accept.newlyPaired && m_pairingManager) {
+    if (newlyPaired && m_pairingManager) {
         // D3: this Mac's record, under the device ID this connection used
         PairedMac paired;
         paired.macId = macId;
@@ -1709,8 +1800,17 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
         std::lock_guard<std::mutex> lock(m_sendMutex);
         std::atomic_store(&m_session, session);
     }
-    LOG_INFO("Pairing") << (accept.newlyPaired ? "Paired with the Mac" : "Authenticated")
+    LOG_INFO("Pairing") << (newlyPaired ? "Paired with the Mac" : "Authenticated")
                         << " — connection encrypted (AES-256-GCM)";
+    {
+        const std::string who = "‘" + (macName.empty() ? std::string("a Mac") : macName) + "’" +
+                                (macId.empty() ? std::string() : " (" + macId.substr(0, 4) + ")") + " at " + m_currentHost;
+        if (newlyPaired) {
+            SecurityLog::Record("Paired with " + who);
+        } else if (!m_goodbyeOnly) {
+            SecurityLog::RecordEvery("connected-" + macId + m_currentHost, 60000, "Connected to " + who);
+        }
+    }
     if (m_goodbyeOnly) {
         m_goodbyeAcceptedAt = Clock::now();   // D6: FORGOTTEN follows at once from a Mac of D6
         return true;
@@ -1752,6 +1852,8 @@ bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {
     switch (reason) {
         case exdp::REJECT_USER_REJECTED:
             LOG_WARN("Pairing") << "Pairing was rejected on the Mac";
+            // Before any proof: what the Mac says, not what is known
+            SecurityLog::Record("Pairing turned down: the Mac at " + m_currentHost + " says its user chose Not my PC");
             setUserMessage("Pairing was rejected on the Mac.");   // the list of Macs comes back (D1)
             m_autoReconnect.store(false);   // don't pester the Mac with new requests
             break;
@@ -1760,6 +1862,9 @@ bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {
             // unproven device (rule 5): ask, then pair again with a device ID
             // of its own for this Mac. The record stays until that succeeds.
             LOG_WARN("Pairing") << "The Mac refused this PC's key — keeping the pairing, asking the user";
+            SecurityLog::RecordEvery("key-refused-" + m_currentHost, 60000,
+                                     "The Mac at " + m_currentHost + " says it does not know this PC's key: the pairing "
+                                     "is kept, the user is asked (it forgot this PC, or it is not that Mac)");
             std::lock_guard<std::mutex> lock(m_handshakeMutex);
             const std::string macId = m_learnedMacId;
             if (consentFor(macId)) {

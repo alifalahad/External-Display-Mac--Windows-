@@ -18,6 +18,7 @@
 #include "App/Dpi.h"
 #include "App/Log.h"
 #include "App/Options.h"
+#include "App/SecurityLog.h"
 #include "App/ReceiverApp.h"
 #include "App/SingleInstance.h"
 #include "App/Utf8.h"
@@ -95,6 +96,7 @@ int WINAPI WinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ LPSTR lpCmdLine, _In
 
     // Phase 19: everything is written to receiver.log next to the .exe
     Log::Init(ExeDirectoryUtf8() + "receiver.log", options.logLevel);
+    SecurityLog::Init(ExeDirectoryUtf8() + "security.log");   // DEVICES.md D9
     Log::SetConsoleEnabled(options.showConsole);
     LOG_INFO("Main") << "External Display Receiver starting (protocol v2, "
                      << (sizeof(void*) == 8 ? "64-bit" : "32-bit") << " build, log level "
@@ -123,6 +125,7 @@ int WINAPI WinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ LPSTR lpCmdLine, _In
     }
 
     LOG_INFO("Main") << "Exiting";
+    SecurityLog::Shutdown();
     Log::Shutdown();
     if (options.showConsole) CloseConsole();
     return exitCode;

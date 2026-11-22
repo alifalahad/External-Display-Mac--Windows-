@@ -61,6 +61,11 @@ std::vector<ServiceTable::Event> ServiceTable::apply(const std::vector<mdns::Rec
         if (std::find(list.begin(), list.end(), r.ipv4) == list.end()) list.push_back(r.ipv4);
     }
     for (auto& [host, list] : fresh) hosts_[host] = Host{ list, nowS };
+    while (hosts_.size() > kMaxHosts) {
+        auto stalest = std::min_element(hosts_.begin(), hosts_.end(),
+                                        [](const auto& a, const auto& b) { return a.second.lastSeen < b.second.lastSeen; });
+        hosts_.erase(stalest);
+    }
 
     // The services this answer mentions, and those saying goodbye
     struct Seen {
@@ -103,6 +108,13 @@ std::vector<ServiceTable::Event> ServiceTable::apply(const std::vector<mdns::Rec
         entries_.erase(it);
     }
     for (const auto& [name, s] : seen) {
+        if (entries_.count(name) == 0 && entries_.size() >= kMaxServices) {
+            auto stalest = std::min_element(entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
+                return a.second.lastSeen < b.second.lastSeen;
+            });
+            if (stalest->second.service.resolved) events.push_back({ Change::Removed, stalest->second.service });
+            entries_.erase(stalest);
+        }
         Entry& entry = entries_[name];
         const DiscoveredService before = entry.service;
         entry.service.name = name;

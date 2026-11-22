@@ -546,9 +546,12 @@ final class StreamSender: ObservableObject {
         guard peers[peer.id] === peer else { return }
         let wasActive = activeId == peer.id
         closeQuietly(peer)
-        if failure { policy.recordFailure(address: peer.address, now: CACurrentMediaTime()) }
-        if peer.authenticated || peer.sawHello {
+        if failure { noteFailure(peer) }
+        if peer.authenticated || (peer.sawHello && !peer.rejected) {
             Log.info(.net, "Connection #\(peer.id) ('\(label(peer))') closed: \(reason)")
+        } else if peer.sawHello {
+            // Turned away at HELLO (pairing closed, busy, not this Mac): as often as it comes back
+            Log.every(10, key: "closed-\(peer.address)", .info, .net, "Connection #\(peer.id) ('\(label(peer))') closed: \(reason)")
         } else {
             Log.debug(.net, "Connection #\(peer.id) from \(peer.address) closed: \(reason)")
         }
@@ -597,6 +600,7 @@ final class StreamSender: ObservableObject {
         let name = label(peer)
         setKept(KeptDisplay(deviceId: peer.deviceId, name: name, until: CACurrentMediaTime() + keepForSeconds))
         Log.info(.net, "'\(name)' lost its connection: the display is kept for it for \(Int(keepForSeconds)) s")
+        SecurityLog.record("Display kept for ‘\(name)’ for \(Int(keepForSeconds)) s (it lost its connection)")
         for other in peers.values where other.authenticated && other.allowed && other.canWait {
             sendKept(to: other)
         }
@@ -686,15 +690,24 @@ final class StreamSender: ObservableObject {
             }
             guard let header = ProtocolHeader.deserialize(from: headerData) else {
                 // Not our protocol: whatever follows cannot be read either
-                self.close(peer, "not a protocol message", failure: !peer.authenticated)
+                if peer.authenticated {
+                    self.close(peer, "not a protocol message")
+                } else {
+                    self.refuseUnproven(peer, "did not speak this app's protocol")
+                }
                 return
             }
 
             let payloadLen = Int(header.payloadLength)
             let limit = peer.authenticated ? self.maxControlPayload : self.maxHandshakePayload
             guard payloadLen <= limit else {
-                Log.warning(.net, "Payload too large (\(payloadLen) bytes) from #\(peer.id) — dropping connection")
-                self.close(peer, "payload too large", failure: !peer.authenticated)
+                if peer.authenticated {
+                    Log.every(10, key: "too-large-\(peer.id)", .warning, .net,
+                              "Payload too large (\(payloadLen) bytes) from #\(peer.id) — dropping connection")
+                    self.close(peer, "payload too large")
+                } else {
+                    self.refuseUnproven(peer, "announced a message of \(payloadLen) bytes before proving who it is")
+                }
                 return
             }
 
@@ -759,15 +772,19 @@ final class StreamSender: ObservableObject {
 
         if MessageFlags(rawValue: header.flags).contains(.encrypted) {
             guard let session = peer.session else {
-                Log.warning(.net, "Encrypted message before the handshake finished — dropping connection")
-                close(peer, "encrypted before the handshake", failure: true)
+                refuseUnproven(peer, "sent an encrypted message before the handshake")
                 return
             }
             do {
                 let plaintext = try session.openControl(payload, aad: Data(rawHeader.prefix(ProtocolConstants.headerSize)))
                 dispatchMessage(header: header, payload: plaintext, from: peer)
             } catch {
-                Log.error(.net, "Control message failed authentication — dropping connection")
+                // Changed on the way (someone in between), or a damaged connection
+                Log.every(10, key: "failed-auth-\(peer.address)", .error, .net,
+                          "Control message failed authentication — dropping connection")
+                SecurityLog.record(every: 60, key: "failed-auth-\(peer.address)",
+                                   "Closed: a message from ‘\(label(peer))’ at \(peer.address) failed authentication "
+                                   + "(changed on the way, or a damaged connection)")
                 close(peer, "a message failed authentication")
             }
             return
@@ -776,7 +793,11 @@ final class StreamSender: ObservableObject {
         if peer.authenticated {
             // Only a PONG the receiver sent before it saw PAIR_ACCEPT may still be plaintext
             if header.type == MessageType.pong.rawValue { return }
-            Log.warning(.net, "Unencrypted message type \(header.type) after authentication — dropping connection")
+            Log.every(10, key: "plain-after-\(peer.address)", .warning, .net,
+                      "Unencrypted message type \(header.type) after authentication — dropping connection")
+            SecurityLog.record(every: 60, key: "plain-after-\(peer.address)",
+                               "Closed: ‘\(label(peer))’ at \(peer.address) got an unencrypted message after its proof "
+                               + "(someone in between, or a damaged connection)")
             close(peer, "unencrypted after authentication")
             return
         }
@@ -785,21 +806,17 @@ final class StreamSender: ObservableObject {
 
     /// Dispatch a fully-received TCP message to the appropriate handler
     private func dispatchMessage(header: ProtocolHeader, payload: Data, from peer: Peer) {
-        guard let msgType = MessageType(rawValue: header.type) else {
-            Log.warning(.net, "Unknown message type: \(header.type)")
+        // Before authentication only the handshake and keepalives: anything else
+        // (input, clipboard, an unknown type) closes the connection as a failed
+        // handshake (D9; before, each was dropped with a line in the log)
+        if !peer.authenticated && !MessageRules.allowedBeforeProof(header.type) {
+            refuseUnproven(peer, "sent message type 0x\(String(header.type, radix: 16)) before proving who it is")
             return
         }
-
-        // Before authentication only the handshake and keepalives are allowed —
-        // never inject input or clipboard data from an unverified peer.
-        if !peer.authenticated {
-            switch msgType {
-            case .hello, .keyReveal, .pairConfirm, .ping, .pong, .disconnect:
-                break
-            default:
-                Log.warning(.net, "Dropping \(msgType) from unauthenticated peer #\(peer.id)")
-                return
-            }
+        guard let msgType = MessageType(rawValue: header.type) else {
+            // From a newer PC, after its proof: ignored (PROTOCOL.md, versioning)
+            Log.every(60, key: "unknown-type-\(header.type)", .warning, .net, "Unknown message type: \(header.type) (ignored)")
+            return
         }
 
         // D4: only the PC that shows the display controls the Mac and steers the stream
@@ -878,7 +895,11 @@ final class StreamSender: ObservableObject {
 
     private func handleHello(_ payload: Data, from peer: Peer) {
         guard peer.handshake == nil, !peer.authenticated, !peer.sawHello else {
-            Log.warning(.net, "Ignoring repeated HELLO")
+            if peer.authenticated {
+                Log.every(60, key: "repeated-hello-\(peer.id)", .warning, .net, "Ignoring repeated HELLO")
+            } else {
+                refuseUnproven(peer, "sent HELLO twice")
+            }
             return
         }
         // Every receiver authenticates; a missing device ID is a broken receiver
@@ -1025,9 +1046,14 @@ final class StreamSender: ObservableObject {
             if hs.mode == .paired {
                 // Its key differs from ours (it reset, or it is not who it claims): pair again
                 Log.warning(.pairing, "'\(label(peer))' failed authentication — it has to pair again")
+                SecurityLog.record(every: 60, key: "proof-\(peer.address)",
+                                   "Refused: ‘\(label(peer))’ at \(peer.address) did not prove its key "
+                                   + "(it lost its pairing, or it is not that PC)")
                 reject(peer, .unknownDevice)
             } else {
                 Log.warning(.pairing, "Invalid pairing confirmation from '\(label(peer))'")
+                SecurityLog.record(every: 60, key: "proof-\(peer.address)",
+                                   "Refused: ‘\(label(peer))’ at \(peer.address) sent a pairing confirmation that does not match")
                 reject(peer, .badHandshake)
             }
             return
@@ -1057,6 +1083,7 @@ final class StreamSender: ObservableObject {
                 self.pairingClosed()
             } else {
                 Log.info(.pairing, "Pairing with '\(self.label(peer))' rejected on the Mac")
+                SecurityLog.record("Pairing turned down on the Mac (Not my PC): ‘\(self.label(peer))’ at \(peer.address)")
                 self.reject(peer, .userRejected)
             }
         }
@@ -1091,6 +1118,7 @@ final class StreamSender: ObservableObject {
         peer.session = SecureSession(keys: keys)
         peer.handshake = nil
         if pairingPeerId == peer.id { pairingPeerId = nil }
+        if newlyPaired { SecurityLog.record("Paired: ‘\(label(peer))’ at \(peer.address)") }
         // Authenticated: a paired PC that was renamed is listed under its new name
         if !newlyPaired { pairingManager?.updateName(deviceId: hs.hello.deviceId, name: peer.name) }
         send(peer, .welcome, Data())
@@ -1101,7 +1129,7 @@ final class StreamSender: ObservableObject {
             // D6: it proved its key and asks to be forgotten: done, and said so
             let shown = label(peer)
             Log.info(.pairing, "'\(shown)' removed its pairing with this Mac")
-            pairingManager?.unpair(deviceId: peer.deviceId)
+            pairingManager?.unpair(deviceId: peer.deviceId, why: "at its own request (it proved its key)")
             postDeviceNotice("‘\(shown)’ removed its pairing with this Mac.")
             forget(peer)
             return true
@@ -1116,6 +1144,7 @@ final class StreamSender: ObservableObject {
             peer.askedSince = now
             if peer.managesRights { send(peer, .access, AccessPayload(state: .waiting).serialize()) }
             Log.info(.net, "'\(label(peer))' wants to connect: asking on the Mac")
+            SecurityLog.record("Asking on the Mac: ‘\(label(peer))’ at \(peer.address) wants to connect")
             publishQuestion()
             publishConnected()
             return true
@@ -1159,6 +1188,7 @@ final class StreamSender: ObservableObject {
         pairingManager?.markConnected(deviceId: peer.deviceId)
         if !wasRecent {   // a reconnect after a network drop is not news
             Log.info(.net, "'\(label(peer))' connected: \(peer.rights.summary)")
+            SecurityLog.record("Connected: ‘\(label(peer))’ at \(peer.address): \(peer.rights.summary)")
             postDeviceNotice("‘\(label(peer))’ connected: "
                              + "\(peer.rights.summary).")
         }
@@ -1169,7 +1199,10 @@ final class StreamSender: ObservableObject {
     /// Every other PC that waits learns where it is (`movedFrom` was told already).
     private func activate(_ peer: Peer, movedFrom: Peer? = nil) {
         if let kept {
-            if kept.deviceId == peer.deviceId { Log.info(.net, "'\(label(peer))' is back: it shows the display again") }
+            if kept.deviceId == peer.deviceId {
+                Log.info(.net, "'\(label(peer))' is back: it shows the display again")
+                SecurityLog.record("Display back on ‘\(label(peer))’ (it had lost its connection)")
+            }
             setKept(nil)
         }
         activeId = peer.id
@@ -1208,6 +1241,8 @@ final class StreamSender: ObservableObject {
         }
         Log.info(.net, "The display moves to '\(label(peer))'" + (old.map { " from '\(label($0))'" } ?? "")
                  + (askedOnTheMac ? " (Move back on the Mac)" : " (asked on that PC)"))
+        SecurityLog.record("Display moved to ‘\(label(peer))’" + (old.map { " from ‘\(label($0))’" } ?? "")
+                           + (askedOnTheMac ? " (Move back on the Mac)" : " (Enter on that PC)"))
         activate(peer, movedFrom: old)
         // A short notice on the Mac, with "Move back" while the other PC waits
         guard let old, !askedOnTheMac else { return }
@@ -1256,12 +1291,37 @@ final class StreamSender: ObservableObject {
         // Only a handshake that went wrong counts against the address: at once,
         // since a peer that hangs up on PAIR_REJECT is gone before the close below
         if failure ?? (reason == .badHandshake || reason == .unknownDevice) {
-            policy.recordFailure(address: peer.address, now: CACurrentMediaTime())
+            noteFailure(peer)
         }
         networkQueue.asyncAfter(deadline: .now() + 0.2) { [weak self, weak peer] in
             guard let self, let peer else { return }
             self.close(peer, "rejected (\(reason))")
         }
+    }
+
+    /// D9: a connection that broke the protocol before proving who it is (a
+    /// message that is not part of the handshake, an unknown type, bytes of
+    /// another protocol, a message too large): closed at once and counted
+    /// against its address, with one line a minute in the security record
+    private func refuseUnproven(_ peer: Peer, _ why: String) {
+        Log.every(10, key: "unproven-\(peer.address)", .warning, .net,
+                  "Connection #\(peer.id) from \(peer.address) \(why): closed")
+        SecurityLog.record(every: 60, key: "unproven-\(peer.address)", "Refused: a connection from \(peer.address) \(why)")
+        peer.rejected = true   // its close is a line every 10 s too, however often it comes back
+        close(peer, why, failure: true)
+    }
+
+    /// A failed handshake counts against the address; the fifth in a minute makes it wait
+    private func noteFailure(_ peer: Peer) {
+        if policy.recordFailure(address: peer.address, now: CACurrentMediaTime()) {
+            SecurityLog.record("Refused: \(peer.address) failed \(ConnectionPolicy.failuresBeforePause) times "
+                               + "in a minute and waits \(Int(policy.pauseFor)) s", mirror: true)
+        }
+    }
+
+    /// How long an address that failed too often waits (the loopback test shortens it). Any thread.
+    func setFailurePause(_ seconds: Double) {
+        networkQueue.async { [weak self] in self?.policy.pauseFor = seconds }
     }
 
     // ── Pairing only when the user asks for it (DEVICES.md D5) ───────────────
@@ -1273,6 +1333,7 @@ final class StreamSender: ObservableObject {
             self.pairingWindow.open(now: CACurrentMediaTime(), for: seconds)
             self.pairingOpenUntil = Date().addingTimeInterval(seconds)
             Log.info(.pairing, "Pairing open for \(Int(seconds)) s, until a PC is paired")
+            SecurityLog.record("Pairing opened for \(Int(seconds)) s (Pair a new PC…)")
             self.publishPairingStatus()
         }
         DispatchQueue.main.async { [weak self] in self?.unknownAttempt = nil }   // the user acted on it
@@ -1285,6 +1346,7 @@ final class StreamSender: ObservableObject {
             self.pairingWindow.openUntilPaired()
             self.pairingOpenUntil = nil
             Log.info(.pairing, "No PC paired yet: pairing is open until one is")
+            SecurityLog.record("Pairing open until the first PC pairs (no PC is paired yet)")
             self.publishPairingStatus()
         }
     }
@@ -1308,7 +1370,10 @@ final class StreamSender: ObservableObject {
     private func pairingAttemptFailed(by peer: Peer) {
         pairingPeerId = nil
         pairingManager?.cancelRequest()
-        if pairingWindow.attemptFailed() {
+        let closes = pairingWindow.attemptFailed()
+        SecurityLog.record("A pairing did not finish: ‘\(label(peer))’ at \(peer.address) "
+                           + "(\(pairingWindow.failures) of \(PairingWindow.maxFailures) failed attempts)")
+        if closes {
             pairingClosed()
         } else if pairingWindow.isOpen(now: CACurrentMediaTime()) {
             Log.info(.pairing, "Pairing with '\(label(peer))' did not finish (\(pairingWindow.failures) of "
@@ -1322,10 +1387,18 @@ final class StreamSender: ObservableObject {
         pairingQueue.clear()
         pairingClosedAt = Date()
         switch pairingWindow.lastClosed {
-        case .paired(let name): Log.info(.pairing, "Pairing closed: '\(name)' is paired")
-        case .failures: Log.warning(.pairing, "Pairing closed after \(PairingWindow.maxFailures) failed attempts")
-        case .timeUp: Log.info(.pairing, "Pairing closed: its time is up")
-        case .byUser: Log.info(.pairing, "Pairing closed on the Mac")
+        case .paired(let name):
+            Log.info(.pairing, "Pairing closed: '\(name)' is paired")
+            SecurityLog.record("Pairing closed: ‘\(name)’ is paired")
+        case .failures:
+            Log.warning(.pairing, "Pairing closed after \(PairingWindow.maxFailures) failed attempts")
+            SecurityLog.record("Pairing closed after \(PairingWindow.maxFailures) failed attempts")
+        case .timeUp:
+            Log.info(.pairing, "Pairing closed: its time is up")
+            SecurityLog.record("Pairing closed: its time is up")
+        case .byUser:
+            Log.info(.pairing, "Pairing closed on the Mac")
+            SecurityLog.record("Pairing closed on the Mac")
         case .never: break
         }
         publishPairingStatus()
@@ -1345,6 +1418,8 @@ final class StreamSender: ObservableObject {
     private func noteUnknownAttempt(_ peer: Peer) {
         Log.every(30, key: "unknown-\(peer.address)", .info, .pairing,
                   "An unknown PC ('\(label(peer))' at \(peer.address)) tried to connect: pairing is closed")
+        SecurityLog.record(every: 60, key: "unknown-\(peer.address)",
+                           "Refused: an unknown PC (‘\(label(peer))’ at \(peer.address)): pairing is closed")
         let name = peer.name, address = peer.address
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1429,6 +1504,7 @@ final class StreamSender: ObservableObject {
             guard let self, let peer = self.peers[peerId], peer.askedSince != nil else { return }
             if allow {
                 Log.info(.net, "'\(self.label(peer))' allowed on the Mac")
+                SecurityLog.record("Allowed on the Mac: ‘\(self.label(peer))’")
                 self.admitToDisplay(peer)
                 self.publishQuestion()
             } else {
@@ -1456,6 +1532,7 @@ final class StreamSender: ObservableObject {
         peer.askedSince = nil
         refusedLately[peer.deviceId] = CACurrentMediaTime()
         Log.info(.net, "'\(label(peer))' may not connect now: \(why)")
+        SecurityLog.record("Not allowed: ‘\(label(peer))’ (\(why))")
         if peer.managesRights {
             peer.rejected = true
             send(peer, .access, AccessPayload(state: .refused).serialize())
@@ -1488,6 +1565,7 @@ final class StreamSender: ObservableObject {
     private func keepDisplay(from peer: Peer, why: String) {
         peer.askedForDisplaySince = nil
         Log.info(.net, "The display stays" + (active.map { " on '\(label($0))'" } ?? "") + ": \(why)")
+        SecurityLog.record("Display kept" + (active.map { " on ‘\(label($0))’" } ?? "") + " (\(why))")
         if peer.managesRights && peers[peer.id] === peer {
             send(peer, .displayState, DisplayStatePayload(state: .kept, otherName: active.map { label($0) } ?? "").serialize())
         }
@@ -1861,6 +1939,12 @@ final class StreamSender: ObservableObject {
             data = header.serialize()   // CRC 0: the tag authenticates header + payload
             data.append(session.sealControl(payload, aad: data))
         } else {
+            // Before PAIR_ACCEPT only the handshake and keepalives (D9): a mistake
+            // elsewhere must never put input, clipboard or names on the wire in plaintext
+            guard MessageRules.plaintextAllowed(type) else {
+                Log.every(10, key: "plaintext-\(type)", .error, .net, "Not sending \(type) before the session is encrypted")
+                return
+            }
             header.payloadLength = UInt32(payload.count)
             data = header.serialize()
             data.append(payload)

@@ -24,7 +24,7 @@ Macs, pairing with several devices, and who may connect.
 3. No new third-party libraries or tools without asking first. Apple and Microsoft SDKs are fine.
 4. The protocol stays compatible: new messages and fields are negotiated (RECEIVER_CAPS), and
    older apps ignore what they don't know ([docs/PROTOCOL.md](docs/PROTOCOL.md#versioning)).
-5. Tests: the Mac XCTests, the six Windows suites (x64 and x86), and the loopback test
+5. Tests: the Mac XCTests, the Windows suites (eleven since DEVICES.md D9; x64 and x86), and the loopback test
    (`tests/integration/run-loopback.sh`) must pass; new behaviour gets new tests.
 6. Docs are updated in the same step (README, the matching file in `docs/`, this file's status).
 7. At the end of each step: stop and explain what changed, the results, and what was not
@@ -453,6 +453,10 @@ Managing paired devices, and the security review of choosing, pairing and connec
 - For each new message: who may send it, what a view-only PC may do, replay and downgrade
   checks, size limits, and what the logs reveal.
 - An attack test for each, in the style of DEVICES.md D9.
+- *Optional:* an ID in the Mac's announcement that changes, and that only paired PCs can
+  recognise (a key shared at pairing), so a Mac cannot be followed from one network to the next
+  ([SECURITY.md](docs/SECURITY.md#names-on-the-network-devicesmd-d9), limit 7). A protocol
+  change: older PCs would then find the Mac only by its name.
 
 ### R22 — Code health
 

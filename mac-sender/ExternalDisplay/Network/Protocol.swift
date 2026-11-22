@@ -71,6 +71,28 @@ enum MessageType: UInt8 {
     case videoParity    = 0x42   // XOR of a group of fragments: rebuilds a lost one
 }
 
+/// What may cross before a connection proved who it is (DEVICES.md D9; the
+/// receiver has the same rules in Protocol.h)
+enum MessageRules {
+    /// From a PC that has not proven who it is: the handshake and keepalives.
+    /// Anything else (an unknown type too) closes the connection as a failed handshake.
+    static func allowedBeforeProof(_ type: UInt8) -> Bool {
+        switch MessageType(rawValue: type) {
+        case .hello, .keyReveal, .pairConfirm, .ping, .pong, .disconnect: return true
+        default: return false
+        }
+    }
+
+    /// What this Mac sends unencrypted, before PAIR_ACCEPT: the handshake and
+    /// keepalives, never input, clipboard, the pointer or the names of other PCs
+    static func plaintextAllowed(_ type: MessageType) -> Bool {
+        switch type {
+        case .keyExchange, .pairAccept, .pairReject, .ping, .pong, .disconnect: return true
+        default: return false
+        }
+    }
+}
+
 // ── Flags ───────────────────────────────────────────────────────────────────
 
 struct MessageFlags: OptionSet {
@@ -423,9 +445,11 @@ enum DeviceName {
 struct KeyRevealPayload {
     var publicKey = Data()
 
+    /// Exactly the key (D9): the transcript hashes these 65 bytes, so nothing
+    /// may come after them that no hash covers
     static func deserialize(from data: Data) -> KeyRevealPayload? {
-        guard data.count >= KeySchedule.publicKeySize else { return nil }
-        return KeyRevealPayload(publicKey: Data(data.prefix(KeySchedule.publicKeySize)))
+        guard data.count == KeySchedule.publicKeySize else { return nil }
+        return KeyRevealPayload(publicKey: Data(data))
     }
 }
 
@@ -434,8 +458,8 @@ struct PairConfirmPayload {
     var mac = Data()
 
     static func deserialize(from data: Data) -> PairConfirmPayload? {
-        guard data.count >= 32 else { return nil }
-        return PairConfirmPayload(mac: Data(data.prefix(32)))
+        guard data.count == 32 else { return nil }   // exactly the HMAC (D9)
+        return PairConfirmPayload(mac: Data(data))
     }
 }
 

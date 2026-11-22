@@ -52,6 +52,10 @@ struct DiscoveredService {
 class ServiceTable {
 public:
     static constexpr double kStaleSeconds = 10.0;
+    /// DEVICES.md D9: anyone can answer mDNS. A flood of made-up Macs and hosts
+    /// cannot grow the list without end: the one heard of longest ago goes first.
+    static constexpr size_t kMaxServices = 64;
+    static constexpr size_t kMaxHosts = 256;
 
     enum class Change { Added, Updated, Removed };
     struct Event {
@@ -68,6 +72,8 @@ public:
     std::vector<Event> expire(double nowS);
 
     std::vector<DiscoveredService> services() const;
+    size_t trackedServices() const { return entries_.size(); }
+    size_t trackedHosts() const { return hosts_.size(); }
 
 private:
     struct Entry {

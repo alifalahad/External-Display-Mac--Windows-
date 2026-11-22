@@ -8,7 +8,7 @@ can read, inject, modify, replay and drop traffic, and can run their own copy of
 | Goal | How |
 |---|---|
 | Nobody else sees the screen | Every video packet is AES-256-GCM encrypted with per-session keys |
-| Nobody else injects mouse, keyboard or clipboard | Control messages are encrypted and authenticated; before authentication the Mac ignores everything except the handshake |
+| Nobody else injects mouse, keyboard or clipboard | Control messages are encrypted and authenticated. Before a device has proven who it is, only the handshake is accepted: anything else ends its connection (D9) |
 | Only paired receivers connect | New receivers need the Mac user's approval and the verification code; paired receivers prove they hold the pairing key |
 | Trust per PC, not all or nothing (D6) | Each paired PC may or may not use the mouse and keyboard and the clipboard; it may connect on its own or need an *Allow*; it may take the display or need a *Move it*. The Mac enforces this and drops (and counts) what a PC may not send. Forgetting a PC disconnects it at once, and a new connection is announced |
 | No pairing requests from strangers (D5) | An unknown device gets a request only while the Mac user opened pairing ("Pair a new PC…", 2 minutes, or until the first PC pairs on a fresh Mac). Outside that, "pairing closed" and a quiet line on the Mac, no dialog. Five failed attempts close pairing |
@@ -20,7 +20,34 @@ can read, inject, modify, replay and drop traffic, and can run their own copy of
 | Recorded traffic stays private later | Fresh ECDH keys per connection (forward secrecy); the long-term pairing key alone does not decrypt old sessions |
 | No replayed or forged video | GCM tag over header and counter; a replay window refuses repeated counters |
 | Keys at rest | Windows: DPAPI (current user). Mac: owner-only file (see limitations) |
-| Logs leak nothing | No keys, verification codes, keystrokes or clipboard text are ever logged |
+| Logs leak nothing, and cannot fill the disk | No keys, verification codes, keystrokes or clipboard text are ever logged. Each log has a size limit, also while the app runs (D9) |
+| What happened can be looked up (D9) | A short record of security events on each side ([below](#security-events-devicesmd-d9)) |
+
+## Who can do what (DEVICES.md D9)
+
+For every kind of attacker: the most they can do, what stops more, and the test that checks it
+or the limit we accept ([Limitations](#limitations-known-accepted-for-now)). "Loopback" runs are
+in `tests/integration/run-loopback.sh`; the unit tests are named by file. Every row was played
+against the real apps.
+
+| # | Who | The most they can do | What stops more | Checked by |
+|---|---|---|---|---|
+| 1 | **Anyone on the network, listening** | See that a Mac runs the app: its chosen name, its ID, the app version and the port ([names on the network](#names-on-the-network-devicesmd-d9)). See when two devices talk, how much, and the message types. | Everything after the handshake is encrypted (AES-256-GCM, keys per connection). The code and the pairing key never cross the network | Loopback `d9-attacks`: a relay records a whole session; the clipboard text and the key are not in it, only the handshake is plaintext. `SecureChannelTests` (vectors). Limits 4 and 7 |
+| 2 | **Someone who recorded a session** and plays it again | Nothing. | A new connection gets a new Mac key, so the recorded proof does not match; video counters are accepted once | Loopback `d9-attacks` (the recorded session played again: no session, no click, no clipboard). `SecureChannelTests` (replay window) |
+| 3 | **A stranger's device that connects to the Mac** (a pretend PC), outside pairing time | Be told "pairing closed"; the Mac shows a quiet line. Hold at most 8 unproven connections for at most 10 s each. | No pairing request (D5). Nothing an unproven connection does touches the PC that shows the display (D4). Anything but the handshake ends its connection; the fifth failure in a minute makes its address wait 30 s (D9). The Mac's memory for addresses and its logs have limits (D9) | Loopback `d4-handoff` (empty, random, half-open connections: no gap in the picture), `d5-pairing`, `d9-attacks` (a click, clipboard, "move the display here", an unknown type, a fake encrypted message, 2 GB announced, another protocol, a click after HELLO, HELLO twice: each connection ends; the address waits; 2,000 messages add no log lines). `ConnectionPolicyTests`, `AttackTests`. Limit 5 |
+| 4 | **A stranger during pairing time** (after *Pair a new PC…*, or on a Mac with no PC paired) | Get one pairing request, with a name it chose, at its turn. It can compute its own code, so only the *Pair* click decides. Each turn of it needs *Not my PC*; five failed turns close pairing. | One request at a time; each code is bound to its own handshake; 5 failed attempts close pairing; 2 minutes | Loopback `d5-pairing` (one at a time, another's code refused, five failures close it, its time). `PairingWindowTests`. Limit 2 |
+| 5 | **Someone in the middle** (an access point of theirs, ARP spoofing) | Drop, delay or cut a connection, or answer "busy", "pairing closed", "not this Mac", "update both" in the Mac's place: the PC waits or asks its user; the display is kept 30 s for a PC that lost its connection. In a new pairing, make the codes match with a chance of 1 in a million. | Every byte of HELLO, KEY_EXCHANGE and KEY_REVEAL is in the transcript; nothing is appended outside it (D9); after the proof everything is encrypted, and plaintext ends the connection; PAIR_ACCEPT's unproven flag cannot replace a key (D9) | Loopback `tampered-id`, `stripped`, `stripped-hello` (a 0.1.0 look-alike: no session); `d9-attacks` (HELLO's features changed: no session; PAIR_ACCEPT's flag flipped: the key is kept; a bit of an encrypted message, a plaintext click after the proof: the connection ends, nothing moves). `AttackTests`, `SecurityTests` (every bit changes the transcript; bytes moved between messages are refused). Limit 5 |
+| 6 | **A pretend Mac** (announced on the network, or at an address the PC remembers or was given) | Be listed under a name of its choice (tagged if it takes another Mac's name; shown with its address and never chosen by itself if it claims the ID of the Mac used last). Show a PC that never paired with it a code request — the code is on that device's screen, not the user's Mac. Answer "pairing closed", "unknown device", "not this Mac": the PC waits or asks. | The Mac's ID and key are proven in the handshake. A record is deleted only by its user or after a proven FORGOTTEN (D3, D6). Before its proof a Mac may send only the handshake (D9). The PC's list holds at most 64 Macs (D9) | Loopback `d3-pretend-new`, `d3-pretend-key` (no code, no session, the record untouched), `d8-two-by-two` (another Mac at the address), `d9-attacks` (FORGOTTEN, PERMISSIONS, DISPLAY_STATE and ACCESS in plaintext, a key that is no key, every PAIR_REJECT reason: the record intact). `AppLogicTests` (two answers with one ID), `SecurityTests` (a flood of made-up Macs) |
+| 7 | **A paired PC with fewer rights** (view only, no clipboard, asked each time, asked before it takes the display) | See the picture once allowed; wait; ask for the display. | The Mac enforces each right itself: input and clipboard it may not send are dropped and counted; none is sent to it | Loopback `d6-rights` (a view-only PC sends clicks and clipboard anyway: all dropped). `DeviceRightsTests`. Limit 8 |
+| 8 | **A paired PC with every right** | What the Mac's user can do with the mouse, keyboard and clipboard, while it shows the display; take the display with Enter (the Mac then offers *Move back*). | That is what pairing grants. Every connection is announced on the Mac; *Forget…* ends it at once | Loopback `d6-rights` (the notice; forgotten: disconnected within a second). Limit 8 |
+| 9 | **A paired PC posing as another paired PC** | Nothing more than itself. | Every PC has its own key | Loopback `impostor` (a wrong key for a known device ID) |
+| 10 | **A forgotten PC that kept its key** (it was away, or its files were copied) | Nothing: to the Mac it is a stranger again ("pairing closed"; while pairing is open, a new request with a new code). | The Mac removed the key; forgetting a connected PC disconnects it | Loopback `d6-rights` (forgotten while connected), `d9-attacks` (forgotten while away, then its old key: no session, no request) |
+| 11 | **A device that knows a PC's device ID** (it is in every HELLO) | Start a handshake in its name, or a goodbye ("forget me"): both fail at the proof. | The device ID only says which key to prove; a goodbye acts after the proof | Loopback `d9-attacks` (a goodbye in A's name without its key: nothing removed) |
+| 12 | **Another Mac the PC is paired with** | See the picture and input of the sessions the PC's user starts with it. | It cannot prove another Mac's ID or key, or make the PC forget one (D3); a PC looking for one Mac uses nothing at another's address (D8) | Loopback `d3-*`, `d8-two-by-two` |
+| 13 | **A program on the Mac** | As the same user: read the pairing keys (a 0600 file) — and the screen anyway. Take port 9876: the Mac moves to the next one and names it. | Another user cannot read the file. Whatever answers on the old port cannot prove the Mac's ID and key | Loopback `d8-ports`; `SeveralDevicesTests`. Limit 3 |
+| 14 | **A program on the PC** | As the same Windows user: use the pairing keys (DPAPI works per user) — and see the receiver's window anyway. | Another user cannot unseal them. The video port is exclusive (D8) | `SecureChannelTests` (DPAPI), `SystemTests`. Limit 3 |
+| 15 | **Someone holding the PC or the Mac** (lost, stolen) | On the PC, with the user's Windows login: what that PC was allowed. On a Mac without FileVault: read the key file from another system. | DPAPI; FileVault. *Forget…* on the other side ends that device's access ([INSTALL.md](INSTALL.md#removing-a-device)) | Forgetting: loopback `d6-rights`, `d9-attacks`. Limit 3 |
+| 16 | **Someone flooding the network or the ports** | Slow or stop the picture, and keep new connections from forming while it lasts. | Forged video packets are rejected before decoding; a flood of messages cannot grow a log past its limit (5 MB, then one old file; the security record 256 KB) | Loopback `d9-attacks` (600 made-up video packets: rejected, the picture goes on; a message flood). `AttackTests`, `SecurityTests` (logs while running). Limit 5 |
 
 ## Construction
 
@@ -156,6 +183,90 @@ D5 narrows *when* a request can appear; the code and the *Pair* click stay as th
 both the code and an approval click", above). Whoever gets a request can compute that request's
 code, so only the click says it is the user's PC.
 
+**The review of D9: found and fixed.** Every row of the table above was played against the real
+apps, and the code read for what an unproven device can reach. Before and after:
+- *PAIR_ACCEPT's "newly paired" flag is outside the Mac's proof.* Its HMAC covers the
+  transcript, not that byte. Before, the PC believed the byte: someone in between who flipped it
+  during an ordinary reconnect made the PC replace its working key with this session's (the
+  next connection then needed a new code), or keep no key after a new pairing. A pairing
+  destroyed on an unproven word: what rule 5 forbids. Now the PC goes by its own handshake (it
+  used the stored key, or the code; KEY_EXCHANGE's mode is in the transcript) and records a
+  mismatch in its security record.
+- *Messages out of turn before the proof.* Before, the Mac dropped a click, clipboard text or an
+  unknown type from a device that had not proven itself, one log line each, and kept reading:
+  within the 10 s of a handshake a stranger could write megabytes into the log. A pretend Mac
+  could do the same to the PC. Now the first message that is not part of the handshake ends the
+  connection, and on the Mac it counts as a failed handshake.
+- *Logs that grow while the app runs.* Before, both logs were rotated only at start; a flood
+  over hours could fill the disk. Now each log moves to `<name>.1` whenever it reaches 5 MB, and
+  what a stranger can repeat is written at most once per interval. The Mac's memory for
+  addresses (failures, pauses, log limits) and the PC's list of announced Macs are capped too,
+  so a flood from many addresses cannot grow them without end.
+- *Bytes after a fixed message.* The Mac took KEY_REVEAL and PAIR_CONFIRM by their first 65 and
+  32 bytes and ignored the rest, which no hash covered. Harmless, but now they must be exactly
+  that long, as the PC sends them. Before the proof, handshake messages are at most 4 KB on the
+  PC too (4 MB before).
+- *Plaintext only for the handshake.* Each side now refuses to send anything else unencrypted,
+  so a mistake elsewhere can never put a click or clipboard text on the wire in the clear.
+- *Checked and left as it is.* The transcript hashes HELLO, KEY_EXCHANGE and KEY_REVEAL one after
+  the other without their lengths, as 0.1.0 does. Someone could move the end of HELLO to the
+  front of KEY_EXCHANGE without changing the hash; but the PC reads KEY_EXCHANGE by position, so
+  the flag and the Mac's key are then out of place and the handshake is refused (`SecurityTests`
+  shows it for every such move). Changing the hash would break every pairing and 0.1.0.
+
+## Names on the network (DEVICES.md D9)
+
+While the Mac app listens (from **Start Capture** to **Stop Capture**), every device on the same
+network can see its Bonjour announcement: the service name "ExternalDisplay-<name>", and in the
+TXT record the name chosen on the Mac, its ID, the app version and the port. The PC needs them to
+list the Mac, to find it again after its address changed, and to tell two Macs apart.
+
+**Decision: no "hide this Mac" for now.** Hiding would announce the Mac only while pairing is
+open, and paired PCs would connect to its remembered address. We decided against it:
+- *It hides nothing that protects the Mac.* The port still answers, and everything that matters
+  is proven in the handshake; a port scan finds the Mac without any announcement.
+- *A hidden Mac is lost when its address changes* (a router restart at home, every café): each PC
+  then needs the address typed in, or pairing opened, which announces it anyway. PCs before D7
+  could not find it at all.
+- *The PC's choice would get worse.* Since D8 the PC prefers a Mac that answers on this network
+  to a remembered address, which is what keeps it on the office Mac at the office. A hidden Mac
+  would lose against any announced one in the same room, and finding it would need the PC to
+  probe remembered addresses, which counts as connections on the Mac (D4).
+- *macOS announces the computer's name itself* (AirPlay Receiver, Handoff, file sharing when it
+  is on).
+
+What to do instead, on a network you do not trust:
+- give the Mac a neutral name in the app (click its name under the preview): only that name is
+  announced, not the computer's;
+- click **Stop Capture** (or quit): nothing is announced and nothing listens;
+- macOS's own announcements are in System Settings → General → AirDrop & Handoff (AirPlay
+  Receiver) and → Sharing.
+
+The ID in the announcement stays the same on every network, so someone who collects
+announcements in several places can tell it is the same Mac (limit 7). Hiding it from strangers
+while paired PCs still recognise it would need an identifier that changes and that only paired
+PCs can resolve: a protocol change, noted for [ROADMAP.md](../ROADMAP.md) R21.
+
+## Security events (DEVICES.md D9)
+
+Each side keeps a short record of what matters for security, beside its log:
+
+| | File | Opens with |
+|---|---|---|
+| Mac | `~/Library/Logs/ExternalDisplay/security.log` (`security-2.log` for a second copy) | 🔍 → **Show Security Events**, or **Paired PCs → Security Events…** |
+| PC | `security.log` next to `ExternalDisplayReceiver.exe` | F8 names it |
+
+One line per event, with the date and time: pairing opened and closed (and why), paired, a
+pairing turned down or not finished, refused (an unknown PC while pairing is closed, a PC that
+did not prove its key, a connection that broke the protocol, an address that failed five times),
+connected, asked and allowed, forgotten (on which side, why), permissions changed, the display
+moved, kept or back; on the PC also a Mac that did not prove its keys, one that is not the Mac
+it looks for, a handshake changed on the way, and a Mac that asked for a new pairing although
+the PC holds its key. Names, short IDs and addresses only: never keys, codes, clipboard text or
+keystrokes. Each record holds 256 KB, then moves to `security.log.1`. What a stranger can repeat
+endlessly is written at most once a minute per address, with the number held back meanwhile
+("(and 37 more like it before)"), so a flood cannot push the real events out.
+
 **Version 1 was not safe.** It sent the PIN, and then the long-term key itself, over the network in
 plaintext, and nothing was encrypted. Version 2 deletes all version 1 pairings on first start, so
 every receiver pairs again once.
@@ -211,6 +322,27 @@ every receiver pairs again once.
   and keys are computed three times: by an independent script, by the Mac
   (`IdentityTests.swift`) and by Windows (`SecureChannelTests.cpp`, `IdentityTests.cpp`). The
   wanted-Mac record of D8 too.
+- **Attacks (D9).** The rows of [the threat table](#who-can-do-what-devicesmd-d9), played by
+  loopback `d9-attacks` in one run against the real Mac sender, while PC A shows the display
+  (it may not stop for more than 100 ms): someone in the middle records A's session (clicks and
+  clipboard text arrive; the recording holds neither the clipboard text nor the key, and only
+  handshake messages are plaintext, both ways) and plays it again (no session, nothing moves);
+  strangers send a click, clipboard text, "move the display here", an unknown type, a fake
+  encrypted message, a 2 GB length, another protocol, a click after HELLO with A's device ID,
+  HELLO twice (each connection ends at once; the address waits after five; 2,000 messages in one
+  connection add no log lines); a goodbye in A's name without A's key (nothing removed); someone
+  in the middle changes PC C's HELLO (no session, nothing deleted), flips PAIR_ACCEPT's flag (C
+  keeps its key and reconnects without a code), changes one bit of an encrypted message or adds
+  a plaintext click after the proof (the Mac ends the connection, nothing moves); C forgotten on
+  the Mac, then its old key ("pairing closed", no request; with pairing open it is asked about,
+  no session); a pretend Mac sends FORGOTTEN, PERMISSIONS, DISPLAY_STATE and ACCESS in plaintext,
+  a key that is no key and every PAIR_REJECT reason (the PC's record intact); 600 made-up video
+  packets (rejected, the picture goes on). Both security records must name these events, and
+  afterwards no log may contain the clipboard text, a code typed or a key (hex or base64). The
+  unit tests: `AttackTests.swift` and `SecurityTests.cpp` (only handshake types before the
+  proof, both ways; every bit of the handshake in the transcript; bytes moved between messages
+  refused; failures from 20,000 addresses; logs and records at their limits while running; a
+  flood of made-up Macs).
 - **Several devices (D8).** The loopback test runs two Macs and two PCs at once. A PC looking for
   Mac 1 at Mac 2's address (one paired with both, one paired with neither, while pairing is open
   there) uses nothing there, and Mac 2 shows nothing: no request, no line. Both PCs vanishing at
@@ -243,9 +375,18 @@ every receiver pairs again once.
    that shows the display, and one address cannot keep the Mac busy for long. An attacker with
    many addresses can still keep new PCs from connecting while the attack lasts; the PC that
    already shows the display keeps it. While pairing is open, a stranger can take its turn in
-   the queue (each turn needs *Not my PC*); five such turns close pairing again.
+   the queue (each turn needs *Not my PC*); five such turns close pairing again. Someone in the
+   middle can answer for the Mac before any proof ("busy", "pairing closed", "not this Mac",
+   "update both"): the PC waits or asks its user, and deletes nothing. A flood of made-up Macs
+   can crowd the PC's list (it holds 64); a remembered or typed address still works.
 6. **Clipboard:** text sent to the other machine is visible there, by design. Turn off clipboard
    use for sensitive content.
+7. **The Mac's ID is announced on every network** while it listens, the same everywhere, so it
+   can be recognised from one network to the next ([names on the network](#names-on-the-network-devicesmd-d9)).
+   The name announced is the one chosen in the app.
+8. **A paired PC is trusted with what it may do.** With mouse and keyboard allowed, it can do what
+   the Mac's user can; while connected, it sees whatever the virtual display shows. Each
+   connection is announced on the Mac and recorded; *Forget…* ends it at once.
 
 ## Reporting
 

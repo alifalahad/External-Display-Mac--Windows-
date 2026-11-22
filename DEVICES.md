@@ -91,7 +91,7 @@ give the git and build commands. I never commit or push. On top of those:
 | D6 | Manage devices and what each may do | **done here, to test on the Mac and 2 PCs** | lists, rename, forget at once, view-only PCs | M | 1 Mac, 2 PCs |
 | D7 | When the PC cannot find the Mac | **done here, to test on the Mac and the PC** | type the address; faster reconnects | M | 1 Mac, 1 PC |
 | D8 | Two of everything: reliability | **done here, to test with 2 PCs and your friend's Mac and PC** | no surprises with several devices | M | 2 PCs; your friend's Mac and PC |
-| D9 | Security review, attack tests, the guide | next | the threat table, each row tested or stated | S–M | — |
+| D9 | Security review, attack tests, the guide | **done here, to look at on the Mac and the PC** | the threat table, each row tested or stated | S–M | — |
 
 Effort: S = one session, M = a few sessions, L = several sessions.
 
@@ -641,6 +641,49 @@ expected behaviour and either an automated test or a checked box from real devic
 
 ## D9 — Security review, attack tests, and the guide
 
+**Status: done here, to look at on the Mac and the PC** (the security events, and the boxes in
+[TESTING.md](docs/TESTING.md#attacks-devicesmd-d9)). What was built:
+- **The threat table** in [docs/SECURITY.md](docs/SECURITY.md#who-can-do-what-devicesmd-d9):
+  16 kinds of attacker, from a listener on the network to someone holding the laptop, each with
+  the most it can do, what stops more, and the test (or the stated limit, eight in all).
+- **Attack tests:** loopback `d9-attacks` plays the rows against the real apps in one run while
+  PC A shows the display (it may not stop for more than 100 ms; measured 25–82 ms): a
+  recorded session (nothing readable, played again: nothing), strangers' messages out of turn,
+  the address pause, a log flood, a forged goodbye, someone in the middle changing HELLO,
+  PAIR_ACCEPT's flag, an encrypted message or adding plaintext, a forgotten PC's old key, a
+  pretend Mac's FORGOTTEN and every refusal, made-up video packets. Then no log may contain the
+  clipboard text, a code or a key. Unit tests: `AttackTests.swift` (6) and `SecurityTests.cpp`
+  (156 checks, new).
+- **Found and fixed:** PAIR_ACCEPT's "newly paired" byte is outside the Mac's proof, and the PC
+  believed it: someone in between could make a PC replace its working key (the next connection
+  needed a new code). The PC now goes by its own handshake. Messages out of turn before the proof
+  were dropped one by one with a log line each (megabytes in 10 s); now the first one ends the
+  connection. Logs grew without limit while the apps ran; now 5 MB, then `.1`. The Mac's memory
+  for addresses and the PC's list of announced Macs are capped. KEY_REVEAL and PAIR_CONFIRM must
+  be exactly their size; handshake messages at most 4 KB on the PC too; each side sends only the
+  handshake in plaintext. And a race in the receiver, found by the attack test under Wine: at the
+  end of a connection it closed the video socket while its video thread still read it. Windows
+  may give that socket's number to the next socket opened, which the old thread then read: a
+  second receiver in one process took the first one's picture. Now the video thread stops first
+  (within its 100 ms receive timeout), then its socket closes.
+- **The tests themselves:** a crash under Wine showed Wine's "client.exe has encountered a
+  serious problem" dialog on the screen of whoever ran the tests; `run-loopback.sh` now turns it
+  off (the crash goes to `client-*.err`). `d9-attacks` is not in the 32-bit default list: there
+  Wine itself crashes in about half of the runs, inside its 32-bit layer (WoW64 on Rosetta), as
+  in D8; `EXDP_MODES=d9-attacks` still runs it.
+- **Names on the network:** decided not to offer "hide this Mac" now, with the reasons and what
+  to do instead ([SECURITY.md](docs/SECURITY.md#names-on-the-network-devicesmd-d9)). A changing
+  ID that only paired PCs recognise is noted for ROADMAP R21.
+- **Security events:** `security.log` on each side (256 KB, then `.1`): pairing opened and
+  closed, paired, refused, forgotten, connected, permissions, the display moved. Mac: 🔍 → Show
+  Security Events (also in the Paired PCs menu); PC: next to the .exe, named on F8.
+- **Guides:** [INSTALL.md](docs/INSTALL.md) (choosing between Macs, pairing a second PC,
+  several PCs, removing a device), [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) (the security
+  events), [PROTOCOL.md](docs/PROTOCOL.md) (before the proof, PAIR_ACCEPT's flag, the
+  transcript), the README.
+- **Still to look at by hand:** the security events on the real Mac and PC after pairing,
+  forgetting and moving the display; a second start of the PC's receiver writing nothing there.
+
 **Prompt:** `Start D9`
 
 **Build.**
@@ -699,6 +742,8 @@ step.
 
 ## After this file
 
-Go on with [ROADMAP.md](ROADMAP.md). Its step R1 (real-hardware check) can also run in between,
-whenever you have the benchmark files. Its step R21 is covered by D6 and D9 here; what remains of
-it is a re-check after the feature steps.
+D1–D9 are done here; what is left is checking them on the real machines (each step's "still to
+check by hand", and the checklists in [TESTING.md](docs/TESTING.md)). Then go on with
+[ROADMAP.md](ROADMAP.md), from R1 (the real-hardware check, whenever you have the benchmark
+files). Its step R21 is covered by D6 and D9 here; what remains of it is a re-check after the
+feature steps.

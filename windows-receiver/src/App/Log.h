@@ -3,8 +3,9 @@
 // Log.h — Structured, leveled logging (Phase 19)
 // =============================================================================
 // Every line: "2026-10-23 14:03:22.123 INFO  [Net] message"
-// Goes to the console and to receiver.log next to the .exe (rotated at 5 MB:
-// the previous file is kept as receiver.log.1).
+// Goes to the console and to receiver.log next to the .exe (5 MB at most: then
+// it becomes receiver.log.1, also while the app runs, so nothing can fill the
+// disk, DEVICES.md D9).
 //
 //   LOG_INFO("Net") << "Connected to " << ip;          // stream style
 //   LOGF_WARN("Decoder", "ProcessInput failed 0x%08lX", (unsigned long)hr);
@@ -26,8 +27,9 @@ enum class LogLevel : int { Trace = 0, Debug, Info, Warning, Error, Critical, Of
 
 namespace Log {
 
-/// Start logging to `filePath` (UTF-8; empty = console only). Rotates an
-/// existing file larger than maxBytes to "<file>.1" first.
+/// Start logging to `filePath` (UTF-8; empty = console only). A file larger
+/// than maxBytes becomes "<file>.1" (replacing the one before), at the start
+/// and whenever it grows past maxBytes.
 bool Init(const std::string& filePath, LogLevel level, uint64_t maxBytes = 5 * 1024 * 1024);
 void Shutdown();
 

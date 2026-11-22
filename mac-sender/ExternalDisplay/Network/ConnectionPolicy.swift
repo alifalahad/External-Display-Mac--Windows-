@@ -12,7 +12,9 @@
 //     pairing waiting for the user within userWithin;
 //   - an address whose handshakes failed failuresBeforePause times within
 //     failureWindow waits `pause`. A connection that sends nothing is not a
-//     failure: it costs little and is evicted first.
+//     failure: it costs little and is evicted first. At most
+//     maxTrackedAddresses addresses are remembered (D9: a flood from many
+//     addresses must not grow the Mac's memory without end).
 // Once it has proven who it is (PAIR_CONFIRM verified, or a pairing approved):
 //   - nobody shows the display → it shows it;
 //   - the PC showing it, again (its device ID: a network drop) → it replaces
@@ -42,6 +44,7 @@ struct ConnectionPolicy {
     static let failureWindow: Double = 60
     static let pause: Double = 30
     static let keepForSeconds: Double = 30
+    static let maxTrackedAddresses = 1024
 
     /// A connection that has not proven who it is yet
     struct Pending: Equatable {
@@ -71,6 +74,8 @@ struct ConnectionPolicy {
 
     private var failures: [String: [Double]] = [:]
     private var pausedUntil: [String: Double] = [:]
+    /// How long such an address waits (`pause`; the loopback test shortens it)
+    var pauseFor: Double = Self.pause
 
     mutating func admit(address: String, now: Double, pending: [Pending]) -> Admit {
         if let until = pausedUntil[address] {
@@ -84,15 +89,42 @@ struct ConnectionPolicy {
         return .refuse("\(Self.maxPending) handshakes are already in progress")
     }
 
-    /// A handshake from this address failed (bad message, wrong key, too slow after HELLO)
-    mutating func recordFailure(address: String, now: Double) {
+    /// A handshake from this address failed (bad message, wrong key, too slow after HELLO).
+    /// True when the address has to wait from now on.
+    @discardableResult
+    mutating func recordFailure(address: String, now: Double) -> Bool {
         var recent = (failures[address] ?? []).filter { now - $0 < Self.failureWindow }
         recent.append(now)
+        var paused = false
         if recent.count >= Self.failuresBeforePause {
-            pausedUntil[address] = now + Self.pause
+            pausedUntil[address] = now + pauseFor
             recent = []
+            paused = true
         }
-        failures[address] = recent
+        failures[address] = recent.isEmpty ? nil : recent
+        if failures.count > Self.maxTrackedAddresses || pausedUntil.count > Self.maxTrackedAddresses {
+            forgetOld(now: now)
+        }
+        return paused
+    }
+
+    /// Addresses remembered for their failures or their pause (tests)
+    var trackedAddresses: Int { Set(failures.keys).union(pausedUntil.keys).count }
+
+    /// Only what still counts; if a flood from many addresses still leaves too
+    /// many, the oldest go first (down to three quarters: not at every failure)
+    private mutating func forgetOld(now: Double) {
+        failures = failures.filter { $0.value.contains { now - $0 < Self.failureWindow } }
+        pausedUntil = pausedUntil.filter { $0.value > now }
+        let keep = Self.maxTrackedAddresses * 3 / 4
+        if failures.count > Self.maxTrackedAddresses {
+            let newest = failures.sorted { ($0.value.last ?? 0) > ($1.value.last ?? 0) }.prefix(keep)
+            failures = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+        }
+        if pausedUntil.count > Self.maxTrackedAddresses {
+            let latest = pausedUntil.sorted { $0.value > $1.value }.prefix(keep)
+            pausedUntil = Dictionary(uniqueKeysWithValues: latest.map { ($0.key, $0.value) })
+        }
     }
 
     func isPaused(_ address: String, now: Double) -> Bool {

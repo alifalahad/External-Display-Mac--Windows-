@@ -46,39 +46,98 @@ for the PC. You don't need Xcode or Visual Studio.
 
 ## Pair them (once)
 
-1. The Mac shows a 6-digit code.
-2. Type it on the PC.
-3. Click **Pair** on the Mac.
+1. The Mac shows a 6-digit code, with the PC's name and address.
+2. Type the code on the PC.
+3. Click **Pair** on the Mac. If the name or address is not your PC's, click **Not my PC**.
 
-From then on they connect without a code.
+From then on they connect without a code. The first PC pairs this way as soon as the Mac app
+starts listening; every later PC needs one click first ([below](#pairing-a-second-pc)).
 
-**Another PC later:** first click **Pair a new PC…** in the Mac app (in the bar under the
-preview). The Mac then lets a new PC pair for 2 minutes. Without that click, a new PC shows
-"Pairing is closed on …": click **Pair a new PC…** on the Mac, then press **Enter** on the PC.
-The first PC pairs without that click, because a Mac with no PC paired yet allows pairing until
-one is.
+## Choosing between Macs
+
+The PC lists every Mac that runs the app on this network, and every Mac it is paired with:
+
+- **The order:** Macs that answer on this network come first, then paired Macs it remembers from
+  elsewhere ("last known address"). The Mac used last is at the top, marked "last used"; each
+  row says "paired" or "new".
+- **Choose** with ↑ ↓ and **Enter**, a click, or the row's number. **F6** brings the list back
+  from anywhere, also during a session.
+- **By itself:** with one Mac it connects after a second. With several, it counts down 3 seconds
+  for the Mac used last, if it is paired and on this network; any key stops the countdown.
+  Several Macs, none used before: it waits for you. It never connects by itself to a Mac it has
+  not paired with while a paired one is listed.
+- **Two Macs with the same name** get a short tag from their ID ("Studio · 3f2a"). Better: give
+  them different names (on the Mac, click its name under the preview).
+- **Moving around** (home and office, a different Mac in each): at each place the Mac that
+  answers there is chosen. The other place's Mac stays in the list with its last address.
+- **Not found** (guest Wi-Fi, offices): press **A** and type the address the Mac app shows under
+  "If the PC cannot find this Mac". The PC remembers it once that Mac has proven who it is.
+- **Switching** to another paired Mac needs no code: the PC keeps a pairing for each.
+
+## Pairing a second PC
+
+A Mac lets a new PC pair only when you ask for it, so nobody else's PC can put a request on your
+screen.
+
+1. On the Mac, click **Pair a new PC…** in the bar under the preview. Pairing is open for
+   2 minutes, or until one PC has paired.
+2. On the new PC, choose the Mac. If the PC shows "Pairing is closed on …", the click came later:
+   press **Enter** on the PC now.
+3. Pair as the first time: the code from the Mac, typed on the PC, then **Pair** on the Mac.
+
+Good to know:
+- One new PC pairs at a time. A second one says "The Mac is busy pairing with another PC" and
+  gets its turn by itself.
+- Five pairings that do not finish (wrong codes, *Not my PC*, a PC that gave up) close pairing.
+  Click **Pair a new PC…** again when your PC is ready.
+- A request you did not expect: click **Not my PC**. Someone who only sees your code cannot use
+  it: the *Pair* click decides.
+- While another PC shows the display, the new PC pairs and then waits; it does not take the
+  display by itself ([several PCs](#several-pcs)).
+
+## Several PCs
+
+- While one PC shows the display, another one that connects waits and says "… is showing on
+  ‘…’. Press Enter to move the display here." **Enter** moves it; the first PC then offers
+  **Enter** to bring it back, and the Mac shows a notice with *Move back*.
+- When the PC that shows the display drops off (it sleeps, its Wi-Fi drops, the Mac sleeps), the
+  Mac keeps the display for it for 30 seconds, so it comes back there. Enter on another PC takes
+  it at once.
+- **What each PC may do:** on the Mac, **Paired PCs (N) → Paired PCs…** lists every paired PC.
+  For each you choose: the mouse and keyboard (off: view only), the clipboard, whether it
+  connects on its own or you are asked (*Allow* / *Not now*), and whether you are asked before
+  it takes the display. You can also rename it and see when it last connected. When a PC
+  connects, the Mac says which one and what it may do.
+- A receiver older than this version cannot wait: it keeps reconnecting until the display is
+  free.
+
+## Removing a device
+
+**A PC, on the Mac:** **Paired PCs (N) → Paired PCs…**, then **Forget…** next to it. A connected
+PC is disconnected at once, and a current receiver forgets that Mac too. To use it again, it
+must pair again (after **Pair a new PC…**).
+
+**A Mac, on the PC:** in the list of Macs, highlight it and press **Delete**, or press **F8**
+for every paired Mac and **Delete** there. The PC asks first. A Mac on this network is told to
+remove the PC as well; one that is not (or has an older app) says so: forget the PC there too.
+
+**A lost or stolen device:** forget it on the other side as above: from then on its pairing
+key is worth nothing. A lost PC's keys are protected by its Windows login; on a lost Mac, by
+FileVault.
+
+**Who connected and when:** each side keeps a short record of security events — pairing opened
+and closed, paired, refused, forgotten, the display moved. On the Mac: 🔍 → **Show Security
+Events**. On the PC: `security.log` next to the .exe.
 
 ## Using it
 
-- On the PC: **F6** goes back to the list of Macs (to choose another one), **F7** changes the
-  name Macs show for this PC, **F11** switches between full screen and a window, **F2** shows
-  the statistics, **Esc** quits.
+- On the PC: **F6** goes back to the list of Macs, **F7** changes the name Macs show for this
+  PC, **F8** lists the paired Macs, **F11** switches between full screen and a window, **F2**
+  shows the statistics, **Esc** quits.
 - On the Mac, click its name in the bar under the preview to change the name PCs show for it.
   Until then both sides use the computer's name.
-- Several Macs: the PC keeps the pairing with each, so switching with **F6** needs no code. In
-  the list, **Delete** forgets a paired Mac (it asks first). If a Mac no longer accepts this PC,
-  the PC asks "Pair again?": **Enter** for yes, **F6** to choose another Mac.
-- Several PCs: while one PC shows the display, another one connecting does not disturb it. The
-  second PC says "… is showing on ‘…’. Press Enter to move the display here." **Enter** moves
-  it; the first PC then offers **Enter** to bring it back, and the Mac shows a notice with
-  *Move back*. A receiver older than this version cannot wait: it keeps reconnecting until the
-  display is free.
-- On the Mac, **Paired PCs (N) → Paired PCs…** lists every paired PC: rename it, see when it
-  last connected, and choose what it may do — the mouse and keyboard (off: view only), the
-  clipboard, whether it connects on its own or you are asked, and whether you are asked before
-  it takes the display. **Forget…** disconnects it at once. When a PC connects, the Mac says so.
-- On the PC, **F8** in the list of Macs shows every paired Mac with when it was last used;
-  **Delete** forgets one, and a Mac on the network is told to remove the PC too.
+- If a Mac no longer accepts this PC, the PC asks "Pair again?": **Enter** for yes, **F6** to
+  choose another Mac. It never forgets a Mac by itself.
 - On the Mac, **Quality** chooses Battery Saver, Balanced or High. High streams 120 frames a
   second if the PC's screen runs at 120 Hz.
 - The virtual display is arranged like any monitor: System Settings → Displays.
@@ -100,3 +159,6 @@ one is.
 - **To report a problem**, send these two files:
   - the PC's `receiver.log`, in the folder with the .exe;
   - the Mac's `sender.log` (in the app's menu: 🔍 → Show Log).
+
+  Neither contains keys, codes, keystrokes or clipboard text. More in
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

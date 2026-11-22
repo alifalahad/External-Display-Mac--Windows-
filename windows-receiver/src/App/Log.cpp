@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +25,8 @@ std::mutex gMutex;
 std::ofstream gFile;
 std::string gFilePath;
 bool gConsole = true;
+uint64_t gMaxBytes = 5 * 1024 * 1024;
+uint64_t gWritten = 0;   // bytes in the file now (D9: it rotates while the app runs too)
 
 std::filesystem::path PathFromUtf8(const std::string& utf8) {
 #if defined(_WIN32)
@@ -52,6 +55,17 @@ std::string Timestamp() {
     return out;
 }
 
+/// The file becomes "<file>.1" (replacing the one before); the caller reopens. gMutex held.
+void RotateLocked(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (gFile.is_open()) gFile.close();
+    auto previous = path;
+    previous += ".1";
+    std::filesystem::remove(previous, ec);
+    std::filesystem::rename(path, previous, ec);
+    gWritten = 0;
+}
+
 int64_t SteadyMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -68,16 +82,15 @@ bool Init(const std::string& filePath, LogLevel level, uint64_t maxBytes) {
 
     std::error_code ec;
     auto path = PathFromUtf8(filePath);
-    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > maxBytes) {
-        auto previous = path;
-        previous += ".1";
-        std::filesystem::remove(previous, ec);
-        std::filesystem::rename(path, previous, ec);
-    }
+    gMaxBytes = maxBytes;
+    gWritten = std::filesystem::exists(path, ec) ? std::filesystem::file_size(path, ec) : 0;
+    if (ec) gWritten = 0;
+    if (gWritten > maxBytes) RotateLocked(path);
     gFile.open(path, std::ios::app);
     if (!gFile.is_open()) return false;
     gFilePath = filePath;
     gFile << "\n";
+    gWritten += 1;
     return true;
 }
 
@@ -138,8 +151,17 @@ void Write(LogLevel level, const char* component, const std::string& message) {
         std::fflush(stream);
     }
     if (gFile.is_open()) {
+        // D9: never more than two files of maxBytes, however much is logged; a
+        // line that would cross the limit starts the next file
+        const uint64_t length = std::strlen(prefix) + message.size() + 1;
+        if (gWritten > 0 && gWritten + length > gMaxBytes) {
+            const auto path = PathFromUtf8(gFilePath);
+            RotateLocked(path);
+            gFile.open(path, std::ios::app);
+        }
         gFile << prefix << message << '\n';
         gFile.flush();   // the line must survive a crash right after it
+        gWritten += length;
     }
 }
 

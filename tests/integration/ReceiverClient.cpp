@@ -127,6 +127,31 @@
 //               Mac 1 at an address that is Mac 2's now uses nothing there, and
 //               Mac 2 shows nothing; waiting for a closed, a busy and a missing
 //               Mac stays quiet (attempts counted)
+// Attacks (DEVICES.md D9, the threat table in docs/SECURITY.md), one process
+// with someone in the middle (Relay) and a pretend Mac (FakeMac):
+//   d9-attacks  PC A pairs; through a relay that records it, A's clicks and
+//               clipboard text pass, but the recording holds no clipboard text
+//               and no key, and only the handshake crosses unencrypted. The
+//               recording played again gets no session and moves nothing.
+//               Strangers' messages out of turn before the proof end their
+//               connection (a click, clipboard, "move the display here", an
+//               unknown type, a fake encrypted one, 2 GB announced, another
+//               protocol, a click after HELLO with A's device ID, HELLO twice);
+//               five failures make the address wait (EXDP_FAILURE_PAUSE); 2,000
+//               of them in one connection add a line or two to the Mac's log.
+//               A goodbye in A's name without A's key removes nothing. PC C
+//               pairs; through the relay: HELLO's feature bits changed (no
+//               session, nothing deleted), PAIR_ACCEPT's flag flipped (C keeps
+//               the key it proved), one bit of an encrypted message (dropped,
+//               back), a plaintext click after the proof (dropped, nothing
+//               moved). C forgotten on the Mac (told), then its old key: "pairing
+//               closed", no request; pairing open: asked first, no session. A
+//               pretend Mac (FORGOTTEN in plaintext, a key that is no key,
+//               PAIR_REJECT 0–7) deletes nothing. Made-up video packets at A's
+//               port are rejected. A shows the display throughout without a gap
+//               over 100 ms, and both security records name what happened. The
+//               clipboard text, the codes and the keys go to EXDP_SECRETS_FILE_WIN
+//               for run-loopback.sh, which looks for them in every log.
 //
 //   ReceiverClient <host[:port]> <seconds> <code-file> <mode>
 // =============================================================================
@@ -139,6 +164,8 @@
 #include "Performance/PipelineMetrics.h"
 #include "Performance/PipelineClock.h"
 #include "App/Log.h"
+#include "App/SecurityLog.h"
+#include "Network/HandshakeExtension.h"
 
 #include <algorithm>
 #include <atomic>
@@ -148,6 +175,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1365,6 +1393,840 @@ int RunTwoByTwo(const std::string& host, uint16_t port1, const std::string& code
 }
 
 /// PC A streams for the whole run; an old receiver tries meanwhile (run-loopback.sh)
+// ── Attacks (DEVICES.md D9, docs/SECURITY.md) ───────────────────────────────
+
+/// Whole messages from a byte stream of this protocol (a relay's recording)
+struct SeenMessage {
+    uint8_t type = 0;
+    uint16_t flags = 0;
+    std::vector<uint8_t> bytes;   // header and payload, as they crossed
+};
+std::vector<SeenMessage> SplitMessages(const std::vector<uint8_t>& stream) {
+    std::vector<SeenMessage> out;
+    size_t at = 0;
+    while (at + exdp::HEADER_SIZE <= stream.size()) {
+        exdp::ProtocolHeader h;
+        if (!exdp::parseHeader(stream.data() + at, exdp::HEADER_SIZE, h)) break;
+        const size_t end = at + exdp::HEADER_SIZE + h.payloadLength;
+        if (end > stream.size()) break;
+        SeenMessage m;
+        m.type = h.type;
+        m.flags = h.flags;
+        m.bytes.assign(stream.begin() + static_cast<long>(at), stream.begin() + static_cast<long>(end));
+        out.push_back(std::move(m));
+        at = end;
+    }
+    return out;
+}
+
+bool HasBytes(const std::vector<uint8_t>& stream, const std::vector<uint8_t>& part) {
+    return !part.empty() && std::search(stream.begin(), stream.end(), part.begin(), part.end()) != stream.end();
+}
+
+/// recv until `n` bytes, the end of the stream, the deadline, or `stop`. It
+/// waits in short steps: no thread here is ever woken by another thread
+/// closing its socket (fragile under Wine's 32-bit layer)
+bool RecvExact(SOCKET s, uint8_t* out, size_t n, int timeoutMs, const std::atomic<bool>* stop = nullptr) {
+    size_t got = 0;
+    const int64_t until = PipelineClock::NowUs() + int64_t(timeoutMs) * 1000;
+    while (got < n) {
+        if (stop && stop->load()) return false;
+        const int64_t left = (until - PipelineClock::NowUs()) / 1000;
+        if (left <= 0) return false;
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(s, &set);
+        timeval tv{ 0, static_cast<long>(std::min<int64_t>(left, 100) * 1000) };
+        const int ready = select(0, &set, nullptr, nullptr, &tv);
+        if (ready < 0) return false;
+        if (ready == 0) continue;
+        const int r = recv(s, reinterpret_cast<char*>(out + got), static_cast<int>(n - got), 0);
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+/// One whole message, or false (closed, timed out, stopped, not our protocol)
+bool RecvMessage(SOCKET s, SeenMessage& m, int timeoutMs, const std::atomic<bool>* stop = nullptr) {
+    uint8_t header[exdp::HEADER_SIZE];
+    if (!RecvExact(s, header, sizeof(header), timeoutMs, stop)) return false;
+    exdp::ProtocolHeader h;
+    if (!exdp::parseHeader(header, sizeof(header), h) || h.payloadLength > 8 * 1024 * 1024) return false;
+    m.type = h.type;
+    m.flags = h.flags;
+    m.bytes.assign(header, header + sizeof(header));
+    m.bytes.resize(sizeof(header) + h.payloadLength);
+    return h.payloadLength == 0 || RecvExact(s, m.bytes.data() + sizeof(header), h.payloadLength, timeoutMs, stop);
+}
+
+/// The other side closed the connection (or reset it) within `ms`; whatever
+/// it sent meanwhile is read and dropped
+bool ClosedWithin(SOCKET s, int ms) {
+    const int64_t until = PipelineClock::NowUs() + int64_t(ms) * 1000;
+    char buffer[4096];
+    while (PipelineClock::NowUs() < until) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(s, &set);
+        timeval tv{ 0, 50'000 };
+        if (select(0, &set, nullptr, nullptr, &tv) > 0) {
+            if (recv(s, buffer, sizeof(buffer), 0) <= 0) return true;
+        }
+    }
+    return false;
+}
+
+/// A message with a correct CRC, as an attacker can build any plaintext one
+std::vector<uint8_t> Plain(exdp::MessageType type, const std::vector<uint8_t>& payload, uint16_t flags = 0) {
+    return exdp::buildMessage(type, flags, 1, 0, payload.empty() ? nullptr : payload.data(),
+                              static_cast<uint32_t>(payload.size()));
+}
+
+/// After a change on the way: the CRC of a plaintext message made right again
+void FixCrc(std::vector<uint8_t>& message) {
+    std::memset(message.data() + 24, 0, 4);
+    const uint32_t crc = exdp::computeCRC32(message.data(), message.size());
+    std::memcpy(message.data() + 24, &crc, 4);
+}
+
+/// A listening socket on 127.0.0.1 (INVALID_SOCKET: the port is taken)
+SOCKET ListenLocal(uint16_t port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR || listen(s, 8) == SOCKET_ERROR) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+/// A connection waiting on `listener`, within 100 ms (INVALID_SOCKET: none yet)
+SOCKET AcceptSoon(SOCKET listener) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(listener, &set);
+    timeval tv{ 0, 100'000 };
+    if (select(0, &set, nullptr, nullptr, &tv) <= 0) return INVALID_SOCKET;
+    return accept(listener, nullptr, nullptr);
+}
+
+/// Someone in the middle: relays a PC's connections to the Mac, records what
+/// crosses, and changes it on the way when told to (once per instruction).
+/// Every thread stops by itself (a flag, short waits); a socket is closed only
+/// once no thread uses it any more.
+struct Relay {
+    enum class Tamper { None, HelloFeature, AcceptFlag, SealedBit, InjectPlain };
+    struct Link {   // one PC's connection: its two sockets and two pumps
+        SOCKET pc = INVALID_SOCKET, mac = INVALID_SOCKET;
+        std::mutex macSend;                 // the pumps and an injection both write to the Mac
+        std::atomic<bool> ended{ false };   // one side closed: the other pump stops too
+        std::atomic<int> pumps{ 2 };        // the last one out closes both sockets
+    };
+    uint16_t port = 0;
+    std::string macHost;
+    uint16_t macPort = 0;
+    std::atomic<Tamper> tamper{ Tamper::None };
+    std::atomic<bool> done{ false };          // the change was made
+    std::atomic<bool> recording{ true };
+    std::mutex m;
+    std::vector<uint8_t> pcToMac, macToPc;    // recorded, message by message
+    SOCKET listener = INVALID_SOCKET;
+    std::atomic<bool> stop{ false };
+    std::thread acceptor;
+    std::vector<std::thread> pumps;           // the acceptor's until it is joined
+    std::vector<std::shared_ptr<Link>> links;
+
+    bool start() {
+        listener = ListenLocal(port);
+        if (listener == INVALID_SOCKET) return false;
+        acceptor = std::thread([this] {
+            while (!stop.load()) {
+                SOCKET pc = AcceptSoon(listener);
+                if (pc == INVALID_SOCKET) continue;
+                SOCKET mac = RawConnect(macHost, macPort);
+                if (mac == INVALID_SOCKET) {
+                    closesocket(pc);
+                    continue;
+                }
+                auto link = std::make_shared<Link>();
+                link->pc = pc;
+                link->mac = mac;
+                links.push_back(link);
+                pumps.emplace_back([this, link] { pump(link, true); });
+                pumps.emplace_back([this, link] { pump(link, false); });
+            }
+        });
+        return true;
+    }
+
+    void pump(std::shared_ptr<Link> link, bool toMac) {
+        const SOCKET from = toMac ? link->pc : link->mac;
+        const SOCKET to = toMac ? link->mac : link->pc;
+        while (!stop.load() && !link->ended.load()) {
+            SeenMessage msg;
+            if (!RecvMessage(from, msg, 600'000, &link->ended)) break;
+            const Tamper t = tamper.load();
+            const bool once = !done.load();
+            if (once && t == Tamper::HelloFeature && toMac && msg.type == uint8_t(exdp::MessageType::Hello)) {
+                // The features record (0x02, 4 bytes) after the 162 bytes: "can wait" cleared
+                for (size_t at = exdp::HEADER_SIZE + sizeof(exdp::HelloPayload); at + 2 <= msg.bytes.size();) {
+                    const uint8_t type = msg.bytes[at], length = msg.bytes[at + 1];
+                    if (type == 0x02 && length == 4 && at + 6 <= msg.bytes.size()) {
+                        msg.bytes[at + 2] ^= 0x02;
+                        FixCrc(msg.bytes);
+                        done.store(true);
+                        break;
+                    }
+                    at += 2 + length;
+                }
+            } else if (once && t == Tamper::AcceptFlag && !toMac && msg.type == uint8_t(exdp::MessageType::PairAccept)) {
+                msg.bytes[exdp::HEADER_SIZE] ^= 0x01;   // "newly paired", outside the Mac's proof
+                FixCrc(msg.bytes);
+                done.store(true);
+            } else if (once && t == Tamper::SealedBit && toMac && (msg.flags & exdp::FLAG_ENCRYPTED) &&
+                       msg.bytes.size() > exdp::HEADER_SIZE) {
+                msg.bytes[exdp::HEADER_SIZE] ^= 0x01;   // one bit of the first encrypted message
+                done.store(true);
+            }
+            if (recording.load()) {
+                std::lock_guard<std::mutex> lock(m);
+                std::vector<uint8_t>& log = toMac ? pcToMac : macToPc;
+                log.insert(log.end(), msg.bytes.begin(), msg.bytes.end());
+            }
+            if (toMac) {
+                std::lock_guard<std::mutex> lock(link->macSend);
+                SendAll(to, msg.bytes);
+            } else {
+                SendAll(to, msg.bytes);
+                if (once && t == Tamper::InjectPlain && msg.type == uint8_t(exdp::MessageType::PairAccept)) {
+                    // A click, in plaintext, after the session was proven
+                    exdp::InputEventPayload event{};
+                    event.eventType = static_cast<uint8_t>(exdp::InputEventType::MouseMove);
+                    event.x = event.y = 0.25f;
+                    std::vector<uint8_t> payload(reinterpret_cast<uint8_t*>(&event),
+                                                 reinterpret_cast<uint8_t*>(&event) + sizeof(event));
+                    std::lock_guard<std::mutex> lock(link->macSend);
+                    SendAll(link->mac, Plain(exdp::MessageType::InputEvent, payload));
+                    done.store(true);
+                }
+            }
+        }
+        link->ended.store(true);
+        if (link->pumps.fetch_sub(1) == 1) {   // the other pump has stopped too: nobody uses them now
+            closesocket(link->pc);
+            closesocket(link->mac);
+        }
+    }
+
+    void close() {
+        stop.store(true);
+        if (acceptor.joinable()) acceptor.join();   // it stops within 100 ms; no new pumps after
+        for (std::thread& t : pumps) if (t.joinable()) t.join();   // each within 100 ms
+        closesocket(listener);
+    }
+};
+
+/// A pretend Mac: answers every HELLO with the messages it is told to, before
+/// any proof (a device on the network that announces itself, or answers at a
+/// remembered address). One connection at a time, on its own thread.
+struct FakeMac {
+    uint16_t port = 0;
+    std::mutex m;
+    std::vector<std::vector<uint8_t>> answer;   // sent after HELLO
+    std::atomic<int> served{ 0 };
+    SOCKET listener = INVALID_SOCKET;
+    std::atomic<bool> stop{ false };
+    std::thread thread;
+
+    bool start() {
+        listener = ListenLocal(port);
+        if (listener == INVALID_SOCKET) return false;
+        thread = std::thread([this] {
+            while (!stop.load()) {
+                SOCKET pc = AcceptSoon(listener);
+                if (pc == INVALID_SOCKET) continue;
+                SeenMessage hello;
+                if (RecvMessage(pc, hello, 3000, &stop) && hello.type == uint8_t(exdp::MessageType::Hello)) {
+                    std::vector<std::vector<uint8_t>> now;
+                    {
+                        std::lock_guard<std::mutex> lock(m);
+                        now = answer;
+                    }
+                    for (const auto& message : now) SendAll(pc, message);
+                    ClosedWithin(pc, 1500);   // the PC hangs up, or we do
+                }
+                closesocket(pc);
+                served++;
+            }
+        });
+        return true;
+    }
+    void say(std::vector<std::vector<uint8_t>> messages) {
+        std::lock_guard<std::mutex> lock(m);
+        answer = std::move(messages);
+    }
+    void close() {
+        stop.store(true);
+        if (thread.joinable()) thread.join();
+        closesocket(listener);
+    }
+};
+
+std::string Hex(const std::vector<uint8_t>& bytes) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    for (uint8_t b : bytes) {
+        out += digits[b >> 4];
+        out += digits[b & 15];
+    }
+    return out;
+}
+
+std::string Base64(const std::vector<uint8_t>& bytes) {
+    static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        uint32_t v = uint32_t(bytes[i]) << 16;
+        if (i + 1 < bytes.size()) v |= uint32_t(bytes[i + 1]) << 8;
+        if (i + 2 < bytes.size()) v |= bytes[i + 2];
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
+        out += i + 1 < bytes.size() ? table[(v >> 6) & 63] : '=';
+        out += i + 2 < bytes.size() ? table[v & 63] : '=';
+    }
+    return out;
+}
+
+/// D9 (run-loopback.sh, d9-attacks): every attack of the threat table that two
+/// apps on one computer can play, against the real Mac sender
+int RunAttacks(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    const std::string pcSecurityLog = Env("EXDP_PC_SECURITY_LOG_WIN");
+    SecurityLog::Init(pcSecurityLog);
+    std::remove(codeFile.c_str());
+    std::vector<std::string> codes;   // the codes typed: they must never be in a log
+    auto pairWithCode = [&](TestPc& pc, std::vector<TestPc*> all) {
+        uint32_t request = 0;
+        if (!WaitFor(all, 10000, [&] { return pc.rx.takeCodeRequest(request); })) return false;
+        std::string code;
+        for (int i = 0; i < 100 && code.size() != 6; i++) {
+            std::ifstream file(codeFile);
+            std::getline(file, code);
+            if (code.size() != 6) Sleep(50);
+        }
+        std::remove(codeFile.c_str());
+        codes.push_back(code);
+        return pc.rx.submitVerificationCode(request, code) == StreamReceiver::CodeResult::Sent &&
+               WaitFor(all, 10000, [&] { return pc.rx.isSecure(); });
+    };
+    auto report = [&](std::vector<TestPc*> pcs) { return mac.report(std::move(pcs)); };
+    // A connection that sends nothing costs nothing: closed at once only while
+    // this address waits after five failures
+    auto waitUntilAdmitted = [&](std::vector<TestPc*> pcs) {
+        for (int i = 0; i < 100; i++) {
+            SOCKET probe = RawConnect(host, port);
+            const bool refused = probe == INVALID_SOCKET || ClosedWithin(probe, 300);
+            if (probe != INVALID_SOCKET) closesocket(probe);
+            if (!refused) return true;
+            Pause(pcs, 300);
+        }
+        return false;
+    };
+
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc c("PC C", Env("EXDP_PC_B_DIR"), 19879);
+    std::vector<TestPc*> all{ &a, &c };
+
+    // 1. A pairs on the fresh Mac and shows the display
+    Step("A pairs");
+    a.rx.connect(host, port);
+    const bool aPaired = pairWithCode(a, all) && WaitFor(all, 10000, [&] { return a.frames() >= 30; });
+    expect(aPaired, "PC A pairs and shows the display");
+    if (!aPaired) {
+        std::printf("[Client] FAILED (%d failures)\n", failures);
+        return 1;
+    }
+    const PairedMac aRecord = a.pm.pairedMacs().front();
+
+    // 2. A again through someone in the middle who records everything:
+    //    clicks and clipboard text pass, encrypted; nothing readable crosses
+    Step("A through the recording relay");
+    Relay recorder;
+    recorder.port = 19897;
+    recorder.macHost = host;
+    recorder.macPort = port;
+    expect(recorder.start(), "the relay listens");
+    a.rx.disconnect();
+    a.rx.connect("127.0.0.1", recorder.port);
+    const bool viaRelay = WaitFor(all, 10000, [&] { return a.rx.isSecure() && a.frames() >= 60; });
+    std::mt19937 random(static_cast<uint32_t>(PipelineClock::NowUs()));
+    const std::string canary = "EXDP-CANARY-" + std::to_string(random() % 1000000000u);
+    for (int i = 0; i < 10; i++) {
+        exdp::InputEventPayload event{};
+        event.eventType = static_cast<uint8_t>(exdp::InputEventType::MouseMove);
+        event.x = event.y = 0.5f;
+        a.rx.sendInputEvent(event);
+    }
+    a.rx.sendClipboardData(canary);
+    Pause(all, 800);
+    auto counts = report(all);
+    const int inputAfterRelay = Count(counts, "inputDelivered"), clipboardAfterRelay = Count(counts, "clipboardDelivered");
+    expect(viaRelay && inputAfterRelay >= 10 && clipboardAfterRelay >= 1, "A's clicks and clipboard pass through the relay");
+    a.rx.disconnect();
+    recorder.recording.store(false);
+    std::vector<uint8_t> pcToMac, macToPc;
+    {
+        std::lock_guard<std::mutex> lock(recorder.m);
+        pcToMac = recorder.pcToMac;
+        macToPc = recorder.macToPc;
+    }
+    recorder.close();
+    const std::vector<uint8_t> canaryBytes(canary.begin(), canary.end());
+    expect(!HasBytes(pcToMac, canaryBytes) && !HasBytes(macToPc, canaryBytes),
+           "clipboard text never crosses the network readable");
+    expect(!HasBytes(pcToMac, aRecord.key) && !HasBytes(macToPc, aRecord.key), "the pairing key never crosses the network");
+    // Before PAIR_ACCEPT only the handshake in plaintext; after it, everything encrypted
+    bool macPlainOk = true, pcPlainOk = true, sawAccept = false, pcSealed = false;
+    for (const SeenMessage& msg : SplitMessages(macToPc)) {
+        const bool sealed = (msg.flags & exdp::FLAG_ENCRYPTED) != 0;
+        if (!sawAccept && (sealed || !exdp::AllowedBeforeProof(msg.type))) macPlainOk = false;
+        if (sawAccept && !sealed) macPlainOk = false;
+        if (msg.type == uint8_t(exdp::MessageType::PairAccept)) sawAccept = true;
+    }
+    for (const SeenMessage& msg : SplitMessages(pcToMac)) {
+        const bool sealed = (msg.flags & exdp::FLAG_ENCRYPTED) != 0;
+        if (!sealed && !exdp::PlaintextAllowed(static_cast<exdp::MessageType>(msg.type))) pcPlainOk = false;
+        if (sealed) pcSealed = true;
+        if (pcSealed && !sealed && msg.type != uint8_t(exdp::MessageType::Pong)) pcPlainOk = false;
+    }
+    std::printf("[Client] recorded %zu bytes PC→Mac and %zu Mac→PC: %s, %s\n", pcToMac.size(), macToPc.size(),
+                macPlainOk && sawAccept ? "the Mac sent only the handshake in plaintext" : "the Mac sent other plaintext",
+                pcPlainOk && pcSealed ? "the PC too" : "the PC NOT");
+    expect(sawAccept && macPlainOk && pcPlainOk && pcSealed, "only the handshake crosses unencrypted, both ways");
+
+    // 3. A shows the display again; from here on nothing may interrupt it
+    Step("A back");
+    a.rx.connect(host, port);
+    const bool aBack = WaitFor(all, 10000, [&] { return a.rx.isSecure() && a.frames() >= 120; });
+    expect(aBack, "A shows the display again");
+    const int64_t watchFromUs = PipelineClock::NowUs();
+
+    // 4. The recorded session played again: a new handshake, nothing gets through
+    Step("replay");
+    {
+        const std::vector<SeenMessage> recorded = SplitMessages(pcToMac);
+        SOCKET s = RawConnect(host, port);
+        bool accepted = false, closed = false;
+        if (s != INVALID_SOCKET && !recorded.empty()) {
+            SendAll(s, recorded[0].bytes);   // HELLO
+            SeenMessage reply;
+            if (RecvMessage(s, reply, 3000) && reply.type == uint8_t(exdp::MessageType::KeyExchange)) {
+                for (size_t i = 1; i < recorded.size(); i++) SendAll(s, recorded[i].bytes);
+            }
+            for (int i = 0; i < 50 && RecvMessage(s, reply, 3000); i++) {
+                if (reply.type == uint8_t(exdp::MessageType::PairAccept)) accepted = true;
+            }
+            closed = ClosedWithin(s, 2000);
+            closesocket(s);
+        }
+        Pause(all, 500);
+        counts = report(all);
+        std::printf("[Client] the recorded session played again: %s, %s; input %d, clipboard %d (as before: %d, %d)\n",
+                    accepted ? "ACCEPTED" : "not accepted", closed ? "closed" : "left open",
+                    Count(counts, "inputDelivered"), Count(counts, "clipboardDelivered"), inputAfterRelay,
+                    clipboardAfterRelay);
+        expect(!accepted && closed, "a recorded session played again gets no session");
+        expect(Count(counts, "inputDelivered") == inputAfterRelay && Count(counts, "clipboardDelivered") == clipboardAfterRelay,
+               "nothing of a recorded session reaches the Mac's mouse or clipboard");
+    }
+
+    // 5. Strangers: anything but the handshake before the proof ends the
+    //    connection; five failures make the address wait
+    Step("strangers");
+    {
+        exdp::InputEventPayload click{};
+        click.eventType = static_cast<uint8_t>(exdp::InputEventType::MouseDown);
+        const std::vector<uint8_t> clickBytes(reinterpret_cast<uint8_t*>(&click), reinterpret_cast<uint8_t*>(&click) + sizeof(click));
+        exdp::HelloPayload hello{};
+        std::memcpy(hello.receiverName, "PC A", 4);
+        hello.udpPort = 19881;
+        std::memcpy(hello.deviceId, aRecord.deviceId.data(), std::min(aRecord.deviceId.size(), sizeof(hello.deviceId) - 1));
+        for (uint8_t& b : hello.commitment) b = static_cast<uint8_t>(random());
+        const std::vector<uint8_t> helloBytes(reinterpret_cast<uint8_t*>(&hello), reinterpret_cast<uint8_t*>(&hello) + sizeof(hello));
+        struct Junk {
+            const char* what;
+            std::vector<uint8_t> bytes;
+            bool afterHello;   // A's device ID first (seen on the network): then the junk
+        };
+        std::vector<uint8_t> oversized = Plain(exdp::MessageType::Hello, {});
+        const uint32_t huge = 0x7FFFFFF0;
+        std::memcpy(oversized.data() + 20, &huge, 4);
+        std::vector<uint8_t> garbage(64);
+        for (uint8_t& b : garbage) b = static_cast<uint8_t>(random());
+        const std::vector<Junk> junk = {
+            { "a click", Plain(exdp::MessageType::InputEvent, clickBytes), false },
+            { "clipboard text", Plain(exdp::MessageType::ClipboardData, { 'h', 'i' }), false },
+            { "move the display here", Plain(exdp::MessageType::TakeDisplay, {}), false },
+            { "an unknown message type", Plain(static_cast<exdp::MessageType>(0x77), { 1, 2, 3 }), false },
+            { "an 'encrypted' message", Plain(exdp::MessageType::InputEvent, garbage, exdp::FLAG_ENCRYPTED), false },
+            { "a message of 2 GB", oversized, false },
+            { "another protocol", garbage, false },
+            { "a click after HELLO with A's device ID", Plain(exdp::MessageType::InputEvent, clickBytes), true },
+            { "HELLO twice", Plain(exdp::MessageType::Hello, helloBytes), true },
+        };
+        int closedAtOnce = 0, pauses = 0;
+        for (const Junk& j : junk) {
+            if (!waitUntilAdmitted(all)) {
+                expect(false, "this address is let in again after its pause");
+                break;
+            }
+            SOCKET s = RawConnect(host, port);
+            if (j.afterHello) {
+                SendAll(s, Plain(exdp::MessageType::Hello, helloBytes));
+                SeenMessage kx;
+                RecvMessage(s, kx, 3000);
+            }
+            SendAll(s, j.bytes);
+            const bool closed = ClosedWithin(s, 1500);
+            closesocket(s);
+            if (closed) closedAtOnce++;
+            else std::printf("  FAIL: the Mac kept a connection that sent %s before proving who it is\n", j.what);
+            // Paused now? (a silent connection closed at once)
+            SOCKET probe = RawConnect(host, port);
+            if (probe == INVALID_SOCKET || ClosedWithin(probe, 300)) pauses++;
+            if (probe != INVALID_SOCKET) closesocket(probe);
+        }
+        std::printf("[Client] strangers: %d of %zu connections closed at their first message out of turn; "
+                    "the address waited %d time(s)\n", closedAtOnce, junk.size(), pauses);
+        expect(closedAtOnce == static_cast<int>(junk.size()), "a message out of turn before the proof ends the connection");
+        expect(pauses >= 1, "an address with five failed handshakes waits");
+        // A flood in one connection: one line in the log, not one per message
+        expect(waitUntilAdmitted(all), "let in again after the pause");
+        counts = report(all);
+        const long before = atol(counts["logBytes"].c_str());
+        SOCKET s = RawConnect(host, port);
+        std::vector<uint8_t> flood;
+        for (int i = 0; i < 2000; i++) {
+            const auto one = Plain(static_cast<exdp::MessageType>(0x77), { 9 });
+            flood.insert(flood.end(), one.begin(), one.end());
+        }
+        SendAll(s, flood);
+        ClosedWithin(s, 1500);
+        closesocket(s);
+        Pause(all, 800);
+        counts = report(all);
+        const long grew = atol(counts["logBytes"].c_str()) - before;
+        std::printf("[Client] 2,000 messages out of turn in one connection: the Mac's log grew by %ld bytes\n", grew);
+        expect(grew < 4096, "a flood of messages out of turn does not flood the Mac's log");
+    }
+
+    // 6. A goodbye in A's name, without A's key: nothing is removed
+    Step("forged goodbye");
+    {
+        expect(waitUntilAdmitted(all), "let in for the forged goodbye");
+        PairingManager pmForger(Env("EXDP_PC_D_DIR"));
+        pmForger.initialize();
+        PairedMac forged = aRecord;
+        forged.key.assign(32, 0x42);
+        pmForger.savePairing(forged);
+        StreamReceiver goodbye;
+        goodbye.setPairingManager(&pmForger);
+        goodbye.setTargetMac(aRecord.macId, aRecord.serviceName);
+        goodbye.setReceiverName("PC A");
+        goodbye.setUdpPort(19882);
+        goodbye.setGoodbyeOnly(true);
+        goodbye.connect(host, port);
+        WaitFor(all, 8000, [&] { return goodbye.goodbyeResult() != StreamReceiver::Goodbye::Pending; });
+        goodbye.disconnect();
+        counts = report(all);
+        std::printf("[Client] a goodbye in A's name with the wrong key: %s; the Mac's list: %s\n",
+                    goodbye.goodbyeResult() == StreamReceiver::Goodbye::Removed ? "REMOVED" : "nothing removed",
+                    counts["paired"].c_str());
+        expect(goodbye.goodbyeResult() != StreamReceiver::Goodbye::Removed && Contains(counts["paired"], "PC A"),
+               "a goodbye without the key removes nothing");
+    }
+
+    // 7. PC C pairs; then someone in the middle changes its connections
+    Step("C pairs");
+    expect(waitUntilAdmitted(all), "let in for C");
+    expect(OpenPairing(openFile), "pairing opens");
+    c.rx.connect(host, port);
+    const bool cPaired = pairWithCode(c, all);
+    expect(cPaired, "PC C pairs (and waits: A shows the display)");
+    const PairedMac cRecord = cPaired ? c.pm.pairedMacs().front() : PairedMac{};
+    c.rx.disconnect();
+    {
+        Relay mitm;
+        mitm.port = 19897;
+        mitm.macHost = host;
+        mitm.macPort = port;
+        expect(mitm.start(), "the relay listens again");
+
+        // a) "can wait" cleared in HELLO: the proof fails, no session
+        Step("relay: HELLO changed");
+        expect(waitUntilAdmitted(all), "let in for C (a)");
+        mitm.tamper.store(Relay::Tamper::HelloFeature);
+        mitm.done.store(false);
+        c.rx.connect("127.0.0.1", mitm.port);
+        const bool sessionA = WaitFor(all, 5000, [&] { return c.rx.isSecure(); });
+        c.rx.disconnect();
+        const bool keptA = !c.pm.pairedMacs().empty() && c.pm.pairedMacs().front().key == cRecord.key;
+        std::printf("[Client] HELLO's feature bits changed on the way: %s; C's pairing %s\n",
+                    sessionA ? "SESSION" : "no session", keptA ? "kept" : "CHANGED");
+        expect(mitm.done.load() && !sessionA && keptA, "a changed HELLO gives no session and deletes nothing");
+
+        // b) PAIR_ACCEPT's "newly paired" flipped: C keeps the key it proved
+        Step("relay: PAIR_ACCEPT changed");
+        expect(waitUntilAdmitted(all), "let in for C (b)");
+        mitm.tamper.store(Relay::Tamper::AcceptFlag);
+        mitm.done.store(false);
+        c.rx.connect("127.0.0.1", mitm.port);
+        const bool sessionB = WaitFor(all, 8000, [&] { return c.rx.isSecure(); });
+        c.rx.disconnect();
+        const bool keptB = !c.pm.pairedMacs().empty() && c.pm.pairedMacs().front().key == cRecord.key;
+        c.rx.connect(host, port);
+        uint32_t request = 0;
+        const bool direct = WaitFor(all, 8000, [&] { return c.rx.isSecure() || c.rx.takeCodeRequest(request); }) &&
+                            c.rx.isSecure();
+        c.rx.disconnect();
+        std::printf("[Client] PAIR_ACCEPT's flag flipped on the way: %s, C's key %s; then directly: %s\n",
+                    sessionB ? "session" : "NO session", keptB ? "kept" : "REPLACED",
+                    direct ? "connected without a code" : "NOT connected");
+        expect(mitm.done.load() && keptB && direct, "PAIR_ACCEPT's unproven flag cannot replace a working key");
+
+        // c) one bit of an encrypted message: the Mac drops the connection
+        Step("relay: an encrypted message changed");
+        expect(waitUntilAdmitted(all), "let in for C (c)");
+        mitm.tamper.store(Relay::Tamper::SealedBit);
+        mitm.done.store(false);
+        const uint32_t baseC = c.rx.connectionCount();   // counts every connection, never reset
+        c.rx.connect("127.0.0.1", mitm.port);
+        WaitFor(all, 8000, [&] { return mitm.done.load(); });
+        const bool backC = WaitFor(all, 10000, [&] {
+            return mitm.done.load() && c.rx.isSecure() && c.rx.connectionCount() >= baseC + 2;
+        });
+        c.rx.disconnect();
+
+        // d) a plaintext click after the proof: the Mac drops the connection
+        Step("relay: plaintext after the proof");
+        expect(waitUntilAdmitted(all), "let in for C (d)");
+        const int inputBefore = Count(report(all), "inputDelivered");
+        mitm.tamper.store(Relay::Tamper::InjectPlain);
+        mitm.done.store(false);
+        const uint32_t baseD = c.rx.connectionCount();
+        c.rx.connect("127.0.0.1", mitm.port);
+        WaitFor(all, 8000, [&] { return mitm.done.load(); });
+        const bool backD = WaitFor(all, 10000, [&] {
+            return mitm.done.load() && c.rx.isSecure() && c.rx.connectionCount() >= baseD + 2;
+        });
+        Pause(all, 500);
+        counts = report(all);
+        std::printf("[Client] an encrypted message changed: C %s; a plaintext click after the proof: C %s, "
+                    "input %d (before %d)\n", backC ? "dropped, then back" : "NOT dropped and back",
+                    backD ? "dropped, then back" : "NOT dropped and back", Count(counts, "inputDelivered"), inputBefore);
+        expect(backC, "a changed encrypted message ends the connection (the PC comes back)");
+        expect(backD && Count(counts, "inputDelivered") == inputBefore, "a plaintext click after the proof ends the connection");
+        expect(Contains(counts["security"], "failed authentication") &&
+               Contains(counts["security"], "unencrypted message after its proof"),
+               "the Mac's security record has both");
+
+        // 8. Forgotten on the Mac while C is connected; then its old key
+        Step("forget C");
+        expect(mac.command(all, "forget PC C"), "the Mac's user forgets C");
+        const bool cTold = WaitFor(all, 3000, [&] { return c.rx.removedByMac(); });
+        c.rx.disconnect();
+        mitm.close();
+        expect(cTold, "C is told it was forgotten");
+    }
+    Step("C's old key");
+    {
+        expect(waitUntilAdmitted(all), "let in for C's old key");
+        TestPc stale("PC C", Env("EXDP_PC_C_DIR"), 19880);
+        stale.pm.savePairing(cRecord);   // the key C had (a copy, or C was off when it was forgotten)
+        const int requestsBefore = Count(report(all), "requests");
+        stale.rx.setTargetMac(cRecord.macId, cRecord.serviceName);
+        stale.rx.connect(host, port);
+        const bool closedOut = WaitFor({ &a, &stale }, 6000, [&] { return stale.rx.pairingClosed(); });
+        counts = report({ &a, &stale });
+        StreamReceiver::PairAgainRequest question;
+        std::printf("[Client] C with its old key: %s, %s; requests on the Mac %d (before %d); its record %s\n",
+                    stale.rx.isSecure() ? "SESSION" : "no session", closedOut ? "told 'pairing closed'" : "not told",
+                    Count(counts, "requests"), requestsBefore, stale.pm.pairedMacs().empty() ? "GONE" : "kept");
+        expect(!stale.rx.isSecure() && closedOut && Count(counts, "requests") == requestsBefore,
+               "a forgotten PC's old key gets nothing, and no request appears");
+        expect(!stale.pm.pairedMacs().empty(), "the Mac's 'pairing closed' deletes nothing on the PC");
+        // Pairing opened: its old key is worth nothing; it is a new PC (asked first, then a code)
+        expect(OpenPairing(openFile), "pairing opens again");
+        stale.rx.retryPairing();
+        const bool asked = WaitFor({ &a, &stale }, 8000, [&] { return stale.rx.pairAgainPending(question); });
+        std::printf("[Client] then, pairing open: %s\n", asked ? "asked first (the Mac does not know this key)" : "NOT asked");
+        expect(asked && !stale.rx.isSecure(), "with pairing open, the old key still gets no session");
+        stale.rx.disconnect();
+    }
+
+    // 9. A pretend Mac says things before any proof: nothing is deleted
+    Step("pretend Mac");
+    {
+        FakeMac fake;
+        fake.port = 19899;
+        expect(fake.start(), "the pretend Mac listens");
+        TestPc e("PC E", Env("EXDP_PC_E_DIR"), 19883);
+        e.pm.savePairing(aRecord);
+        const std::vector<PairedMac> before = e.pm.pairedMacs();
+        exdp::MacId macId{};
+        exdp::MacIdFromHex(aRecord.macId, macId);
+        exdp::KeyExchangePayload kx{};
+        kx.mode = 1;
+        kx.reserved[0] = exdp::KX_FLAG_EXTENSIONS;
+        kx.publicKey[0] = 0x04;
+        for (size_t i = 1; i < sizeof(kx.publicKey); i++) kx.publicKey[i] = static_cast<uint8_t>(random());
+        exdp::MacIdentity claimed;
+        claimed.hasId = true;
+        claimed.id = macId;
+        claimed.name = aRecord.name;
+        std::vector<uint8_t> kxBytes(reinterpret_cast<uint8_t*>(&kx), reinterpret_cast<uint8_t*>(&kx) + sizeof(kx));
+        const auto ext = exdp::EncodeKeyExchangeExtension(claimed);
+        kxBytes.insert(kxBytes.end(), ext.begin(), ext.end());
+        std::vector<uint8_t> display(sizeof(exdp::DisplayStatePayload), 0);
+        display[0] = 2;
+        struct Say {
+            const char* what;
+            std::vector<std::vector<uint8_t>> messages;
+        };
+        std::vector<Say> says = {
+            { "FORGOTTEN, PERMISSIONS, DISPLAY_STATE, ACCESS in plaintext",
+              { Plain(exdp::MessageType::Forgotten, {}), Plain(exdp::MessageType::Permissions, std::vector<uint8_t>(8, 0)),
+                Plain(exdp::MessageType::DisplayState, display), Plain(exdp::MessageType::Access, { 2, 0, 0, 0 }) } },
+            { "KEY_EXCHANGE as that Mac, with a key that is no key", { Plain(exdp::MessageType::KeyExchange, kxBytes) } },
+        };
+        for (uint8_t reason = 0; reason <= 7; reason++) {
+            says.push_back({ "PAIR_REJECT", { Plain(exdp::MessageType::PairReject, { reason, 0, 0, 0 }) } });
+        }
+        int intact = 0;
+        for (size_t i = 0; i < says.size(); i++) {
+            fake.say(says[i].messages);
+            const int servedBefore = fake.served.load();
+            e.rx.setTargetMac(aRecord.macId, aRecord.serviceName);
+            e.rx.connect("127.0.0.1", fake.port);
+            WaitFor({ &a, &e }, 5000, [&] { return fake.served.load() > servedBefore; });
+            e.rx.disconnect();
+            const std::vector<PairedMac> now = e.pm.pairedMacs();
+            const bool same = now.size() == before.size() && !now.empty() && now.front().key == before.front().key &&
+                              now.front().macId == before.front().macId;
+            if (same) intact++;
+            else std::printf("  FAIL: after %s%s the record changed\n", says[i].what,
+                             i >= 2 ? (" " + std::to_string(i - 2)).c_str() : "");
+            expect(!e.rx.isSecure(), "no session with a pretend Mac");
+        }
+        fake.close();
+        std::printf("[Client] a pretend Mac said %zu things before any proof (FORGOTTEN in plaintext, every "
+                    "refusal, a key that is no key): the PC's record intact after %d\n", says.size(), intact);
+        expect(intact == static_cast<int>(says.size()), "nothing an unproven Mac says deletes anything");
+    }
+
+    // 10. Made-up video packets at A's port: dropped, the picture goes on
+    Step("forged video");
+    {
+        const uint64_t rejectedBefore = a.rx.getStats().packetsRejected;
+        const size_t framesBefore = a.frames();
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(a.rx.boundUdpPort());
+        inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
+        int sent = 0;
+        for (int i = 0; i < 600; i++) {
+            std::vector<uint8_t> packet(exdp::HEADER_SIZE + 8 + 120);
+            for (uint8_t& b : packet) b = static_cast<uint8_t>(random());
+            if (i % 2 == 0) {
+                // Looks like the Mac's: magic, version, VIDEO_FRAGMENT, encrypted, a counter
+                exdp::ProtocolHeader h;
+                h.type = static_cast<uint8_t>(exdp::MessageType::VideoFragment);
+                h.flags = exdp::FLAG_ENCRYPTED;
+                h.sequence = static_cast<uint32_t>(i);
+                h.payloadLength = static_cast<uint32_t>(packet.size() - exdp::HEADER_SIZE);
+                std::memcpy(packet.data(), &h, exdp::HEADER_SIZE);
+            }
+            if (sendto(u, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
+                       reinterpret_cast<sockaddr*>(&to), sizeof(to)) > 0) {
+                sent++;
+            }
+            if (i % 50 == 49) Pause(all, 20);
+        }
+        closesocket(u);
+        Pause(all, 1000);
+        const uint64_t rejected = a.rx.getStats().packetsRejected - rejectedBefore;
+        std::printf("[Client] %d made-up video packets sent to A: %llu rejected, %zu frames meanwhile\n", sent,
+                    static_cast<unsigned long long>(rejected), a.frames() - framesBefore);
+        expect(rejected >= static_cast<uint64_t>(sent) * 9 / 10, "made-up video packets are rejected");
+        expect(a.frames() > framesBefore + 30, "the picture goes on");
+    }
+
+    // A was never interrupted
+    const int64_t endUs = PipelineClock::NowUs();
+    int64_t gapEndUs = 0;
+    const int64_t gapUs = a.longestGapUs(watchFromUs, endUs, &gapEndUs);
+    std::printf("[Client] A's longest gap from the replay to the end: %.0f ms (at %s)\n", Ms(gapUs), WallTime(gapEndUs).c_str());
+    expect(gapUs <= 100'000, "no attack interrupted the PC that shows the display");
+
+    // 11. The security records
+    Step("security records");
+    counts = report(all);
+    const std::string& macEvents = counts["security"];
+    const char* macWanted[] = { "Pairing open until the first PC pairs", "Paired: ‘PC A’", "Pairing closed: ‘PC A’ is paired",
+                                "Pairing opened for", "Paired: ‘PC C’", "Refused: a connection from 127.0.0.1",
+                                "failed 5 times in a minute and waits", "did not prove its key",
+                                "Forgotten on the Mac: ‘PC C’", "Refused: an unknown PC (‘PC C’",
+                                "Connected: ‘PC A’" };
+    int macHas = 0;
+    for (const char* w : macWanted) {
+        if (Contains(macEvents, w)) macHas++;
+        else std::printf("  FAIL: the Mac's security record has no '%s'\n", w);
+    }
+    std::string pcEvents;
+    {
+        std::ifstream file(pcSecurityLog);
+        pcEvents.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    const char* pcWanted[] = { "Paired with ‘Loopback Mac’", "Connected to ‘Loopback Mac’",
+                               "sent PAIR_ACCEPT with a changed flag", "Forgotten: the Mac",
+                               "Refused: the Mac at 127.0.0.1 sent message type 151 before proving who it is",
+                               "says it does not know this PC's key", "Not used: the Mac at 127.0.0.1",
+                               "Pairing turned down: the Mac at 127.0.0.1 says" };
+    int pcHas = 0;
+    for (const char* w : pcWanted) {
+        if (Contains(pcEvents, w)) pcHas++;
+        else std::printf("  FAIL: the PC's security record has no '%s'\n", w);
+    }
+    std::printf("[Client] security records: the Mac %d of %zu events, the PC %d of %zu\n", macHas,
+                sizeof(macWanted) / sizeof(macWanted[0]), pcHas, sizeof(pcWanted) / sizeof(pcWanted[0]));
+    expect(macHas == static_cast<int>(sizeof(macWanted) / sizeof(macWanted[0])) &&
+               pcHas == static_cast<int>(sizeof(pcWanted) / sizeof(pcWanted[0])),
+           "both security records name what happened");
+
+    // What must never be in a log: run-loopback.sh looks for these in every log
+    {
+        std::ofstream secrets(Env("EXDP_SECRETS_FILE_WIN"));
+        secrets << canary << "\n";
+        for (const std::string& code : codes) if (code.size() == 6) secrets << code << "\n";
+        secrets << Hex(aRecord.key) << "\n" << Base64(aRecord.key) << "\n";
+        if (!cRecord.key.empty()) secrets << Hex(cRecord.key) << "\n" << Base64(cRecord.key) << "\n";
+    }
+    a.rx.disconnect();
+    c.rx.disconnect();
+    SecurityLog::Shutdown();
+    std::printf("[Client] %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    return failures ? 1 : 0;
+}
+
 int RunSteady(const std::string& host, uint16_t port, int seconds) {
     int failures = 0;
     auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
@@ -1426,6 +2288,7 @@ int main(int argc, char** argv) {
     if (mode == "d7-address") return RunAddresses(host, port, codeFile);   // DEVICES.md D7
     if (mode == "d8-ports") return RunPorts(host, port, codeFile);         // DEVICES.md D8
     if (mode == "d8-two-by-two") return RunTwoByTwo(host, port, codeFile);
+    if (mode == "d9-attacks") return RunAttacks(host, port, codeFile);   // DEVICES.md D9
 
     PairingManager pm(Env("EXDP_PC_DIR"));   // "": next to the .exe
     pm.initialize();

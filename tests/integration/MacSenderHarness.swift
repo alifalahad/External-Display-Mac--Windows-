@@ -36,6 +36,9 @@
 //   sleep <seconds>               the Mac sleeps: every connection fails, nothing listens
 // and the report adds: labels (the Paired PCs list), otherMacLookups, requests
 // (pairing requests shown), unknownAttempts, kept (who the display is kept for)
+// D9, attacks: EXDP_FAILURE_PAUSE shortens the time an address that failed five
+// times waits; the report adds logBytes (sender.log so far) and security (the
+// security record, its lines joined by " ¦ ")
 //
 //   harness <seconds> <code-file> <pairing-dir>
 // =============================================================================
@@ -104,6 +107,7 @@ let notMyPc = environment["EXDP_NOT_MY_PC"]
 // D6: what each PC may do, as the Paired PCs window would change it
 if let grace = Double(environment["EXDP_ASK_GRACE"] ?? "") { sender.askGraceSeconds = grace }
 if let keep = Double(environment["EXDP_KEEP_SECONDS"] ?? "") { sender.keepForSeconds = keep }   // D8
+if let pause = Double(environment["EXDP_FAILURE_PAUSE"] ?? "") { sender.setFailurePause(pause) }   // D9
 var requestsSeen = 0, unknownAttempts = 0                       // main queue (D8)
 func pairedListText() -> String {
     pairing.pairedDevices.map { device in
@@ -170,12 +174,22 @@ func runCommand(_ line: String) {
             + "labels=\(pairing.pairedDevices.map(\.label).sorted().joined(separator: ";"))\n"   // D8
             + "otherMacLookups=\(ns.otherMacLookups)\nrequests=\(requestsSeen)\nunknownAttempts=\(unknownAttempts)\n"
             + "kept=\(sender.displayKeptFor ?? "")\n"
+            + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
         }
     default:
         print("[Harness]   unknown command")
     }
+}
+// D9: how much the log holds, and the security record
+func logBytes() -> UInt64 {
+    (try? FileManager.default.attributesOfItem(atPath: Log.filePath))?[.size] as? UInt64 ?? 0
+}
+func securityLines() -> String {
+    SecurityLog.flush()
+    let text = (try? String(contentsOfFile: SecurityLog.filePath, encoding: .utf8)) ?? ""
+    return text.split(separator: "\n").suffix(80).joined(separator: " ¦ ")
 }
 var commandWatcher: DispatchSourceTimer?
 if let file = environment["EXDP_MAC_COMMAND_FILE"] {

@@ -26,6 +26,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/App/Dpi.cpp
     src/App/CrashHandler.cpp
     src/App/Log.cpp
+    src/App/SecurityLog.cpp
     src/App/Options.cpp
     src/App/Settings.cpp
     src/App/StatusText.cpp
@@ -118,6 +119,8 @@ endif()
 #   .\build\IdentityTests.exe          handshake extensions, names, IDs, settings and pairing files (D2)
 #   .\build\PairingTests.exe           every paired Mac: the store, the update from 0.1.0, which key when (D3)
 #   .\build\SystemTests.exe            one receiver per session, the video port when another program has it (D8)
+#   .\build\SecurityTests.exe          the attack checks of the threat table: handshake bytes, what may come
+#                                      before the proof, logs that cannot fill the disk, the security record (D9)
 #   ctest --test-dir build -C Release    all of them
 option(EXDP_BUILD_TESTS "Build unit tests" OFF)
 if(EXDP_BUILD_TESTS)
@@ -189,8 +192,19 @@ if(EXDP_BUILD_TESTS)
         src/Network/UdpPort.cpp
     )
     target_link_libraries(SystemTests PRIVATE ws2_32 iphlpapi user32)
+    add_executable(SecurityTests
+        tests/SecurityTests.cpp
+        src/App/Log.cpp
+        src/App/SecurityLog.cpp
+        src/Security/Crypto.cpp
+        src/Security/SecureChannel.cpp
+        src/Network/HandshakeExtension.cpp
+        src/Discovery/MdnsMessage.cpp
+        src/Discovery/ServiceTable.cpp
+    )
+    target_link_libraries(SecurityTests PRIVATE bcrypt crypt32)
     foreach(test PipelineMetricsTests AppLogicTests SecureChannelTests PointerTests DisplayTests NetworkTests
-                 DiscoveryTests IdentityTests PairingTests SystemTests)
+                 DiscoveryTests IdentityTests PairingTests SystemTests SecurityTests)
         target_include_directories(${test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_definitions(${test} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
         if(MSVC)

@@ -431,4 +431,42 @@ inline bool parseHeader(const void* data, size_t length, ProtocolHeader& out) {
     return out.magic == PROTOCOL_MAGIC;
 }
 
+// ── Before the proof (DEVICES.md D9; the Mac's rules are in Protocol.swift) ──
+
+/// A message before the session is proven is part of the handshake: small
+/// (the Mac's limit too; after the proof 4 MB, for the clipboard)
+constexpr uint32_t MAX_HANDSHAKE_PAYLOAD = 4096;
+
+/// From a Mac that has not proven who it is: the handshake and keepalives.
+/// Anything else (an unknown type too) ends the connection.
+inline bool AllowedBeforeProof(uint8_t type) {
+    switch (static_cast<MessageType>(type)) {
+        case MessageType::KeyExchange:
+        case MessageType::PairAccept:
+        case MessageType::PairReject:
+        case MessageType::Ping:
+        case MessageType::Pong:
+        case MessageType::Disconnect:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// What this PC sends unencrypted, before PAIR_ACCEPT: the handshake and
+/// keepalives; never input, clipboard or anything else
+inline bool PlaintextAllowed(MessageType type) {
+    switch (type) {
+        case MessageType::Hello:
+        case MessageType::KeyReveal:
+        case MessageType::PairConfirm:
+        case MessageType::Ping:
+        case MessageType::Pong:
+        case MessageType::Disconnect:
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace exdp

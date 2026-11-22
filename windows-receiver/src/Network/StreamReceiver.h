@@ -276,6 +276,7 @@ public:
         uint64_t parityPackets = 0;      // docs/SMOOTHNESS.md, step 5
         uint64_t fragmentsRebuilt = 0;   // lost fragments rebuilt from parity
         uint64_t framesRebuilt = 0;      // frames that needed it
+        uint64_t packetsRejected = 0;    // not of this session: unencrypted, forged or replayed (D9)
         uint32_t queuingDelayUs = 0;     // step 6: the latest RATE_FEEDBACK figure
         RateState rateState = RateState::Normal;
         uint64_t framesExpected = 0;   // from Mac frame numbers (gaps = whole frames lost)
@@ -374,6 +375,7 @@ private:
     bool udpBind();
     void udpReceiveLoop();
     void trackUdpSequence(uint32_t sequence);
+    void countRejectedPacket();
 
     /// Handle control messages
     void handleWelcome(const std::vector<uint8_t>& payload);
@@ -438,6 +440,10 @@ private:
     std::unique_ptr<crypto::EcdhKeyPair> m_ephemeral;
     crypto::Bytes m_helloBytes;                 // as sent: 162 bytes and the extension (D2)
     std::unique_ptr<SessionKeys> m_handshakeKeys;
+    // D9: a new pairing (the code) or the stored key: what this PC did, not
+    // PAIR_ACCEPT's flag (no proof covers that byte)
+    bool m_handshakeIsNewPairing = false;
+    std::atomic<int64_t> m_recordedRights{-1};   // D9: permissions last written to the security record
     exdp::MacIdentity m_macIdentity;            // from KEY_EXCHANGE (D2)
     bool m_macIdentityVerified = false;         // PAIR_ACCEPT proved the transcript
     // Which pairing (D3; m_handshakeMutex): set per session, kept over reconnects
@@ -511,6 +517,11 @@ private:
 
     std::thread m_networkThread;
     std::thread m_udpThread;
+    // D9: the video thread stops before its socket is closed. A socket closed
+    // under a thread still reading it lets the next socket opened get its
+    // number (seen under Wine: a second receiver in one process then took the
+    // first one's video).
+    std::atomic<bool> m_udpStop{false};
 
     FrameCallback m_frameCallback;
     StreamInfoCallback m_streamInfoCallback;

@@ -273,9 +273,10 @@ final class PairingManager: ObservableObject {
         devices[deviceId] = stored
         lock.unlock()
         save()
-        Log.info(.pairing, "'\(stored.shownName)' may now use: \(permissions.summary)"
-                 + (permissions.connectsOnItsOwn ? "" : "; asked each time it connects")
-                 + (permissions.askBeforeTakingDisplay ? "; asked before it takes the display" : ""))
+        let what = permissions.summary + (permissions.connectsOnItsOwn ? "" : "; asked each time it connects")
+            + (permissions.askBeforeTakingDisplay ? "; asked before it takes the display" : "")
+        Log.info(.pairing, "'\(stored.shownName)' may now use: \(what)")
+        SecurityLog.record("Permissions changed: ‘\(stored.shownName)’ may use \(what)")
     }
 
     /// The name the Mac shows for this PC. Empty: the PC's own name again.
@@ -307,13 +308,15 @@ final class PairingManager: ObservableObject {
     }
 
     /// Forget a receiver: it must pair again
-    func unpair(deviceId: String) {
+    /// why: for the security record (D9), e.g. "on the Mac"
+    func unpair(deviceId: String, why: String = "on the Mac") {
         lock.lock()
         let removed = devices.removeValue(forKey: deviceId)
         lock.unlock()
         if let removed {
             save()
             Log.info(.pairing, "Forgot '\(removed.shownName)'")
+            SecurityLog.record("Forgotten \(why): ‘\(removed.shownName)’")
         }
     }
 

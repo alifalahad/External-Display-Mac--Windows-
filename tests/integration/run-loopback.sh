@@ -88,6 +88,23 @@
 #                             running out, the Mac sleeping with two PCs
 #                             waiting, two PCs with one name, an old address
 #                             that is the other Mac's now, waiting quietly
+# Attacks (DEVICES.md D9, the threat table in docs/SECURITY.md):
+#   d9-attacks                PC A pairs, then goes through someone in the
+#                             middle who records it: clicks and clipboard pass,
+#                             nothing readable crosses, only the handshake is
+#                             plaintext; the recording played again gets no
+#                             session; strangers' messages out of turn end
+#                             their connection, five failures make the address
+#                             wait, a flood does not flood the log; a goodbye
+#                             in A's name without its key removes nothing; PC C
+#                             through someone who changes HELLO, PAIR_ACCEPT's
+#                             flag, an encrypted message, or adds a plaintext
+#                             click; C forgotten, then its old key: nothing; a
+#                             pretend Mac's every refusal and FORGOTTEN in
+#                             plaintext delete nothing; made-up video packets
+#                             are rejected; A is never interrupted; both
+#                             security records name it all. Then no log holds
+#                             the clipboard text, a code or a key
 # With EXDP_OLD_PC_REF=<commit> (e.g. 67fa29b, version 0.1.0) also:
 #   d4-old-pair               that old receiver pairs with the same Mac
 #   d4-old-busy               while A shows the display, the old receiver is
@@ -149,7 +166,7 @@ for f in Network/Protocol.swift Network/FrameParity.swift Security/PairingManage
          Encoder/H264Converter.swift Encoder/DelayRateController.swift Encoder/AdaptiveQuality.swift \
          Encoder/QualityPreset.swift Encoder/FrameRate.swift Performance/HostClock.swift Performance/RollingWindow.swift \
          Performance/ProcessMetrics.swift App/Log.swift App/AppInstance.swift Network/ConnectionPolicy.swift \
-         Security/PairingWindow.swift Network/ListeningPort.swift; do
+         Security/PairingWindow.swift Network/ListeningPort.swift App/SecurityLog.swift; do
     if [ -f "$MAC/$f" ]; then cp "$MAC/$f" "$WORK/mac/"; fi   # an old version has fewer files
 done
 sed -i '' -e 's/tcpPort: UInt16 = 9876/tcpPort: UInt16 = 19876/' -e 's/udpPort: UInt16 = 9877/udpPort: UInt16 = 19877/' "$WORK/mac/Protocol.swift"
@@ -169,7 +186,7 @@ build_client() {   # <source folder> <client source> <exe>
              Security/PairingManager.cpp Security/PairingRecord.cpp Security/PairingStore.cpp Security/PairingPolicy.cpp \
              Security/Crypto.cpp Security/SecureChannel.cpp \
              Input/Pointer.cpp Decoder/KeyframeGate.cpp Decoder/H264Sps.cpp Performance/ClockSync.cpp \
-             Performance/PipelineMetrics.cpp App/Log.cpp Network/UdpPort.cpp; do
+             Performance/PipelineMetrics.cpp App/Log.cpp Network/UdpPort.cpp App/SecurityLog.cpp; do
         if [ -f "$1/$f" ]; then sources+=("$1/$f"); fi   # an old version has fewer files
     done
     "$ARCH-w64-mingw32-g++" -std=c++17 -O2 -g -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
@@ -190,6 +207,10 @@ export WINEPREFIX="${WINEPREFIX:-$WORK/wineprefix}" WINEDEBUG="${EXDP_WINEDEBUG:
 # A fresh Wine prefix takes up to ~30 s to set up on its first start. Do it now:
 # otherwise the first run's client connects late and the harness ends mid-run.
 wine cmd /c exit >/dev/null 2>&1 || true
+# A crash under Wine must not put a dialog ("client.exe has encountered a serious
+# problem") on the screen of whoever runs this: Wine's debugger writes to
+# client-*.err only
+wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
 win() { echo "Z:$(echo "$1" | tr / '\\')"; }   # a Unix path as Wine sees it
 CODEFILE_WIN="$(win "$WORK/code.txt")"
 result=0
@@ -204,10 +225,16 @@ D4_RUNS="d4-pair-a d4-pair-b d4-handoff"
 D6_RUNS="d6-rights d6-restart"
 D7_RUNS="d7-address"
 D8_RUNS="d8-ports d8-two-by-two"
+D9_RUNS="d9-attacks"
+# Not by default for the 32-bit receiver: under Wine (WoW64 on Rosetta) Wine
+# itself crashes in about half of these runs, inside its 32-bit layer (a page
+# fault at an address in no module, never in this code), during the relay steps.
+# EXDP_MODES=d9-attacks still runs it there.
+[ "$ARCH" = i686 ] && D9_RUNS=""
 D5_RUNS="d5-pairing"
 [ -n "${EXDP_OLD_PC_REF:-}" ] && D5_RUNS="$D5_RUNS d5-old-closed"
 FRESH_PC=("$WORK/pairings.dat" "$WORK/pairing.dat" "$WORK/device_id.dat")   # D3 file, 0.1.0/D2 file, device ID
-for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS}; do
+for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS}; do
     run=$((run + 1))
     echo; echo "=== Run: $name ==="
     rm -f "$WORK/code.txt"
@@ -224,6 +251,7 @@ for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tie
     unset EXDP_ASK_GRACE EXDP_MAC_COMMAND_FILE EXDP_MAC_COMMAND_FILE_WIN EXDP_MAC_REPORT_FILE EXDP_MAC_REPORT_FILE_WIN
     unset EXDP_PORT_FILE EXDP_KEEP_SECONDS EXDP_MAC2_PORT EXDP_CODE_FILE_2_WIN EXDP_OPEN_PAIRING_FILE_2_WIN \
           EXDP_MAC2_COMMAND_FILE_WIN EXDP_MAC2_REPORT_FILE_WIN EXDP_PC_E_DIR EXDP_PC_F_DIR EXDP_MAC_NAME_1
+    unset EXDP_FAILURE_PAUSE EXDP_PC_SECURITY_LOG_WIN EXDP_SECRETS_FILE_WIN
     MAC2DIR=""; HARNESS2=""; SQUATTER=""
     export EXDP_PAIRING=open   # D5: as if "Pair a new PC…" was clicked; the D5 runs say otherwise
     [ "$mode" = wrongcode ] || [ "$mode" = rejected ] && rm -f "${FRESH_PC[@]}"
@@ -355,6 +383,21 @@ PY
                    EXDP_MAC2_PORT=19886 EXDP_CODE_FILE_2_WIN="$(win "$WORK/code-2.txt")" \
                    EXDP_PC_DIR="$(win "$WORK/pc8-a")" EXDP_PC_B_DIR="$(win "$WORK/pc8-b")" EXDP_PC_C_DIR="$(win "$WORK/pc8-c")" \
                    EXDP_PC_D_DIR="$(win "$WORK/pc8-d")" EXDP_PC_E_DIR="$(win "$WORK/pc8-e")" EXDP_PC_F_DIR="$(win "$WORK/pc8-f")" ;;
+        d9-attacks)
+            rm -rf "$WORK/pairings-d9" "$WORK/pc9-a" "$WORK/pc9-c" "$WORK/pc9-s" "$WORK/pc9-f" "$WORK/pc9-e"
+            for pc in a c s f e; do mkdir -p "$WORK/pc9-$pc"; done
+            rm -f "$WORK/open-pairing" "$WORK/mac-command" "$WORK/mac-command.done" "$WORK/mac-report" \
+                  "$WORK/secrets.txt" "$WORK/pc9-security.log"
+            macdir="$WORK/pairings-d9"; duration=150
+            unset EXDP_PAIRING   # a fresh Mac: open until the first PC pairs
+            export EXDP_FAILURE_PAUSE=2 EXDP_PAIRING_SECONDS=20 \
+                   EXDP_OPEN_PAIRING_FILE="$WORK/open-pairing" EXDP_OPEN_PAIRING_FILE_WIN="$(win "$WORK/open-pairing")" \
+                   EXDP_MAC_COMMAND_FILE="$WORK/mac-command" EXDP_MAC_COMMAND_FILE_WIN="$(win "$WORK/mac-command")" \
+                   EXDP_MAC_REPORT_FILE="$WORK/mac-report" EXDP_MAC_REPORT_FILE_WIN="$(win "$WORK/mac-report")" \
+                   EXDP_PC_DIR="$(win "$WORK/pc9-a")" EXDP_PC_B_DIR="$(win "$WORK/pc9-c")" EXDP_PC_C_DIR="$(win "$WORK/pc9-s")" \
+                   EXDP_PC_D_DIR="$(win "$WORK/pc9-f")" EXDP_PC_E_DIR="$(win "$WORK/pc9-e")" \
+                   EXDP_PC_SECURITY_LOG_WIN="$(win "$WORK/pc9-security.log")" \
+                   EXDP_SECRETS_FILE_WIN="$(win "$WORK/secrets.txt")" ;;
         d5-old-closed)
             rm -rf "$WORK/pairings-d5old" "$WORK/old-pc-run5"; mkdir -p "$WORK/old-pc-run5"
             cp "$WORK/old-pc-run/client.exe" "$WORK/old-pc-run5/"
@@ -464,6 +507,35 @@ PY
         SQUATTER=""
     fi
     while lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; do sleep 0.2; done
+    seclog="$WORK/home/Library/Logs/ExternalDisplay/$([ $port -eq 19886 ] && echo security-2.log || echo security.log)"
+    if [ "$name" = d9-attacks ]; then
+        # D9: what must never be in a log (the client wrote it down): the
+        # clipboard text, the codes typed, the pairing keys (hex and base64)
+        if [ -s "$WORK/secrets.txt" ]; then
+            leaks=0; checked=0
+            while IFS= read -r secret; do
+                [ -n "$secret" ] || continue
+                checked=$((checked + 1))
+                for f in "$maclog" "$seclog" "$WORK/pc9-security.log" "$WORK/client-$run-$name.log" \
+                         "$WORK/client-$run-$name.err" "$WORK/harness-$run-$name.log"; do
+                    if [ -f "$f" ] && grep -qF -- "$secret" "$f"; then
+                        echo "  FAIL: a secret (line $checked of secrets.txt) is in $(basename "$f")"
+                        leaks=1
+                    fi
+                done
+            done < "$WORK/secrets.txt"
+            if [ $leaks -eq 0 ]; then
+                echo "[Logs] none of $checked secrets (clipboard text, codes, keys) in the Mac's log, either security record, or the client's output"
+            else
+                result=1
+            fi
+        else
+            echo "  FAIL: the client wrote no secrets to look for"
+            result=1
+        fi
+    fi
+    cp "$seclog" "$WORK/security-$run-$name.log" 2>/dev/null || true
+    : > "$seclog" 2>/dev/null || true
     grep -E "Pairing request|approving|rejecting|session encrypted|failed authentication|rejected" \
         "$maclog" 2>/dev/null | tail -n +1 | sed 's/^.*\] /  mac: /' | tail -4 || true
     cp "$maclog" "$WORK/sender-$run-$name.log" 2>/dev/null || true

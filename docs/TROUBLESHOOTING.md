@@ -7,9 +7,12 @@
 | Windows | `receiver.log` next to `ExternalDisplayReceiver.exe` | run with `--verbose` (or `--log=trace`); `--console` shows it live |
 | Mac | `~/Library/Logs/ExternalDisplay/sender.log` (menu 🔍 → Show Log) | menu 🔍 → Diagnostics logging; live: `log stream --predicate 'subsystem == "com.externaldisplay.sender"' --level debug` |
 | Windows crash | `receiver-crash.txt` / `.dmp` next to the exe | open the `.dmp` in Visual Studio or WinDbg with the `.pdb` next to it |
+| Security events, Windows | `security.log` next to the exe (F8 names it) | one line per event: paired, connected, refused, forgotten, permissions, the display moved |
+| Security events, Mac | `~/Library/Logs/ExternalDisplay/security.log` (🔍 → Show Security Events) | the same from the Mac's side, with pairing opened and closed and the addresses it refused |
 
 The logs never contain keys, verification codes, keystrokes or clipboard text, so they are safe
-to share.
+to share. Each holds 5 MB (the security events 256 KB), then becomes `<name>.1`, also while
+the app runs: nothing can fill the disk.
 
 ## Windows receiver
 
@@ -106,6 +109,20 @@ not found: press **A** and type the address its window shows.
 **"The Mac at … is not the one this PC looks for" in `receiver.log`.** The address belongs to
 another Mac now (its router gave the address away). The receiver skips it for this session and
 finds the Mac by discovery or its other addresses. Nothing happens on that other Mac.
+
+**"Refused: the Mac at … sent message type … before proving who it is" in `security.log`.**
+Whatever answered at that address is not behaving like the Mac app: before its proof a Mac sends
+only the handshake. The receiver ended that connection; it deletes nothing. If it is not your
+Mac, someone may be pretending to be one: choose your Mac with **F6**, or type its address.
+
+**"… sent PAIR_ACCEPT with a changed flag (someone in between?)" in `security.log`.** A byte the
+Mac's proof does not cover arrived changed. The receiver goes by what the handshake proved and
+keeps its pairing as it is. Once is a glitch; again and again on a network you trust: look for a
+proxy or security software that rewrites traffic.
+
+**"Closed: a message from the Mac at … failed authentication" in `security.log`.** An encrypted
+message arrived changed (someone in between, or a damaged connection). The receiver ends that
+connection and reconnects.
 
 **Starting the receiver again shows the open window instead.** Only one receiver runs per
 Windows session: a second start brings the first one's window to the front and ends. Quit the
@@ -289,8 +306,30 @@ restart it.
 Security → Screen Recording, then click ↺.
 
 **No pairing request appears.**
+- Pairing must be open: click **Pair a new PC…** (2 minutes, or until one PC pairs), then press
+  **Enter** on the PC. A Mac with no PC paired yet is open without the click.
 - The receiver may already be paired: check the "Paired PCs" menu.
-- After *Forget*, the receiver has to pair again on its next connection.
+- After *Forget*, the receiver has to pair again (with pairing open).
+- Five pairings that did not finish closed pairing: click **Pair a new PC…** again.
+
+**"Refused: a connection from … sent … before proving who it is" in the security events.** A
+device sent something other than the handshake before proving who it is: a port scanner, a
+broken program, or someone trying. The Mac closed the connection; nothing else happened. Once a
+minute per address at most, with the number held back.
+
+**"Refused: … failed 5 times in a minute and waits 30 s".** Five handshakes from that address
+failed within a minute (wrong keys, broken messages, codes never finished). It waits 30 s before
+the Mac reads it again; PCs that show or wait for the display are not affected. If it is your
+PC: check that it is paired (its pairing may have been forgotten here).
+
+**"Refused: ‘…’ at … did not prove its key".** A PC that says it is paired could not prove the
+key: it lost its pairing (reinstalled, its files deleted), or it is not that PC. It is asked to
+pair again; that needs **Pair a new PC…** and the code.
+
+**"Closed: a message from ‘…’ failed authentication" / "got an unencrypted message after its
+proof".** Something between the PC and the Mac changed the connection, or it was damaged. The Mac
+ended it; the PC reconnects by itself. Often on a network you trust: look for a proxy or security
+software that rewrites traffic.
 
 **"Port 9876 is used by … This Mac listens on port 9877 instead."** Another program listens on
 the app's usual port. The Mac uses the next free one and announces it, so PCs find it by

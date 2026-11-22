@@ -33,9 +33,9 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 |---|---|---|---|---|
 | 0x01 | HELLO | PC → Mac | 162 bytes, then an extension from D2 on (below) | no |
 | 0x80 | KEY_EXCHANGE | Mac → PC | 73 bytes, then the Mac's identity when asked (below) | no |
-| 0x84 | KEY_REVEAL | PC → Mac | 65 bytes: PC's ephemeral public key | no |
-| 0x81 | PAIR_CONFIRM | PC → Mac | 32 bytes: HMAC(confirm-win, TH) | no |
-| 0x82 | PAIR_ACCEPT | Mac → PC | 40 bytes: newlyPaired u8, 7 reserved, HMAC(confirm-mac, TH) | no |
+| 0x84 | KEY_REVEAL | PC → Mac | exactly 65 bytes: PC's ephemeral public key | no |
+| 0x81 | PAIR_CONFIRM | PC → Mac | exactly 32 bytes: HMAC(confirm-win, TH) | no |
+| 0x82 | PAIR_ACCEPT | Mac → PC | 40 bytes: newlyPaired u8, 7 reserved, HMAC(confirm-mac, TH). The HMAC does not cover newlyPaired: from D9 on the PC ignores it ([below](#before-the-proof-devicesmd-d9)) | no |
 | 0x83 | PAIR_REJECT | Mac → PC | 4 bytes: reason u8 (0 generic, 1 user rejected ("Not my PC"), 2 unknown device, 3 version, 4 bad handshake, 5 busy: try again later (D4), 6 pairing closed (D5), 7 not this Mac (D8)) | no |
 | 0x02 | WELCOME | Mac → PC | — | yes |
 | 0x10 | START_STREAM | Mac → PC | width, height, fps, bitrate, codec (u32 each). fps is the rate at the start: the Mac may change it later without a new START_STREAM (step 7) | yes |
@@ -61,9 +61,31 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0xFF | DISCONNECT | both | — . From D8 on the PC sends it when its user ends the session (quit, F6, another Mac): the Mac keeps nothing for it ([below](#several-devices-devicesmd-d8)) | after auth |
 
 Before authentication the Mac accepts only HELLO, KEY_REVEAL, PAIR_CONFIRM, PING, PONG and
-DISCONNECT, and the PC only the handshake messages, PING, PONG and DISCONNECT. After
-authentication anything unencrypted closes the connection. The one exception is a PONG that was
-already in flight.
+DISCONNECT, and the PC only the handshake messages, PING, PONG and DISCONNECT. From D9 on
+anything else before authentication closes the connection ([below](#before-the-proof-devicesmd-d9)).
+After authentication anything unencrypted closes the connection. The one exception is a PONG that
+was already in flight.
+
+### Before the proof (DEVICES.md D9)
+
+| | From the PC, before its proof (the Mac checks) | From the Mac, before its proof (the PC checks) |
+|---|---|---|
+| allowed | HELLO, KEY_REVEAL, PAIR_CONFIRM, PING, PONG, DISCONNECT | KEY_EXCHANGE, PAIR_ACCEPT, PAIR_REJECT, PING, PONG, DISCONNECT |
+| anything else (another type, an unknown one, one flagged encrypted) | closes the connection; counts as a failed handshake for that address | closes the connection |
+| size | at most 4 KB; KEY_REVEAL exactly 65 bytes, PAIR_CONFIRM exactly 32 | at most 4 KB |
+| a second HELLO | closes the connection | — |
+
+Each side also *sends* only these types unencrypted (`MessageRules` in `Protocol.swift`,
+`AllowedBeforeProof` / `PlaintextAllowed` in `Protocol.h`). Before D9 the other types were
+dropped one by one, with a line in the log each; every app version sends only these types before
+the proof, so nothing that works changes.
+
+**PAIR_ACCEPT's flag.** The HMAC in PAIR_ACCEPT covers the transcript, not the newlyPaired byte
+before it. From D9 on the PC decides by itself: a new pairing when it went through the code, the
+stored key when it used one (KEY_EXCHANGE's mode, which led there, is in the transcript). Before,
+someone in between could flip the byte and make a PC replace its working key, or keep no key
+after a new pairing. A Mac still sends the byte as before; a PC that sees it differ logs it and
+records it in its security events.
 
 ### HELLO (162 bytes, then the extension)
 
@@ -155,7 +177,11 @@ before connecting:
 It is only a hint for the list: the handshake proves who the Mac is. The PC reads keys without
 regard to case, uses only the first occurrence of a key (RFC 6763), drops an `id` that is not
 32 hex digits, and shows names cleaned: no control or text-direction characters, at most
-63 bytes. A 0.1.0 Mac has no TXT keys and is listed by its service name.
+63 bytes. A 0.1.0 Mac has no TXT keys and is listed by its service name. The PC keeps at most
+64 announced Macs (D9): a flood of made-up ones cannot grow its list without end.
+
+Everyone on the network sees this record while the Mac listens. Whether to offer "hide this Mac"
+was decided in D9: not for now ([SECURITY.md](SECURITY.md#names-on-the-network-devicesmd-d9)).
 
 ### Loss repair (VIDEO_PARITY)
 
@@ -242,6 +268,11 @@ PAIR_CONFIRM (HMAC(K("confirm win"), TH))   ───────────▶
 
 - **Code:** the first 4 bytes of `K("sas")` as a big-endian u32, mod 1,000,000, written as
   6 digits.
+- **The transcript joins the three payloads without their lengths** (as 0.1.0 does). Moving the
+  end of HELLO to the front of KEY_EXCHANGE would leave TH unchanged, but the PC reads
+  KEY_EXCHANGE by position: its flag and the Mac's key are then out of place, and the handshake
+  is refused. KEY_REVEAL is exactly 65 bytes and committed to in HELLO, so nothing moves into it
+  either (`SecurityTests.cpp`, `AttackTests.swift`).
 - **Pairing key:** `K("pairing key")`. Both sides store it after a new pairing; it is never sent.
 - **Session keys:** `K("control m2w")`, `K("control w2m")`, `K("video m2w")`.
 

@@ -35,8 +35,9 @@ copy and paste between the two machines.
   PC waits and takes the display when you press Enter there; the Mac shows a notice with
   *Move back*.
 - **Security:** pairing with a verification code, only after you click *Pair a new PC…* on the
-  Mac, and every message encrypted (ECDH P-256, AES-256-GCM). Details in
-  [docs/SECURITY.md](docs/SECURITY.md).
+  Mac, and every message encrypted (ECDH P-256, AES-256-GCM). What each PC may do is set per PC
+  on the Mac. Each side keeps a short record of security events. What an attacker on the network
+  can do at most, row by row, each one tested: [docs/SECURITY.md](docs/SECURITY.md).
 - Diagnostics overlay (F2) with real measurements: latency per stage, FPS, jitter, losses,
   CPU/GPU. A benchmark mode writes CSV files.
 - Structured logs on both sides.
@@ -109,7 +110,8 @@ with F6 needs no code. The list says "paired" or "new", and **Delete** forgets a
 mouse and keyboard (off: it only watches), clipboard, connect on its own or ask you each time,
 ask before it takes the display. **Forget…** disconnects it at once. When a PC connects, the Mac
 tells you which one and what it may do. On the PC, **F8** lists the paired Macs; forgetting one
-tells that Mac too.
+tells that Mac too. Who paired, connected, was refused or forgotten: the Mac's 🔍 → **Show
+Security Events**, and `security.log` next to the receiver.
 
 **Another PC.** Click **Pair a new PC…** in the Mac app first: a new PC may pair for 2 minutes
 after that click (the first PC does not need it). At any other time a stranger's PC gets no
@@ -139,8 +141,8 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire format, messages, handshake, encryption |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, pairing, encryption, limitations |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | What is measured, benchmarks, results |
-| [DEVICES.md](DEVICES.md) | Next: several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9 (D1–D8 done; next `Start D9`) |
-| [ROADMAP.md](ROADMAP.md) | After that: steps R1–R23, to give one at a time (`Start R1`) |
+| [DEVICES.md](DEVICES.md) | Several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9, all done here |
+| [ROADMAP.md](ROADMAP.md) | Next: steps R1–R23, to give one at a time (`Start R1`) |
 | [docs/SMOOTHNESS.md](docs/SMOOTHNESS.md) | Roadmap to lower latency: the steps, their status, how each is checked |
 | [docs/INSTALL.md](docs/INSTALL.md) | Install and first start for people who only use the app (the .dmg and the .zip) |
 | [docs/NETWORK.md](docs/NETWORK.md) | Wi-Fi and network setup for the smoothest picture (AWDL on the Mac, power saving on the PC) |
@@ -149,9 +151,10 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 
 ## Status and limitations
 
-- One receiver at a time. The PC keeps a pairing for every Mac, lists them and forgets them
-  (Delete); a PC that connects to a Mac can still push out the PC showing it, and every paired
-  PC may control the Mac: [DEVICES.md](DEVICES.md) D4–D9.
+- One PC shows the display at a time; others wait and take it with Enter
+  ([DEVICES.md](DEVICES.md) D4). Showing on two PCs at once is ROADMAP R19.
+- The Mac's name and ID are visible to everyone on the network while it listens. There is no
+  "hide this Mac" ([why](docs/SECURITY.md#names-on-the-network-devicesmd-d9)).
 - Text clipboard only; no images or files yet.
 - The virtual display uses `CGVirtualDisplay`, a private macOS API: there is no public API for
   virtual displays (see [ARCHITECTURE.md](docs/ARCHITECTURE.md#virtual-display)).

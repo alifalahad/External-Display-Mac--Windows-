@@ -129,11 +129,11 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
 See [TESTING.md](TESTING.md).
 
 ```bash
-# Mac (112 tests)
+# Mac (118 tests)
 cd mac-sender && xcodebuild test -scheme ExternalDisplay -destination 'platform=macOS'
 ```
 ```bat
-:: Windows (10 suites, 957 checks; SystemTests runs on Windows only)
+:: Windows (11 suites, 1,113 checks; SystemTests and SecurityTests run on Windows only)
 cmake -B build -DEXDP_BUILD_TESTS=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release

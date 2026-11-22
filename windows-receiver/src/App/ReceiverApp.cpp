@@ -6,6 +6,7 @@
 #include "App/NetworkInfo.h"
 #include "App/Dpi.h"
 #include "App/Log.h"
+#include "App/SecurityLog.h"
 #include "App/Utf8.h"
 #include "Input/PointerCursor.h"
 #include "Input/VideoViewport.h"
@@ -484,12 +485,14 @@ void ReceiverApp::startForget(const FoundMac& mac) {
         // Not on this network: it cannot be told
         if (pairing_) pairing_->forget(mac.id, mac.name);
         LOG_INFO("Pairing") << "Forgot " << name << " here; it is not on this network";
+        SecurityLog::Record("Forgotten by this PC's user: " + name + " (not on this network: it was not told)");
         setNote("Forgot " + name + " here. It is not on this network: remove this PC in its Paired PCs too.");
         pairedHighlight_ = 0;
         return;
     }
     // On this network: a short connection asks it to remove this PC as well
     LOG_INFO("Pairing") << "Forgetting " << name << ": telling it at " << mac.address;
+    SecurityLog::Record("Forgotten by this PC's user: " + name + " (telling it at " + mac.address + ")");
     goodbyeMac_ = mac;
     goodbye_ = std::make_unique<StreamReceiver>();
     goodbye_->setPairingManager(pairing_.get());

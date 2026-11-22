@@ -6,9 +6,9 @@
 // ID and name (MacIdentity), its own pairings, TCP port and log file, so the
 // PC sees and pairs with it as with another Mac.
 //
-//   copy   data folder                                        TCP port  log
-//   1      ~/Library/Application Support/ExternalDisplay      9876      sender.log
-//   2      …/ExternalDisplay/instance-2                       9886      sender-2.log
+//   copy   data folder                                        TCP port  log (and security events, D9)
+//   1      ~/Library/Application Support/ExternalDisplay      9876      sender.log    security.log
+//   2      …/ExternalDisplay/instance-2                       9886      sender-2.log  security-2.log
 //   n      …/ExternalDisplay/instance-n                       9876+10·(n−1)
 // =============================================================================
 
@@ -21,6 +21,7 @@ enum AppInstance {
     static var dataDirectory: URL { dataDirectory(for: number) }
     static var tcpPort: UInt16 { tcpPort(for: number) }
     static var logFileName: String { logFileName(for: number) }
+    static var securityLogFileName: String { securityLogFileName(for: number) }
     /// The computer's name; "… (copy 2)" for a second copy
     static var computerName: String { computerName(base: Host.current().localizedName ?? "Mac", for: number) }
 
@@ -49,6 +50,8 @@ enum AppInstance {
     static func tcpPort(for n: Int) -> UInt16 { ProtocolConstants.tcpPort + UInt16((n - 1) * 10) }
 
     static func logFileName(for n: Int) -> String { n == 1 ? "sender.log" : "sender-\(n).log" }
+
+    static func securityLogFileName(for n: Int) -> String { n == 1 ? "security.log" : "security-\(n).log" }
 
     static func computerName(base: String, for n: Int) -> String {
         let suffix = n == 1 ? "" : " (copy \(n))"

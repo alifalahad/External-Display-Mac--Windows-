@@ -184,6 +184,8 @@ struct ContentView: View {
             Menu {
                 Button("Paired PCs…") { openWindow(id: PairedPCsView.windowId) }
                 Button("Pair a new PC…") { engine.sender.openPairing() }
+                Divider()
+                Button("Security Events…") { SecurityLog.show() }
             } label: {
                 Label("Paired PCs (\(engine.pairingManager.pairedDevices.count))", systemImage: "lock.laptopcomputer")
                     .font(.caption)
@@ -197,6 +199,7 @@ struct ContentView: View {
                 Button("Show Log in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Log.filePath)])
                 }
+                Button("Show Security Events") { SecurityLog.show() }
             } label: {
                 Image(systemName: "doc.text.magnifyingglass")
             }
