@@ -143,6 +143,7 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | What is measured, benchmarks, results |
 | [DEVICES.md](DEVICES.md) | Several Macs and PCs — choosing, pairing, who may connect. Steps D1–D9, all done here |
 | [ROADMAP.md](ROADMAP.md) | Next: steps R1–R23, to give one at a time (`Start R1`) |
+| [SCREENS.md](SCREENS.md) | One Mac, a screen for every PC: steps S1–S7 (`Start S1`); why not a separate Mac desktop for each person |
 | [docs/SMOOTHNESS.md](docs/SMOOTHNESS.md) | Roadmap to lower latency: the steps, their status, how each is checked |
 | [docs/INSTALL.md](docs/INSTALL.md) | Install and first start for people who only use the app (the .dmg and the .zip) |
 | [docs/NETWORK.md](docs/NETWORK.md) | Wi-Fi and network setup for the smoothest picture (AWDL on the Mac, power saving on the PC) |
@@ -152,7 +153,8 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 ## Status and limitations
 
 - One PC shows the display at a time; others wait and take it with Enter
-  ([DEVICES.md](DEVICES.md) D4). Showing on two PCs at once is ROADMAP R19.
+  ([DEVICES.md](DEVICES.md) D4). A screen for every PC at once is planned in
+  [SCREENS.md](SCREENS.md).
 - The Mac's name and ID are visible to everyone on the network while it listens. There is no
   "hide this Mac" ([why](docs/SECURITY.md#names-on-the-network-devicesmd-d9)).
 - Text clipboard only; no images or files yet.

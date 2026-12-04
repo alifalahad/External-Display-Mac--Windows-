@@ -101,6 +101,84 @@ layout are tested by `PipelineMetricsTests` (plain C++, any OS). The full test l
 
 ## Results so far
 
+### Several screens at once (SCREENS.md S1)
+
+Measured 2026-12-04 on the development MacBook Air (M2, 8 GB, macOS 27.2.1) with
+`tools/screens-bench.sh`. It uses the app's own encoder code and the app's way of making virtual
+displays, and it does not touch the app's settings, pairings or log. Results go to
+`tools/screens-bench/.build/results/`.
+
+**Encoders.** The app's settings (hardware, low-latency rate control, Constrained High).
+Synthetic frames scroll like a web page. Each row: 1.5 s of warm-up, then 8 s measured, on mains
+power (`encode-20261204-165240`):
+
+| Screens | Size | FPS | Frames out (slowest) | Encode avg | Encode p95 | Slower than a frame | Verdict |
+|---|---|---|---|---|---|---|---|
+| 1 | 1920×1080 | 60 | 59.6 | 7.5 ms | 9.0 ms | 0 % | fine |
+| 2 | 1920×1080 | 60 | 59.9 | 10.2 ms | 13.6 ms | 1 % | fine |
+| 3 | 1920×1080 | 60 | 59.4 | 14.5 ms | 20.7 ms | 40 % | at the limit |
+| 4 | 1920×1080 | 60 | 48.2 | 101.9 ms | 106.4 ms | 100 % | too much |
+| 1 | 1920×1080 | 120 | 117.8 | 8.0 ms | 11.8 ms | 13 % | fine |
+| 2 | 1920×1080 | 120 | 98.0 | 50.3 ms | 54.9 ms | 100 % | too much |
+| 1 | 2560×1440 | 60 | 59.9 | 10.1 ms | 10.8 ms | 2 % | fine |
+| 2 | 2560×1440 | 60 | 58.5 | 16.8 ms | 18.5 ms | 35 % | at the limit |
+| 3 | 2560×1440 | 60 | 38.1 | 25.9 ms | 34.0 ms | 100 % | too much |
+| 4 | 2560×1440 | 60 | 28.9 | 34.3 ms | 42.7 ms | 100 % | too much |
+
+What it means:
+- All screens share one hardware encoder. It carries about **400 million pixels a second** at
+  most (width × height × FPS, added up over the screens). Over that, every screen slows down
+  together: 4 × 1080p60 gets 48 FPS each, 2 × 1080p120 gets 98, 3 × 1440p60 gets 38.
+- Up to about **250 million** (2 × 1080p60, 1 × 1440p60, 1 × 1080p120), a frame takes about as
+  long as with one screen. 3 × 1080p60 (373 million) still keeps 60 FPS, but adds about 7 ms on
+  average and 12 ms at p95.
+- An overloaded encoder queues frames: 4 × 1080p60 waits 100 ms per frame. Lowering the frame
+  rate of every screen to stay under the limit is better than letting frames queue.
+- The processor is not the limit: under 3 % of all cores. (The memory column of the raw results
+  is the bench's own frames.)
+
+**Ten minutes warm** (`soak-20261204-165449`: 3 × 1080p60, the most that kept 60 FPS, on mains
+power). There was no slowdown: every 30 s, the slowest encoder gave 59.1–60.0 FPS, 14.2–15.8 ms on
+average and 20.4–22.8 ms at p95. The heat state stayed "nominal" for all 10 minutes, and memory
+stayed flat (220 MB, the bench's frames). The fanless Air carries this load without throttling.
+
+**Virtual displays** (`displays-20261204-165002`, and two follow-up checks):
+- **Four at once work.** This M2 supports one physical external display, but that limit does not
+  apply to virtual ones. Each display is there 0.4–0.5 s after it is created and goes 26–82 ms
+  after it is released. They hold no power assertion.
+- **A new display starts at 120 Hz,** even when 60 Hz is listed first. The app switches it
+  afterwards (`VirtualDisplayManager.switchRefresh`).
+- **Identity.** macOS refuses a second display with the same vendor, product and serial number:
+  `initWithDescriptor:` returns nil. The same product with another serial number works. Today the
+  app uses serial number 0 and a product number made from the width. So two copies of the app at
+  the same width (1920×1080 and 1920×1200 count as the same) cannot both make a display.
+- **Place.** A display moved with `CGConfigureDisplayOrigin` (kept permanently, as System Settings
+  does), then removed and created again with the same serial number, comes back in the same
+  place. Another serial number goes to the default place, to the right of the built-in display.
+- **Windows.** When a display goes, its windows move to the built-in display, but onto a Space
+  that is not showing (once, parked off-screen at (−4467, 316)). They disappear from view. When
+  the same display comes back, macOS moves them back to it.
+- **Removal.** A display goes when its `CGVirtualDisplay` object is freed. Two things keep it
+  alive:
+  - the private classes hand out autoreleased references, which need an autorelease pool that
+    drains. The app's main run loop has one; a command-line tool needs its own;
+  - `VirtualDisplayManager` keeps one more reference (`takeUnretainedValue` after alloc/init
+    through `perform`). Its display stays until the app quits, so *Remove* and `stopAll()` leave
+    an invisible display behind, with any windows on it. To fix in SCREENS.md S2.
+- **Don't block the main thread.** macOS changes displays in a transaction that waits for every
+  app's main thread. A main thread that sleeps while it waits for its display stalls the change:
+  in the bench's first run, 3 of 4 displays appeared only once the main thread was free.
+
+**Sleep.** On mains power this Mac's screen sleeps after 3 minutes without input, and the system
+after 1 minute (`pmset -g custom`). The app allows idle system sleep, and only input from the PC
+counts as activity. Virtual displays hold no power assertion. So with PCs that only watch, the
+Mac should go to sleep after about 3 minutes. The `capture` run below shows whether capturing
+changes that.
+
+**Still to measure** (needs Screen Recording and the PCs, see SCREENS.md S1): capturing and
+encoding 2–3 screens together, the screen asleep and the lid closed while capturing, and two PCs
+on Wi-Fi at once.
+
 ### Localhost loopback (synthetic frames, no network hardware)
 
 Run during development on an Apple M2 (2026-10-13). This used the real Mac `StreamSender` and

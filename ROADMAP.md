@@ -66,7 +66,7 @@ the .exe), the Mac's `sender.log` (menu 🔍 → Show Log), and what you saw.
 | R16 | Clipboard images, and files between the machines | copy a screenshot; drop a file onto the other machine | M | — |
 | R17 | Touchscreen, pen and smooth scrolling | Windows touch laptops become touch displays | M | a touchscreen PC to test |
 | R18 | Keyboard: Ctrl/Cmd, Windows key, other languages | shortcuts and typing feel like the Mac's own keyboard | M | — |
-| R19 | Two displays, or two PCs, at once *(optional)* | more than one extra screen | L | a second PC or monitor |
+| R19 | Two displays, or two PCs, at once: **moved to [SCREENS.md](SCREENS.md)** (S1–S7) | every PC its own screen | L | a second PC or monitor |
 | **F — Hardening** | | | | |
 | R20 | Long runs and recovery on real machines | hours without a freeze, leak or crash | M | 2–4 hours per laptop |
 | R21 | Security re-check after the feature steps | sound, files and touch add messages that need the same care | S | — |
@@ -403,21 +403,11 @@ feel natural. Scrolling with the touchpad is as smooth as on the Mac.
 **Done when.** Typing in another language and the usual shortcuts work as on the Mac. Nothing
 gets stuck when the receiver loses focus.
 
-### R19 — Two displays, or two PCs, at once *(optional)*
+### R19 — Two displays, or two PCs, at once: moved to SCREENS.md
 
-**Prompt:** `Start R19`
-
-**Build.**
-- **More than one receiver** at once, each with its own virtual display, session and bitrate,
-  sharing the encoder's capacity. It builds on the per-connection state of
-  [DEVICES.md](DEVICES.md) D4: every connection already has its own handshake, session and
-  heartbeat; today only one of them, the active PC, gets the video.
-- **A PC with two monitors:** two windows, two streams.
-- **A mirror mode** that shows the Mac's own screen. Capturing a physical display already
-  exists; it needs a switch in the UI.
-
-**Done when.** Two PCs each act as a separate display at 60 FPS, and the measurements show what
-the M2's encoder can carry.
+This step became its own file, [SCREENS.md](SCREENS.md), steps S1–S7: a screen for every PC,
+one PC in control at a time, watching another screen, a PC with two monitors. That file also
+explains why a separate Mac desktop for each person is not possible (the macOS licence).
 
 ---
 
@@ -449,7 +439,8 @@ Managing paired devices, and the security review of choosing, pairing and connec
 
 **Build.**
 - Go over [docs/SECURITY.md](docs/SECURITY.md) again for everything added since: sound (R15),
-  images and files (R16), touch and keyboard (R17, R18), several receivers (R19).
+  images and files (R16), touch and keyboard (R17, R18), several screens
+  ([SCREENS.md](SCREENS.md)).
 - For each new message: who may send it, what a view-only PC may do, replay and downgrade
   checks, size limits, and what the logs reveal.
 - An attack test for each, in the style of DEVICES.md D9.
@@ -498,4 +489,5 @@ the loopback and benchmark numbers are unchanged.
 5. **Picture and features as you like:** R12, R13, R15, R16, R17, R18.
 6. **R20, R21, R22** before calling it 1.0.
 
-R11, R14 and R19 are optional.
+R11 and R14 are optional. [SCREENS.md](SCREENS.md) (R19) is optional too and can come before or
+after R1.

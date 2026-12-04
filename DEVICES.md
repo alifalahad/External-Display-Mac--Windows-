@@ -377,7 +377,8 @@ on purpose.
 - A reconnects after a network drop as fast as today.
 - 100 half-open connections do not stop a real PC from connecting.
 
-**Note.** This is also the base for showing on two PCs at once ([ROADMAP.md](ROADMAP.md), R19).
+**Note.** This is also the base for showing on two PCs at once ([SCREENS.md](SCREENS.md), which
+replaces ROADMAP.md R19).
 
 ---
 

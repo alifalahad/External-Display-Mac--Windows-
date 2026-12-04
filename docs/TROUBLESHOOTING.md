@@ -346,6 +346,12 @@ and port).
 [ARCHITECTURE.md](ARCHITECTURE.md#virtual-display). Look for `[Display]` errors in
 `sender.log`. Capturing a physical display still works.
 
+**After *Remove*, windows are gone, or the pointer disappears off the right edge.** *Remove*
+does not really remove the virtual display yet: it stays, invisible, until the app quits
+([SCREENS.md](../SCREENS.md) S1, to be fixed in S2). Quit the app: macOS then removes the display.
+Windows that were on it go to a desktop Space that may not be showing; find them with Mission
+Control. Creating the display again with the same size brings its windows back.
+
 **Battery drains fast.**
 - Use the **Battery Saver** preset (30 FPS, ≤ 12 Mbps).
 - Keep "Preview while streaming" off.

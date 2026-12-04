@@ -1,0 +1,109 @@
+#!/bin/bash
+# =============================================================================
+# screens-bench.sh — How many screens this Mac carries (SCREENS.md S1)
+# =============================================================================
+# Builds tools/screens-bench with the app's own encoder code into
+# tools/screens-bench/.build/Screens Bench.app (only when a source changed, or
+# with --build), then runs it. Quit the External Display app first: it would
+# share the encoder with the bench. Measure on mains power.
+#
+#   tools/screens-bench.sh displays             virtual displays (the screens flicker)
+#   tools/screens-bench.sh encode [seconds]     1–4 encoders at once (about 2 minutes)
+#   tools/screens-bench.sh soak N WxH FPS MIN   N encoders for MIN minutes
+#   tools/screens-bench.sh capture N WxH SEC    N screens captured and encoded
+#
+# capture runs as an app of its own, so macOS asks for Screen Recording for
+# "Screens Bench" (System Settings → Privacy & Security → Screen & System Audio
+# Recording). Allow it, then run the same command again. A rebuild asks again.
+# Results: tools/screens-bench/.build/results/<mode>-<time>.txt (capture also
+# writes a .csv with one row a second).
+# =============================================================================
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SRC="$ROOT/tools/screens-bench"
+MAC="$ROOT/mac-sender/ExternalDisplay"
+BUILD="$SRC/.build"
+APP="$BUILD/Screens Bench.app"
+BIN="$APP/Contents/MacOS/screens-bench"
+RESULTS="$BUILD/results"
+
+# The app's files the bench compiles (BenchLog.swift stands in for App/Log.swift)
+APP_FILES=(Encoder/VideoEncoder.swift Encoder/EncoderConfig.swift Encoder/FrameRate.swift
+           Encoder/QualityPreset.swift Performance/HostClock.swift Performance/RollingWindow.swift
+           Performance/ProcessMetrics.swift)
+
+FORCE=0
+ARGS=()
+for arg in "$@"; do
+    if [ "$arg" = "--build" ]; then FORCE=1; else ARGS+=("$arg"); fi
+done
+if [ ${#ARGS[@]} -eq 0 ]; then
+    sed -n '10,13p' "$0" | sed 's/^# *//'
+    exit 1
+fi
+MODE="${ARGS[0]}"
+
+needs_build=$FORCE
+if [ ! -x "$BIN" ]; then needs_build=1; fi
+if [ $needs_build -eq 0 ]; then
+    for f in "$SRC"/*.swift; do [ "$f" -nt "$BIN" ] && needs_build=1; done
+    for f in "${APP_FILES[@]}"; do [ "$MAC/$f" -nt "$BIN" ] && needs_build=1; done
+fi
+if [ $needs_build -eq 1 ]; then
+    echo "Building Screens Bench…"
+    mkdir -p "$APP/Contents/MacOS"
+    cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>com.externaldisplay.screens-bench</string>
+    <key>CFBundleName</key><string>Screens Bench</string>
+    <key>CFBundleExecutable</key><string>screens-bench</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+    rm -f "$BIN"
+    SOURCES=("$SRC"/*.swift)
+    for f in "${APP_FILES[@]}"; do SOURCES+=("$MAC/$f"); done
+    if ! xcrun swiftc -sdk "$(xcrun --sdk macosx --show-sdk-path)" -swift-version 5 -O \
+            -o "$BIN" "${SOURCES[@]}" > "$BUILD/build.log" 2>&1; then
+        cat "$BUILD/build.log"
+        echo "Build failed (log: $BUILD/build.log)"
+        exit 1
+    fi
+    codesign --force --sign - "$APP" > /dev/null 2>&1
+fi
+
+mkdir -p "$RESULTS"
+OUT="$RESULTS/$MODE-$(date +%Y%m%d-%H%M%S).txt"
+case "$MODE" in
+    capture)
+        CSV="${OUT%.txt}.csv"
+        echo "Starting Screens Bench as an app (results: $OUT)…"
+        open -W -n "$APP" --args "${ARGS[@]}" --out="$OUT" --csv="$CSV"
+        cat "$OUT"
+        echo
+        echo "Results: $OUT"
+        echo "Every second: $CSV"
+        ;;
+    displays)
+        "$BIN" "${ARGS[@]}" --out="$OUT"
+        echo
+        echo "Results: $OUT"
+        ;;
+    encode|soak)
+        # caffeinate: the Mac must not fall asleep during a long run
+        caffeinate -i "$BIN" "${ARGS[@]}" --out="$OUT"
+        echo
+        echo "Results: $OUT"
+        ;;
+    *)
+        "$BIN" "${ARGS[@]}"
+        ;;
+esac
