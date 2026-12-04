@@ -92,6 +92,7 @@ static void TestWantedMac() {
     for (size_t i = 0; i < MAC_ID_SIZE; i++) hello.wantedMac[i] = static_cast<uint8_t>(i);
     CHECK(ToHex(EncodeHelloExtension(hello)) == kWanted);
     CHECK(FEATURE_KEPT_DISPLAY == 16);
+    CHECK(FEATURE_OWN_SCREEN == 32);   // SCREENS.md S2 (ScreenPlanTests.swift: the same)
     HelloExtension read;
     const std::vector<uint8_t> bytes = Hex(kWanted);
     CHECK(ParseHelloExtension(bytes.data(), bytes.size(), read));

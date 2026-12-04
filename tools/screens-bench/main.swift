@@ -253,10 +253,9 @@ func serverBounds(of window: NSWindow) -> CGRect? {
     return rect
 }
 
-/// A CGVirtualDisplay made the way VirtualDisplayManager makes it (private API
-/// through the Objective-C runtime), with the identity, size and refresh rate
-/// given. appsWay: exactly the app's ownership (takeUnretainedValue after
-/// alloc/init, so the init's +1 is never released); otherwise balanced.
+/// A CGVirtualDisplay made through the Objective-C runtime (as the app's
+/// VirtualDisplayManager does), with the identity and size given, balanced
+/// references, in an autorelease pool. Section 5 tests the app's class itself.
 final class VirtualScreen {
     let name: String
     let width: Int, height: Int
@@ -276,7 +275,7 @@ final class VirtualScreen {
     }
 
     /// True once the display is active (within 3 s)
-    func create(hz: Double = 60, appsWay: Bool = false) -> Bool {
+    func create(hz: Double = 60) -> Bool {
         guard let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor"),
               let modeClass = NSClassFromString("CGVirtualDisplayMode"),
               let settingsClass = NSClassFromString("CGVirtualDisplaySettings"),
@@ -286,7 +285,7 @@ final class VirtualScreen {
         // The private classes hand out autoreleased references to the display.
         // Without a pool that drains, it is never freed, so never removed.
         let made: Bool = autoreleasepool {
-            guard let descriptor = Self.make(descriptorClass, appsWay: appsWay) else { return false }
+            guard let descriptor = Self.make(descriptorClass) else { return false }
             descriptor.setValue(width as NSNumber, forKey: "maxPixelsWide")
             descriptor.setValue(height as NSNumber, forKey: "maxPixelsHigh")
             descriptor.setValue(name as NSString, forKey: "name")
@@ -299,10 +298,10 @@ final class VirtualScreen {
                                 forKey: "sizeInMillimeters")
             descriptor.setValue(Self.queue, forKey: "queue")
 
-            guard let display = Self.make(displayClass, initWith: descriptor, appsWay: appsWay) else { return false }
-            if let settings = Self.make(settingsClass, appsWay: appsWay) {
+            guard let display = Self.make(displayClass, initWith: descriptor) else { return false }
+            if let settings = Self.make(settingsClass) {
                 let rates = hz > 60 ? [hz, 60.0] : [60.0, 120.0]   // as the app: the wanted rate first
-                let modes = rates.compactMap { Self.mode(modeClass, width, height, $0, appsWay: appsWay) }
+                let modes = rates.compactMap { Self.mode(modeClass, width, height, $0) }
                 settings.setValue(modes, forKey: "modes")
                 _ = display.perform(NSSelectorFromString("applySettings:"), with: settings)
             }
@@ -334,16 +333,16 @@ final class VirtualScreen {
         return gone ? (CACurrentMediaTime() - start) * 1000 : nil
     }
 
-    private static func make(_ cls: AnyClass, initWith argument: AnyObject? = nil, appsWay: Bool) -> AnyObject? {
+    private static func make(_ cls: AnyClass, initWith argument: AnyObject? = nil) -> AnyObject? {
         guard let allocated = (cls as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue()
         else { return nil }
         let result = argument.map { allocated.perform(NSSelectorFromString("initWithDescriptor:"), with: $0) }
             ?? allocated.perform(NSSelectorFromString("init"))
         guard let result else { return nil }
-        return appsWay ? result.takeUnretainedValue() : result.takeRetainedValue()
+        return result.takeRetainedValue()
     }
 
-    private static func mode(_ cls: AnyClass, _ w: Int, _ h: Int, _ hz: Double, appsWay: Bool) -> AnyObject? {
+    private static func mode(_ cls: AnyClass, _ w: Int, _ h: Int, _ hz: Double) -> AnyObject? {
         let selector = NSSelectorFromString("initWithWidth:height:refreshRate:")
         guard cls.instancesRespond(to: selector),
               let allocated = (cls as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue()
@@ -352,7 +351,7 @@ final class VirtualScreen {
         let initialize = unsafeBitCast(allocated.method(for: selector), to: Init.self)
         guard let raw = initialize(allocated, selector, UInt32(w), UInt32(h), hz) else { return nil }
         let mode = Unmanaged<AnyObject>.fromOpaque(raw)
-        return appsWay ? mode.takeUnretainedValue() : mode.takeRetainedValue()
+        return mode.takeRetainedValue()
     }
 }
 
@@ -754,19 +753,35 @@ func runDisplays() {
         report.line("  NOT CREATED")
     }
 
-    // 5. Removal as the app does it today (last: such a display may stay until the process ends)
+    // 5. The app's own VirtualDisplayManager (SCREENS.md S2): two PCs' screens,
+    //    one removed while the other stays, a second screen with the same identity
     report.line("")
-    report.line("5. Removal as the app does it today (VirtualDisplayManager.destroyDisplay: the object made")
-    report.line("   with perform(alloc/init) and takeUnretainedValue, then set to nil; in a pool here, as in the app)")
-    let appsWay = VirtualScreen(name: "Screens Bench app's way", width: 1920, height: 1080, product: 0xEDB5, serial: 0x5C00_00C1)
-    if appsWay.create(appsWay: true) {
-        pump(0.5)
-        let ms = appsWay.destroy()
-        report.line("  " + (ms.map { "removed after \(f($0, 0)) ms" }
-                            ?? "NOT REMOVED after 3 s: the display stays until the app quits"))
-    } else {
-        report.line("  NOT CREATED")
+    report.line("5. The app's VirtualDisplayManager (since S2): two PCs' screens, one removed while the")
+    report.line("   other stays, and a screen with an identity already in use")
+    let pcA = VirtualDisplayManager(), pcB = VirtualDisplayManager(), twin = VirtualDisplayManager()
+    func identity(_ device: String, _ name: String) -> VirtualDisplayManager.Identity {
+        VirtualDisplayManager.Identity(name: name, product: 0xEDB6, serial: ScreenPlan.serial(deviceId: device))
     }
+    let madeA = pcA.createDisplay(width: 1920, height: 1080, refreshHz: 60, identity: identity("bench-pc-a", "Screens Bench PC A"))
+    let madeB = pcB.createDisplay(width: 1440, height: 900, refreshHz: 60, identity: identity("bench-pc-b", "Screens Bench PC B"))
+    var listedA: Bool?, listedB: Bool?
+    pcA.whenActive { listedA = $0 }
+    pcB.whenActive { listedB = $0 }
+    _ = waitFor(6) { listedA != nil && listedB != nil }
+    report.line("  PC A: " + (madeA ? "made, " + (listedA == true ? describe(pcA.virtualDisplayID) : "NOT LISTED") : "NOT MADE"))
+    report.line("  PC B: " + (madeB ? "made, " + (listedB == true ? describe(pcB.virtualDisplayID) : "NOT LISTED") : "NOT MADE"))
+    report.line("  refresh rates in effect: \(f(pcA.refreshHz, 0)) Hz and \(f(pcB.refreshHz, 0)) Hz (60 asked for)")
+    let twinMade = twin.createDisplay(width: 1920, height: 1080, refreshHz: 60, identity: identity("bench-pc-a", "Screens Bench twin"))
+    report.line("  a second screen with PC A's identity: " + (twinMade ? "MADE (should be refused)" : "refused: \(twin.errorMessage ?? "")"))
+    let idA = pcA.virtualDisplayID, idB = pcB.virtualDisplayID
+    let removeStart = CACurrentMediaTime()
+    pcA.destroyDisplay()
+    let goneA = waitFor(3) { !activeDisplays().contains(idA) }
+    report.line("  PC A's screen removed: " + (goneA ? "gone after \(f((CACurrentMediaTime() - removeStart) * 1000, 0)) ms" : "STILL THERE after 3 s")
+                + "; PC B's " + (activeDisplays().contains(idB) ? "stays" : "WENT TOO"))
+    pcB.destroyDisplay()
+    let goneB = waitFor(3) { !activeDisplays().contains(idB) }
+    report.line("  PC B's screen removed: " + (goneB ? "gone" : "STILL THERE after 3 s"))
 
     let warnings = BenchLog.take()
     if !warnings.isEmpty { report.line(""); warnings.forEach { report.line("  " + $0) } }

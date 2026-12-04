@@ -137,6 +137,8 @@ public:
         Kept,      // the Mac's user kept it on the other PC (D6): Enter asks again
         Reconnecting,   // kept for the PC that showed it, which lost its connection (D8):
                         // Enter shows it here instead
+        Full,      // SCREENS.md S2: the Mac shows all the screens it can (otherPc: on which PCs);
+                   // this PC gets one when one is free
     };
     struct DisplayElsewhere {
         DisplayWhere where = DisplayWhere::Here;
@@ -148,6 +150,17 @@ public:
     /// The user pressed Enter: move the display here (TAKE_DISPLAY). Only
     /// while it shows elsewhere; false otherwise. Any thread.
     bool takeDisplay();
+
+    // ── A screen for each PC (SCREENS.md S2) ──
+    /// The PC whose mouse and keyboard reach the Mac, while this PC shows a
+    /// screen of its own and only watches ("": this PC, or the Mac did not
+    /// say: a Mac before S2). Any thread.
+    std::string controllingPc() const;
+    /// This PC's screen: pixels and scale (percent), told to the Mac in
+    /// RECEIVER_CAPS; a change during a session is sent at once. Any thread.
+    void setScreenSize(uint32_t pixelsWide, uint32_t pixelsHigh, uint32_t scalePercent);
+    /// Off: HELLO without feature bit 5, as a PC before S2 (tests). Call before connect().
+    void setOwnScreen(bool on) { m_ownScreen = on; }
 
     /// The Mac turned the last attempt away as busy (another PC pairs first):
     /// this PC tries again every 2 s, keeping its place in the Mac's queue.
@@ -530,6 +543,10 @@ private:
     PointerCallback m_cursorPositionCallback;
     std::atomic<uint32_t> m_receiverCaps{0};
     std::atomic<uint32_t> m_refreshHz{0};
+    std::atomic<uint32_t> m_pixelsWide{0}, m_pixelsHigh{0}, m_scalePercent{0};   // S2
+    bool m_ownScreen = true;                 // S2: HELLO feature bit 5
+    mutable std::mutex m_controlMutex;
+    std::string m_controllingPc;             // S2: DISPLAY_STATE 7 (m_controlMutex)
     void sendReceiverCaps();
 
     std::mutex m_sendMutex;   // TCP sends come from network, UI and UDP threads

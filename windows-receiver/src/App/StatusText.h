@@ -42,6 +42,7 @@ enum class ElsewhereWhy {
     Asking,    // this PC asked for it: the Mac's user decides (D6)
     Kept,      // the Mac's user kept it on the other PC (D6)
     Reconnecting,   // kept for the PC that showed it, which lost its connection (D8)
+    Full,      // SCREENS.md S2: the Mac shows all the screens it can (otherPc: on which PCs)
 };
 
 /// One Mac in "Paired Macs" (D6)
@@ -136,6 +137,10 @@ std::string LastUsedText(int64_t lastUsedSeconds, int64_t nowSeconds);
 
 /// The notice a view-only PC shows over the picture (D6)
 std::string ViewOnlyNotice(const std::string& macName);
+/// SCREENS.md S2: this PC shows its own screen; another PC uses the Mac's mouse and keyboard
+std::string WatchingNotice(const std::string& otherPc, const std::string& macName);
+/// SCREENS.md S2: the PC that controlled the Mac left; this one has its mouse and keyboard now
+std::string ControlNotice(const std::string& macName);
 
 /// D8: "‘Office PC’", or "another PC named ‘Office PC’ (3f2a)" when the Mac
 /// names a PC as this one is named (it tags it when two share a name)

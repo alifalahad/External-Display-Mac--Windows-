@@ -1,239 +1,200 @@
 // =============================================================================
-// VirtualDisplayManager.swift — Creates a virtual macOS display
+// VirtualDisplayManager.swift — One virtual macOS display
 // =============================================================================
 // Uses the private CGVirtualDisplay API (same as BetterDisplay / hidpi-mirror)
-// to create a virtual second monitor that macOS treats as a real display.
+// to create a virtual display that macOS treats as a real one. Since
+// SCREENS.md S2 there is one per PC, each with its own identity
+// (ScreenPlan: name, product, serial number).
 //
-// API structure (reverse-engineered from class-dump):
+// API structure (reverse-engineered; the class list was checked again in S1):
 //
 //   CGVirtualDisplayDescriptor:
 //     - name, maxPixelsWide, maxPixelsHigh, sizeInMillimeters
 //     - vendorID, productID, serialNum
 //     - queue (DispatchQueue for events), terminationHandler
-//
 //   CGVirtualDisplayMode:
 //     - initWithWidth:height:refreshRate:
 //     (step 7: a 120 Hz and a 60 Hz mode; setRefreshRate switches between
 //     them with the public CGConfigureDisplayWithDisplayMode)
-//
 //   CGVirtualDisplaySettings:
-//     - modes (NSArray of CGVirtualDisplayMode)
-//     - hiDPI (BOOL)
-//
+//     - modes (NSArray of CGVirtualDisplayMode), hiDPI (BOOL)
 //   CGVirtualDisplay:
-//     - initWithDescriptor:
-//     - applySettings:
-//     - displayID (readonly)
+//     - initWithDescriptor:, applySettings:, displayID (readonly)
+//     - no method to remove it: the display goes when the object is freed
 //
-// Technical approach: Objective-C runtime (NSClassFromString + perform/KVC)
-// to avoid bridging header complications with SwiftPM.
+// What SCREENS.md S1 measured, and this class follows:
+// - The display goes only when its object is freed. The objects are made
+//   through the Objective-C runtime (perform) with balanced references, inside
+//   an autorelease pool: the private classes hand out autoreleased references
+//   that would otherwise keep it alive. Before S2 one reference too many kept
+//   every display until the app quit ("Remove" left an invisible display).
+// - macOS refuses a second display with the same vendor, product and serial
+//   number (initWithDescriptor: returns nil), and keeps a display's place by
+//   them.
+// - macOS changes displays in a transaction that waits for every app's main
+//   thread: nothing here waits on the main thread. createDisplay returns at
+//   once; whenActive() calls back once macOS lists the display.
+// - A new display starts at its highest refresh rate, whatever the order of
+//   the modes: whenActive() switches it to the one asked for.
 // =============================================================================
 
 import Foundation
 import CoreGraphics
 import Combine
+import QuartzCore
 
 final class VirtualDisplayManager: ObservableObject {
 
-    // ── Published State ─────────────────────────────────────────────────────
+    /// What macOS knows the display by (SCREENS.md S2: one per PC)
+    struct Identity: Equatable {
+        var name: String
+        var vendor: UInt32 = ScreenPlan.vendor
+        var product: UInt32
+        var serial: UInt32
 
-    @Published var isActive = false
-    @Published var virtualDisplayID: CGDirectDisplayID = 0
-    @Published var errorMessage: String?
+        /// The single display of the app before S2: the same for every PC
+        static func legacy(width: Int) -> Identity {
+            Identity(name: "External Display (Windows)", product: ScreenPlan.product(width: width), serial: 0)
+        }
+    }
+
+    // ── Published State (main thread) ───────────────────────────────────────
+
+    @Published private(set) var isActive = false
+    @Published private(set) var virtualDisplayID: CGDirectDisplayID = 0
+    @Published private(set) var errorMessage: String?
 
     /// Resolution of the virtual display
-    @Published var width: Int = 1920
-    @Published var height: Int = 1080
+    @Published private(set) var width: Int = 1920
+    @Published private(set) var height: Int = 1080
     /// Refresh rate in effect (docs/SMOOTHNESS.md, step 7: 120 Hz for 120 FPS)
     @Published private(set) var refreshHz: Double = 60
+    @Published private(set) var identity = Identity.legacy(width: 1920)
 
     // ── Private State ───────────────────────────────────────────────────────
 
-    /// Hold a strong reference to the CGVirtualDisplay object to keep it alive
+    /// The CGVirtualDisplay: its only strong reference, so letting go removes it
     private var virtualDisplay: AnyObject?
+    /// The refresh rate asked for: applied once macOS lists the display
+    private var wantedRefreshHz: Double = 60
 
-    /// Remember which displays existed BEFORE we created the virtual one
-    private var preExistingDisplayIDs = Set<CGDirectDisplayID>()
+    /// Dispatch queue for the display's events
+    private static let displayQueue = DispatchQueue(label: "com.externaldisplay.virtualdisplay")
 
-    /// Dispatch queue for virtual display events
-    private let displayQueue = DispatchQueue(label: "com.externaldisplay.virtualdisplay")
+    deinit {
+        virtualDisplay = nil   // macOS removes the display
+    }
 
-    // ── Create Virtual Display ──────────────────────────────────────────────
+    // ── Create ──────────────────────────────────────────────────────────────
 
-    /// refreshHz: 120 for a stream at up to 120 FPS (step 7), else 60. Both
-    /// modes are offered, so setRefreshRate() can switch later.
+    /// Main thread. Makes the display and returns at once: macOS lists it a
+    /// fraction of a second later (whenActive). refreshHz: 120 for a stream at
+    /// up to 120 FPS (step 7), else 60; both modes are offered, so
+    /// setRefreshRate() can switch later.
     @discardableResult
-    func createDisplay(width: Int, height: Int, refreshHz: Double = 60) -> Bool {
-        guard !isActive else {
-            Log.debug(.display, "Already active")
+    func createDisplay(width: Int, height: Int, refreshHz: Double = 60, identity: Identity? = nil) -> Bool {
+        guard virtualDisplay == nil else {
+            Log.debug(.display, "Already made")
             return false
         }
-
-        self.width = width
-        self.height = height
-
-        // Snapshot existing displays before creating the virtual one
-        preExistingDisplayIDs = getCurrentDisplayIDs()
-        Log.debug(.display, "Pre-existing displays: \(preExistingDisplayIDs)")
-
-        // ── 1. Load private classes ─────────────────────────────────────────
+        let identity = identity ?? .legacy(width: width)
         guard let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor"),
               let modeClass = NSClassFromString("CGVirtualDisplayMode"),
               let settingsClass = NSClassFromString("CGVirtualDisplaySettings"),
-              let virtualDisplayClass = NSClassFromString("CGVirtualDisplay") else {
+              let displayClass = NSClassFromString("CGVirtualDisplay") else {
             setError("CGVirtualDisplay API not available on this macOS version")
             return false
         }
 
-        // ── 2. Create CGVirtualDisplayDescriptor ────────────────────────────
-        guard let desc = objcAllocInit(descriptorClass) else {
-            setError("Failed to create CGVirtualDisplayDescriptor")
-            return false
-        }
+        var madeID: CGDirectDisplayID = 0
+        let made: AnyObject? = autoreleasepool {
+            guard let descriptor = Self.make(descriptorClass) else { return nil }
+            descriptor.setValue(width as NSNumber, forKey: "maxPixelsWide")
+            descriptor.setValue(height as NSNumber, forKey: "maxPixelsHigh")
+            descriptor.setValue(identity.name as NSString, forKey: "name")
+            descriptor.setValue(identity.product as NSNumber, forKey: "productID")
+            descriptor.setValue(identity.vendor as NSNumber, forKey: "vendorID")
+            descriptor.setValue(identity.serial as NSNumber, forKey: "serialNum")
+            // Physical size: a 24" display, for a realistic pixel density
+            let aspect = Double(width) / Double(height)
+            let heightMM = 24.0 * 25.4 / (1 + aspect * aspect).squareRoot()
+            descriptor.setValue(NSValue(size: NSSize(width: heightMM * aspect, height: heightMM)),
+                                forKey: "sizeInMillimeters")
+            descriptor.setValue(Self.displayQueue, forKey: "queue")
 
-        // Set descriptor properties via KVC
-        desc.setValue(width as NSNumber, forKey: "maxPixelsWide")
-        desc.setValue(height as NSNumber, forKey: "maxPixelsHigh")
-        desc.setValue("External Display (Windows)" as NSString, forKey: "name")
-
-        // Use width-based product ID so mode preferences don't stick
-        // (macOS caches display mode per vendor+product, ignoring serial)
-        let productID = UInt32(0xED00 | (width & 0xFF))
-        desc.setValue(productID as NSNumber, forKey: "productID")
-        desc.setValue(0xED5F as NSNumber, forKey: "vendorID")
-        desc.setValue(0 as NSNumber, forKey: "serialNum")
-
-        // Physical size in mm (approximate 24" display for realistic PPI)
-        let aspectRatio = Double(width) / Double(height)
-        let diagMM = 24.0 * 25.4
-        let heightMM = diagMM / sqrt(1.0 + aspectRatio * aspectRatio)
-        let widthMM = heightMM * aspectRatio
-        desc.setValue(NSValue(size: NSSize(width: widthMM, height: heightMM)),
-                      forKey: "sizeInMillimeters")
-
-        // Set the dispatch queue (required — it's a DispatchQueue, NOT an array)
-        desc.setValue(displayQueue, forKey: "queue")
-
-        Log.debug(.display, "Descriptor: \(width)×\(height), vendor=0xED5F, product=0x\(String(productID, radix: 16))")
-
-        // ── 3. Create CGVirtualDisplay ──────────────────────────────────────
-        let initSel = NSSelectorFromString("initWithDescriptor:")
-        guard virtualDisplayClass.instancesRespond(to: initSel) else {
-            setError("CGVirtualDisplay missing initWithDescriptor:")
-            return false
-        }
-
-        guard let allocated = (virtualDisplayClass as AnyObject)
-                .perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() else {
-            setError("Failed to alloc CGVirtualDisplay")
-            return false
-        }
-
-        guard let display = allocated.perform(initSel, with: desc)?.takeUnretainedValue() else {
-            setError("initWithDescriptor: returned nil — check macOS version/entitlements")
-            return false
-        }
-
-        Log.debug(.display, "CGVirtualDisplay created, applying settings...")
-
-        // ── 4. Create CGVirtualDisplaySettings with modes ───────────────────
-        if let settings = objcAllocInit(settingsClass) {
-            // Create display mode using initWithWidth:height:refreshRate:
-            // Since perform() can't pass primitive args, we use NSInvocation
-            // The wanted refresh rate first: the display starts in it
-            let rates = refreshHz > 60 ? [refreshHz, 60.0] : [60.0, 120.0]
-            let modes = rates.compactMap { createMode(modeClass: modeClass, w: width, h: height, hz: $0) }
-            if !modes.isEmpty {
+            // nil: macOS refused it (another display has this vendor, product and serial)
+            guard let display = Self.make(displayClass, initWith: descriptor) else { return nil }
+            if let settings = Self.make(settingsClass) {
+                let rates = refreshHz > 60 ? [refreshHz, 60.0] : [60.0, 120.0]
+                let modes = rates.compactMap { Self.mode(modeClass, width, height, $0) }
+                if modes.isEmpty { Log.warning(.display, "Could not make a display mode; going on without") }
                 settings.setValue(modes, forKey: "modes")
-                Log.debug(.display, "Modes: \(width)×\(height) @ " + rates.map { "\(Int($0)) Hz" }.joined(separator: ", "))
-            } else {
-                Log.warning(.display, "Could not create display mode, continuing without explicit modes")
+                _ = display.perform(NSSelectorFromString("applySettings:"), with: settings)
             }
-
-            // Apply settings to the display
-            let applySel = NSSelectorFromString("applySettings:")
-            if display.responds(to: applySel) {
-                _ = display.perform(applySel, with: settings)
-                Log.debug(.display, "Settings applied")
-            } else {
-                Log.warning(.display, "applySettings: not available")
+            let idSelector = NSSelectorFromString("displayID")
+            if display.responds(to: idSelector) {
+                typealias Getter = @convention(c) (AnyObject, Selector) -> UInt32
+                madeID = unsafeBitCast(display.method(for: idSelector), to: Getter.self)(display, idSelector)
             }
+            return display
         }
 
-        // Keep the display alive
+        guard let display = made else {
+            setError("macOS refused the display \(identity.name) (\(width)×\(height), product "
+                     + "\(String(identity.product, radix: 16)), serial \(String(identity.serial, radix: 16))): "
+                     + "is another display using the same identity?")
+            return false
+        }
+        guard madeID != 0 else {
+            setError("The display has no ID: check System Settings → Displays")
+            return false   // `display` goes with this scope: macOS removes it
+        }
         virtualDisplay = display
-
-        // ── 5. Find the display ID ──────────────────────────────────────────
-        var foundID: CGDirectDisplayID = 0
-
-        // Try the displayID property
-        let displayIDSel = NSSelectorFromString("displayID")
-        if display.responds(to: displayIDSel),
-           let result = display.perform(displayIDSel) {
-            let rawPtr = result.toOpaque()
-            let rawID = UInt32(UInt(bitPattern: rawPtr) & 0xFFFFFFFF)
-            if rawID != 0 {
-                foundID = rawID
-                Log.debug(.display, "displayID property returned: \(foundID)")
-            }
-        }
-
-        // Fallback: compare display lists before/after
-        if foundID == 0 {
-            // Give WindowServer time to register the display
-            Thread.sleep(forTimeInterval: 0.5)
-            let currentIDs = getCurrentDisplayIDs()
-            let newIDs = currentIDs.subtracting(preExistingDisplayIDs)
-            Log.debug(.display, "Displays after creation: \(currentIDs), new: \(newIDs)")
-            if let newID = newIDs.first {
-                foundID = newID
-            }
-        }
-
-        if foundID != 0 {
-            let hz = Self.switchRefresh(of: foundID, to: refreshHz)
-            DispatchQueue.main.async {
-                self.virtualDisplayID = foundID
-                self.isActive = true
-                self.errorMessage = nil
-                self.refreshHz = hz
-            }
-            Log.info(.display, "Created: \(width)×\(height) @ \(Int(hz.rounded())) Hz, ID=\(foundID)")
-            return true
-        }
-
-        // Even if we can't find the ID, the display may still be active
-        // Try one more time after a longer delay
-        Thread.sleep(forTimeInterval: 1.0)
-        let finalIDs = getCurrentDisplayIDs()
-        let finalNewIDs = finalIDs.subtracting(preExistingDisplayIDs)
-        if let newID = finalNewIDs.first {
-            let hz = Self.switchRefresh(of: newID, to: refreshHz)
-            DispatchQueue.main.async {
-                self.virtualDisplayID = newID
-                self.isActive = true
-                self.errorMessage = nil
-                self.refreshHz = hz
-            }
-            Log.info(.display, "Created (delayed detection): \(width)×\(height) @ \(Int(hz.rounded())) Hz, ID=\(newID)")
-            return true
-        }
-
-        setError("Display object created but could not detect display ID. Check System Settings → Displays.")
-        return false
+        wantedRefreshHz = refreshHz
+        self.identity = identity
+        self.width = width
+        self.height = height
+        self.virtualDisplayID = madeID
+        self.isActive = true
+        self.errorMessage = nil
+        Log.info(.display, "Created '\(identity.name)': \(width)×\(height), ID \(madeID), serial "
+                 + String(identity.serial, radix: 16))
+        return true
     }
 
-    // ── Destroy Virtual Display ─────────────────────────────────────────────
-
-    func destroyDisplay() {
-        guard isActive else { return }
-        virtualDisplay = nil
-        DispatchQueue.main.async {
-            self.isActive = false
-            self.virtualDisplayID = 0
-            self.errorMessage = nil
+    /// Main thread. `done(true)` once macOS lists the display (and its refresh
+    /// rate is the one asked for), `done(false)` after `timeout` seconds or if
+    /// it was removed meanwhile. Never blocks: macOS needs this thread to
+    /// finish adding the display.
+    func whenActive(timeout: Double = 5, _ done: @escaping (Bool) -> Void) {
+        let started = CACurrentMediaTime()
+        func check() {
+            guard isActive, virtualDisplayID != 0 else { return done(false) }
+            if Self.activeDisplayIDs().contains(virtualDisplayID) {
+                refreshHz = Self.switchRefresh(of: virtualDisplayID, to: wantedRefreshHz)
+                return done(true)
+            }
+            guard CACurrentMediaTime() - started < timeout else {
+                Log.warning(.display, "Display \(virtualDisplayID) not listed by macOS after \(Int(timeout)) s")
+                return done(false)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { check() }
         }
-        Log.info(.display, "Destroyed virtual display")
+        check()
+    }
+
+    // ── Remove ──────────────────────────────────────────────────────────────
+
+    /// Lets go of the display: macOS removes it within a few tens of ms
+    /// (S1: 26–82). Windows on it move to another display.
+    func destroyDisplay() {
+        guard virtualDisplay != nil else { return }
+        let id = virtualDisplayID
+        virtualDisplay = nil
+        isActive = false
+        virtualDisplayID = 0
+        errorMessage = nil
+        Log.info(.display, "Removed display \(id) ('\(identity.name)')")
     }
 
     // ── Refresh rate (docs/SMOOTHNESS.md, step 7) ───────────────────────────
@@ -242,6 +203,7 @@ final class VirtualDisplayManager: ObservableObject {
     /// refresh rate in effect afterwards.
     @discardableResult
     func setRefreshRate(_ hz: Double) -> Double {
+        wantedRefreshHz = hz
         guard isActive, virtualDisplayID != 0 else { return refreshHz }
         refreshHz = Self.switchRefresh(of: virtualDisplayID, to: hz)
         return refreshHz
@@ -279,60 +241,44 @@ final class VirtualDisplayManager: ObservableObject {
 
     // ── Helpers ─────────────────────────────────────────────────────────────
 
-    /// Get the display origin (for coordinate remapping)
+    /// Where the display is (for mapping input and the pointer)
     func getDisplayBounds() -> CGRect {
         guard isActive, virtualDisplayID != 0 else { return .zero }
         return CGDisplayBounds(virtualDisplayID)
     }
 
-    /// Allocate + init an Objective-C class via runtime
-    private func objcAllocInit(_ cls: AnyClass) -> AnyObject? {
-        guard let allocResult = (cls as AnyObject).perform(NSSelectorFromString("alloc")),
-              let initResult = allocResult.takeUnretainedValue().perform(NSSelectorFromString("init")) else {
-            return nil
-        }
-        return initResult.takeUnretainedValue()
-    }
-
-    /// Create a CGVirtualDisplayMode
-    private func createMode(modeClass: AnyClass, w: Int, h: Int, hz: Double) -> AnyObject? {
-        // First try the designated initializer via objc_msgSend (handles primitive args)
-        let sel = NSSelectorFromString("initWithWidth:height:refreshRate:")
-        if modeClass.instancesRespond(to: sel) {
-            typealias InitFunc = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> AnyObject?
-            guard let allocResult = (modeClass as AnyObject).perform(NSSelectorFromString("alloc")) else {
-                return nil
-            }
-            let allocated = allocResult.takeUnretainedValue()
-            let imp = allocated.method(for: sel)
-            let initCall = unsafeBitCast(imp, to: InitFunc.self)
-            if let mode = initCall(allocated, sel, UInt32(w), UInt32(h), hz) {
-                return mode
-            }
-        }
-
-        // Fallback: alloc/init then set properties via KVC
-        guard let mode = objcAllocInit(modeClass) else { return nil }
-        mode.setValue(w as NSNumber, forKey: "width")
-        mode.setValue(h as NSNumber, forKey: "height")
-        mode.setValue(hz as NSNumber, forKey: "refreshRate")
-        return mode
-    }
-
-    /// Get all currently active display IDs
-    private func getCurrentDisplayIDs() -> Set<CGDirectDisplayID> {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    static func activeDisplayIDs() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
-        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { return [] }
-        return Set(ids.prefix(Int(count)))
+        guard CGGetActiveDisplayList(32, &ids, &count) == .success else { return [] }
+        return Array(ids.prefix(Int(count)))
     }
 
-    private func setError(_ msg: String) {
-        Log.error(.display, msg)
-        DispatchQueue.main.async { self.errorMessage = msg }
+    /// alloc + init (or initWithDescriptor:) through the runtime. alloc's
+    /// reference is consumed by init; init's is ours (takeRetainedValue).
+    private static func make(_ cls: AnyClass, initWith argument: AnyObject? = nil) -> AnyObject? {
+        guard let allocated = (cls as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue()
+        else { return nil }
+        let result = argument.map { allocated.perform(NSSelectorFromString("initWithDescriptor:"), with: $0) }
+            ?? allocated.perform(NSSelectorFromString("init"))
+        return result?.takeRetainedValue()
     }
 
-    deinit {
-        destroyDisplay()
+    /// initWithWidth:height:refreshRate: has number arguments: called
+    /// through its implementation, its result taken as ours
+    private static func mode(_ cls: AnyClass, _ w: Int, _ h: Int, _ hz: Double) -> AnyObject? {
+        let selector = NSSelectorFromString("initWithWidth:height:refreshRate:")
+        guard cls.instancesRespond(to: selector),
+              let allocated = (cls as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue()
+        else { return nil }
+        typealias Init = @convention(c) (AnyObject, Selector, UInt32, UInt32, Double) -> UnsafeMutableRawPointer?
+        let initialize = unsafeBitCast(allocated.method(for: selector), to: Init.self)
+        guard let raw = initialize(allocated, selector, UInt32(w), UInt32(h), hz) else { return nil }
+        return Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue()
+    }
+
+    private func setError(_ message: String) {
+        Log.error(.display, message)
+        errorMessage = message
     }
 }

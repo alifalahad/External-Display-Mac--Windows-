@@ -68,17 +68,17 @@ Checked in the code after DEVICES.md D9 (commit 32e1e00).
 
 | # | Situation | What happens today | Fixed in |
 |---|---|---|---|
-| 1 | Two paired PCs connect | One shows the display. The other shows "… is showing on ‘Office PC’. Press Enter to move the display here." | S2 |
-| 2 | One display, one stream | `VirtualDisplayManager` holds one virtual display. `ScreenCaptureEngine` has one capture and one encoder. `StreamSender` keeps the video connection and the stream state for "the active PC" only | S2 |
-| 3 | The size of the screen | Chosen by hand on the Mac (the *Resolution* picker), the same for every PC | S2 |
-| 4 | The screen's identity | Every PC gets the same name ("External Display (Windows)") and serial number 0. macOS cannot tell the PCs apart, so it cannot remember where each PC's screen goes | S2 |
-| 5 | Mirror or extend | One choice on the Mac (the *Display* picker), for the one PC that shows | S2 |
+| 1 | Two paired PCs connect | One shows the display. The other shows "… is showing on ‘Office PC’. Press Enter to move the display here." | S2 (done) |
+| 2 | One display, one stream | `VirtualDisplayManager` holds one virtual display. `ScreenCaptureEngine` has one capture and one encoder. `StreamSender` keeps the video connection and the stream state for "the active PC" only | S2 (done) |
+| 3 | The size of the screen | Chosen by hand on the Mac (the *Resolution* picker), the same for every PC | S2 (done) |
+| 4 | The screen's identity | Every PC gets the same name ("External Display (Windows)") and serial number 0. macOS cannot tell the PCs apart, so it cannot remember where each PC's screen goes | S2 (done) |
+| 5 | Mirror or extend | One choice on the Mac (the *Display* picker), for the one PC that shows | S2 (done) |
 | 6 | Mouse and keyboard with several PCs | Only the PC that shows the display controls. Control cannot move while the other PCs keep their picture | S3 |
 | 7 | Two PCs see the same screen | Not possible | S4 |
 | 8 | The Mac's window | Statistics for one stream. No list of screens | S5 |
 | 9 | PCs that only watch | The Mac may go to sleep: the app allows idle system sleep, and only forwarded input counts as activity | S5 |
 | 10 | A PC with two monitors | One window, one stream | S6 |
-| 11 | *Remove* on the Mac | The virtual display stays, invisible, with any windows on it, until the app quits: `VirtualDisplayManager` keeps one reference too many (found in S1) | S2 |
+| 11 | *Remove* on the Mac | The virtual display stays, invisible, with any windows on it, until the app quits: `VirtualDisplayManager` keeps one reference too many (found in S1) | S2 (done) |
 
 ## How it should work when the steps are done
 
@@ -126,7 +126,7 @@ top of those:
 | # | Step | Status | What you get | Effort | To test it you need |
 |---|---|---|---|---|---|
 | S1 | Research: how many screens this Mac carries | **measured here: encoders and displays; capture, sleep and Wi-Fi to measure on your Mac and PCs** | the limits, measured | S–M | the Mac on mains power; both PCs for 20 min |
-| S2 | A screen for each PC | to do | every PC its own screen, at its own size | L | 1 Mac, 2 PCs |
+| S2 | A screen for each PC | **done here, to test on the Mac and 2 PCs** | every PC its own screen, at its own size | L | 1 Mac, 2 PCs |
 | S3 | One PC controls, the others watch | to do | control moves with F9; no fights over the pointer | M | 1 Mac, 2 PCs |
 | S4 | Watch another screen | to do | presentations, help, the Mac's own screen on a PC | M | 1 Mac, 2 PCs |
 | S5 | The Mac as a hub | to do | the list of screens, sending windows, staying awake | M | 1 Mac, 1–2 PCs |
@@ -210,6 +210,44 @@ myself. From the PCs, send the two `bench-*-summary.txt` files.
 ## S2 — A screen for each PC
 
 **Prompt:** `Start S2`
+
+**Status: done here, to test on the Mac and two PCs** (the checklist in
+[docs/TESTING.md](docs/TESTING.md#a-screen-for-each-pc-screensmd-s2)). What was built:
+- **The Mac's window:** *Start* / *Stop* share the Mac; *A screen for each PC* (the default) or
+  *One PC at a time*; *Size* for a PC that says none; the screens listed with their size, FPS and
+  who has the mouse and keyboard. Paired PCs gets *Shows this Mac's screen* (mirror) per PC; *This
+  Mac's screen* chooses which display. *Create Virtual Display* is gone: screens come and go with
+  the PCs.
+- **`StreamSender`:** the PCs that show a screen, in order (the first controls the Mac), each with
+  its own video channel (UDP, sequence numbers, parity, pacing, send rate); screens kept for PCs
+  that dropped (D8) count; the ones that wait get a screen by themselves when one is free. With
+  one screen at a time everything is as in D4–D8 (the whole loopback suite passed unchanged,
+  `EXDP_MAX_SCREENS=1`). `ConnectionPolicy.afterProof` with screens (unit-tested, D4 exactly with one).
+- **`ScreenCaptureEngine` and `ScreenStream`:** one ScreenStream per screen (its display,
+  capture, encoder, bitrate governor, keyframes, pointer monitor, input mapping, its own
+  recovery); the frame rates the shared encoder allows (`ScreenPlan`).
+- **`VirtualDisplayManager`:** one display per PC with its identity (serial number from the
+  device ID), balanced references in an autorelease pool (row 11 fixed: a screen really goes),
+  nothing waits on the main thread, the refresh rate asked for. Tested on this Mac with
+  `tools/screens-bench.sh displays` (section 5: two PCs' screens, one removed in 45 ms while the
+  other stays, an identity in use refused).
+- **`WindowRescuer`:** the windows of a screen that goes, moved to the Mac's main screen.
+- **On the wire** ([PROTOCOL.md](docs/PROTOCOL.md#a-screen-for-each-pc-screensmd-s2)): HELLO feature
+  bit 5; RECEIVER_CAPS 20 bytes (the PC's screen: pixels and scale); DISPLAY_STATE 7 (a screen of
+  its own; who controls) and 8 (the Mac is full). A PC before S2 gets a screen at the Mac's size
+  and "view only" (D6) while another PC controls.
+- **The PC:** says its monitor's size and scale (again when the window moves to another monitor
+  or scale); "Watching: ‘PC A’ uses the mouse and keyboard on …" (and sends no input meanwhile);
+  "… is showing all the screens it can" without a key to press.
+- Tests: Mac 133 (`ScreenPlanTests`, 15); Windows AppLogic 308, Network 127, Pointer 73, Identity 67,
+  Display 58; loopback `s2-screens` (three PCs, sizes 1280×720, 1536×960, 1280×720; C losing a
+  fifth of its packets: A's and B's longest gap 35 and 30 ms; drop, kept, back, leave) and
+  `s2-full`, also with the 32-bit receiver. The whole loopback suite (35 runs) passed; so did the
+  Mac before S2 with this receiver (pair, paired, D4), the 0.1.0 receiver with this Mac, and a
+  0.1.0 receiver beside this one (busy, pairing closed).
+- **Not checked here:** ScreenCaptureKit capture of the PCs' screens and the app's window: this
+  Mac's shell has no Screen Recording permission. The loopback feeds the same sender with
+  synthetic frames; the checklist covers the rest.
 
 **Why.** Rows 1–5. This is the main step.
 

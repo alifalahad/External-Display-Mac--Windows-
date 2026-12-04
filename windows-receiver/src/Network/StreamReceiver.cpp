@@ -212,6 +212,10 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
         m_clockSync.reset();   // the Mac's clock may differ after a reconnect (sleep, restart)
         m_pinWantedFor.store(0);
         setDisplayElsewhere(DisplayWhere::Here, {});   // D4: a new connection says it again
+        {
+            std::lock_guard<std::mutex> lock(m_controlMutex);
+            m_controllingPc.clear();                   // S2: so does who controls the Mac
+        }
         m_rightsKnown.store(false);                    // D6: so does what this PC may do
         m_rights.store(exdp::PERM_CONTROL | exdp::PERM_CLIPBOARD);
         m_accessWaiting.store(false);
@@ -979,6 +983,23 @@ void StreamReceiver::handleDisplayState(const std::vector<uint8_t>& payload) {
                                "Enter shows it here instead";
             setDisplayElsewhere(DisplayWhere::Reconnecting, other);
             break;
+        case exdp::DISPLAY_OWN_SCREEN: {   // SCREENS.md S2: shown here, on a screen of its own
+            {
+                std::lock_guard<std::mutex> lock(m_controlMutex);
+                if (m_controllingPc != other) {
+                    LOG_INFO("Net") << (other.empty() ? std::string("This PC has its own screen and uses the Mac's mouse and keyboard")
+                                                      : "This PC has its own screen; '" + other + "' uses the Mac's mouse and keyboard");
+                }
+                m_controllingPc = other;
+            }
+            setDisplayElsewhere(DisplayWhere::Here, {});
+            m_accessWaiting.store(false);
+            return;   // it shows here: the stream goes on
+        }
+        case exdp::DISPLAY_FULL:   // S2
+            LOG_INFO("Net") << "The Mac shows all the screens it can (on '" << other << "'): this PC waits for one";
+            setDisplayElsewhere(DisplayWhere::Full, other);
+            break;
         default:
             LOG_WARN("Net") << "Ignoring DISPLAY_STATE " << int(state.state);
             return;
@@ -1082,9 +1103,15 @@ StreamReceiver::DisplayElsewhere StreamReceiver::displayElsewhere() const {
     return m_displayElsewhere;
 }
 
+std::string StreamReceiver::controllingPc() const {
+    std::lock_guard<std::mutex> lock(m_controlMutex);
+    return m_controllingPc;
+}
+
 bool StreamReceiver::takeDisplay() {
     DisplayElsewhere now = displayElsewhere();
-    if (now.where == DisplayWhere::Here || !isSecure()) return false;
+    // S2: a full Mac gives this PC a screen by itself when one is free
+    if (now.where == DisplayWhere::Here || now.where == DisplayWhere::Full || !isSecure()) return false;
     LOG_INFO("Net") << "Moving the display here"
                     << (now.otherPc.empty() ? std::string() : " from '" + now.otherPc + "'") << " (Enter)";
     SecurityLog::Record("Display taken here (Enter)" +
@@ -1493,7 +1520,8 @@ void StreamReceiver::sendHello() {
     // D8: it reads "kept for a PC that lost its connection" and says DISCONNECT;
     // and it names the Mac it looks for: another one at this address says so
     extension.features = exdp::FEATURE_MAC_IDENTITY | exdp::FEATURE_DISPLAY_HANDOFF | exdp::FEATURE_DEVICE_RIGHTS |
-                         exdp::FEATURE_KEPT_DISPLAY | (m_goodbyeOnly ? exdp::FEATURE_GOODBYE : 0u);
+                         exdp::FEATURE_KEPT_DISPLAY | (m_goodbyeOnly ? exdp::FEATURE_GOODBYE : 0u) |
+                         (m_ownScreen ? exdp::FEATURE_OWN_SCREEN : 0u);
     extension.hasWantedMac = hasWanted;
     extension.wantedMac = wanted;
     const std::vector<uint8_t> records = exdp::EncodeHelloExtension(extension);
@@ -1825,12 +1853,25 @@ void StreamReceiver::setReceiverCaps(uint32_t flags, uint32_t refreshHz) {
     if ((flagsChanged || refreshChanged) && isSecure()) sendReceiverCaps();
 }
 
+void StreamReceiver::setScreenSize(uint32_t pixelsWide, uint32_t pixelsHigh, uint32_t scalePercent) {
+    // All three are stored, whichever changed
+    const bool wideChanged = m_pixelsWide.exchange(pixelsWide) != pixelsWide;
+    const bool highChanged = m_pixelsHigh.exchange(pixelsHigh) != pixelsHigh;
+    const bool scaleChanged = m_scalePercent.exchange(scalePercent) != scalePercent;
+    const bool changed = wideChanged || highChanged || scaleChanged;
+    if (changed && isSecure()) sendReceiverCaps();
+}
+
 void StreamReceiver::sendReceiverCaps() {
     exdp::ReceiverCapsPayload caps;
     caps.flags = m_receiverCaps.load();
     caps.refreshHz = m_refreshHz.load();
-    LOGF_INFO("Net", "Telling the Mac: pointer drawn %s, screen %u Hz",
-              (caps.flags & exdp::CAP_LOCAL_CURSOR) ? "here" : "in the video", caps.refreshHz);
+    caps.pixelsWide = m_pixelsWide.load();       // SCREENS.md S2
+    caps.pixelsHigh = m_pixelsHigh.load();
+    caps.scalePercent = m_scalePercent.load();
+    LOGF_INFO("Net", "Telling the Mac: pointer drawn %s, screen %u Hz, %u×%u px at %u %%",
+              (caps.flags & exdp::CAP_LOCAL_CURSOR) ? "here" : "in the video", caps.refreshHz,
+              caps.pixelsWide, caps.pixelsHigh, caps.scalePercent);
     tcpSendMessage(exdp::MessageType::ReceiverCaps, &caps, sizeof(caps));
 }
 

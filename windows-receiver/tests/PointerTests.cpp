@@ -47,7 +47,7 @@ static std::string ToHex(const void* data, size_t len) {
 // Same values and bytes as testPointerPayloadsMatchTheWindowsLayout (Mac)
 static const char* kShapeHeaderHex = "0807060504030201" "0300" "0200" "0100" "0100" "0000003f" "00000000";
 static const char* kPositionHex = "0000803e" "0000403f" "01000000";
-static const char* kCapsHex = "01000000" "00000000";
+static const char* kCapsHex = "01000000" "00000000" "00000000" "00000000" "00000000";   // 20 bytes since SCREENS.md S2
 
 static std::vector<uint8_t> ShapePayload(int w, int h, int hx, int hy, float scale, size_t pixelBytes) {
     exdp::CursorShapeHeader hdr;
@@ -88,7 +88,16 @@ static void TestWireLayout() {
     // testReceiverCapsCarryTheRefreshRate reads these bytes)
     caps.flags = exdp::CAP_LOCAL_CURSOR | exdp::CAP_PARITY | exdp::CAP_PACING;
     caps.refreshHz = 120;
-    CHECK(ToHex(&caps, sizeof(caps)) == std::string("07000000" "78000000"));
+    CHECK(ToHex(&caps, sizeof(caps)).substr(0, 16) == std::string("07000000" "78000000"));
+    // SCREENS.md S2: this PC's screen after them, 2880 × 1800 px at 200 % (the
+    // Mac's testReceiverCapsCarryThePCsScreen reads these bytes; a Mac before S2
+    // reads only the first 8)
+    caps.refreshHz = 60;
+    caps.pixelsWide = 2880;
+    caps.pixelsHigh = 1800;
+    caps.scalePercent = 200;
+    CHECK(sizeof(caps) == 20);
+    CHECK(ToHex(&caps, sizeof(caps)) == std::string("07000000" "3c000000" "400b0000" "08070000" "c8000000"));
     CHECK(static_cast<int>(exdp::MessageType::ReceiverCaps) == 0x90);
     CHECK(static_cast<int>(exdp::MessageType::CursorShape) == 0x91);
     CHECK(static_cast<int>(exdp::MessageType::CursorPosition) == 0x92);

@@ -292,6 +292,10 @@ enum HandshakeExtension {
     /// HELLO: this PC reads DISPLAY_STATE 6, "kept for a PC that lost its
     /// connection" (D8), and sends DISCONNECT when its user ends the session
     static let featureKeptDisplay: UInt32 = 1 << 4
+    /// HELLO: this PC shows a screen of its own on a Mac that makes one for
+    /// each PC: it says its screen's size in RECEIVER_CAPS and reads
+    /// DISPLAY_STATE 7 and 8 (SCREENS.md S2)
+    static let featureOwnScreen: UInt32 = 1 << 5
 
     static let macIdSize = 16
     static let maxNameBytes = 63
@@ -771,6 +775,10 @@ struct DisplayStatePayload: Equatable {
         case asking  = 4   // this PC asked for it: the Mac's user decides (D6)
         case kept    = 5   // the Mac's user kept it on the other PC (D6)
         case reconnecting = 6   // kept for the PC that showed it: it lost its connection (D8)
+        // SCREENS.md S2, only to a PC with HELLO feature bit 5:
+        case ownScreen = 7      // this PC shows a screen of its own; name: the PC whose mouse
+                                // and keyboard reach the Mac (empty: this one)
+        case full = 8           // the Mac shows all the screens it can; name: the PCs that show them
     }
 
     var state: State = .free
@@ -790,7 +798,7 @@ struct DisplayStatePayload: Equatable {
     }
 }
 
-struct ReceiverCapsPayload {
+struct ReceiverCapsPayload: Equatable {
     /// The receiver draws the pointer: capture without it, send CURSOR_SHAPE
     /// and CURSOR_POSITION instead
     static let localCursor: UInt32 = 1 << 0
@@ -801,12 +809,33 @@ struct ReceiverCapsPayload {
 
     var flags: UInt32 = 0
     var refreshHz: UInt32 = 0
+    /// SCREENS.md S2 (bytes 8–19, from a PC with HELLO feature bit 5): the
+    /// screen showing the picture in pixels, and its scale in percent (150 =
+    /// 150 %). 0 = not said. A Mac before S2 reads only the first 8 bytes.
+    var pixelsWide: UInt32 = 0
+    var pixelsHigh: UInt32 = 0
+    var scalePercent: UInt32 = 0
+
+    func serialize() -> Data {
+        var data = Data()
+        data.appendLE(flags)
+        data.appendLE(refreshHz)
+        data.appendLE(pixelsWide)
+        data.appendLE(pixelsHigh)
+        data.appendLE(scalePercent)
+        return data
+    }
 
     static func deserialize(from data: Data) -> ReceiverCapsPayload? {
         guard data.count >= 4 else { return nil }
         var offset = data.startIndex
         var caps = ReceiverCapsPayload(flags: data.readLE(at: &offset))
         if data.count >= 8 { caps.refreshHz = data.readLE(at: &offset) }
+        if data.count >= 20 {
+            caps.pixelsWide = data.readLE(at: &offset)
+            caps.pixelsHigh = data.readLE(at: &offset)
+            caps.scalePercent = data.readLE(at: &offset)
+        }
         return caps
     }
 }

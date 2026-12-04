@@ -2,7 +2,8 @@
 
 A MacBook streams a **virtual second display** to a Windows laptop over Wi-Fi or Ethernet. The
 Windows screen behaves like an extra monitor: move windows onto it, click and type on it, and
-copy and paste between the two machines.
+copy and paste between the two machines. Several laptops at once each get a screen of their own
+([SCREENS.md](SCREENS.md)).
 
 ```
  MacBook                                         Windows laptop
@@ -18,6 +19,8 @@ copy and paste between the two machines.
 
 - A real virtual display: it appears in System Settings → Displays and can be arranged like a
   monitor.
+- A screen for each PC: up to four PCs at once, each with a screen of its own at its own size;
+  one of them uses the Mac's mouse and keyboard, the others watch. Or one PC at a time, as before.
 - Hardware encoding (VideoToolbox, low-latency mode) and hardware decoding (Media Foundation
   through Direct3D 11). Frames stay on the GPU, with a software fallback.
 - Event-driven rendering with a single queued frame: nothing is drawn when nothing changed.
@@ -62,7 +65,7 @@ Both machines must be on the same network, and not a guest Wi-Fi.
    **Open Anyway**.
 3. Allow **Screen Recording**, **Accessibility** and **Local Network** when asked. After
    allowing Screen Recording, quit and reopen the app.
-4. Click **Create Virtual Display**, then **Start Capture**.
+4. Click **Start**. Each PC that connects gets a screen of its own.
 
 **Windows**
 1. Unzip the folder somewhere of your own, such as Documents (not Program Files).
@@ -81,7 +84,7 @@ Then pair the two machines (below). Step by step, and what to do when something 
 1. Open `mac-sender/Package.swift` in Xcode and run.
 2. Allow **Screen Recording** when asked. Also allow **Accessibility**, so the PC can control
    the mouse and keyboard.
-3. Click **Create Virtual Display**, then **Start Capture**.
+3. Click **Start**.
 
 **Windows** (10/11, x64):
 ```bat
@@ -152,9 +155,12 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 
 ## Status and limitations
 
-- One PC shows the display at a time; others wait and take it with Enter
-  ([DEVICES.md](DEVICES.md) D4). A screen for every PC at once is planned in
-  [SCREENS.md](SCREENS.md).
+- A screen for each PC, up to four ([SCREENS.md](SCREENS.md) S2), but one Mac desktop: one PC at a
+  time uses the mouse and keyboard (the first that connected), the others watch. Moving control
+  with a key is S3. A separate Mac desktop for each person is not possible
+  ([why](SCREENS.md#what-this-file-does-not-do-a-separate-mac-for-each-person)).
+- All screens share the Mac's video encoder: more screens can mean fewer frames a second each
+  (measured on an M2: [PERFORMANCE.md](docs/PERFORMANCE.md#several-screens-at-once-screensmd-s1)).
 - The Mac's name and ID are visible to everyone on the network while it listens. There is no
   "hide this Mac" ([why](docs/SECURITY.md#names-on-the-network-devicesmd-d9)).
 - Text clipboard only; no images or files yet.

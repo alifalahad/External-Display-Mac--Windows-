@@ -181,6 +181,12 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                     s.body = "Press Enter to show it here.";
                     s.footer = "Enter show it here  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
                     break;
+                case ElsewhereWhy::Full:   // SCREENS.md S2: a screen comes by itself
+                    s.title = who + " is showing all the screens it can";
+                    s.body = (in.otherPc.empty() ? std::string() : "Its screens are on ‘" + in.otherPc + "’. ") +
+                             std::string("This PC gets one as soon as one is free.");
+                    s.footer = "F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+                    break;
                 case ElsewhereWhy::Reconnecting: {   // D8
                     std::string title = other + " lost its connection";
                     if (!title.empty() && title[0] == 'a') title[0] = 'A';   // "another PC …" starts the title
@@ -306,6 +312,15 @@ std::string OtherPcText(const std::string& otherPc, const std::string& thisPcNam
 std::string ViewOnlyNotice(const std::string& macName) {
     return "View only: " + (macName.empty() ? std::string("the Mac") : macName) +
            " does not take this PC's mouse and keyboard.";
+}
+
+std::string ControlNotice(const std::string& macName) {
+    return "This PC uses the mouse and keyboard on " + (macName.empty() ? std::string("the Mac") : macName) + " now.";
+}
+
+std::string WatchingNotice(const std::string& otherPc, const std::string& macName) {
+    return "Watching: ‘" + otherPc + "’ uses the mouse and keyboard on " +
+           (macName.empty() ? std::string("the Mac") : macName) + ".";
 }
 
 std::wstring WidenUtf8(const std::string& utf8) {

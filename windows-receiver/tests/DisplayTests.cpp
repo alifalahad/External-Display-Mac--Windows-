@@ -306,6 +306,12 @@ static void TestDpi() {
     const UINT hz = RefreshHzForWindow(nullptr);
     std::printf("  primary screen: %u Hz\n", hz);
     CHECK(hz == 0 || (hz >= 24 && hz <= 500));
+
+    // SCREENS.md S2: the primary screen's size and scale, told to the Mac (zeros: unknown)
+    const ScreenSize size = ScreenSizeForWindow(nullptr);
+    std::printf("  primary screen: %u × %u px at %u %%\n", size.pixelsWide, size.pixelsHigh, size.scalePercent);
+    CHECK((size.pixelsWide == 0 && size.pixelsHigh == 0) || (size.pixelsWide >= 320 && size.pixelsHigh >= 200));
+    CHECK(size.scalePercent == 0 || (size.scalePercent >= 100 && size.scalePercent <= 500));
 }
 #endif
 

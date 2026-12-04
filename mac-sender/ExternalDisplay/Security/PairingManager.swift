@@ -31,13 +31,15 @@ struct DevicePermissions: Codable, Equatable {
     var clipboard = true               // clipboard text, both ways
     var connectsOnItsOwn = true        // off: the Mac asks each time it connects
     var askBeforeTakingDisplay = false // the Mac asks before the display moves to it (D4)
+    var showsMacScreen = false         // it shows this Mac's own screen, not one of its own (SCREENS.md S2)
 
     init(control: Bool = true, clipboard: Bool = true, connectsOnItsOwn: Bool = true,
-         askBeforeTakingDisplay: Bool = false) {
+         askBeforeTakingDisplay: Bool = false, showsMacScreen: Bool = false) {
         self.control = control
         self.clipboard = clipboard
         self.connectsOnItsOwn = connectsOnItsOwn
         self.askBeforeTakingDisplay = askBeforeTakingDisplay
+        self.showsMacScreen = showsMacScreen
     }
 
     /// A key a later version adds is missing in this one's file: its default
@@ -49,6 +51,7 @@ struct DevicePermissions: Codable, Equatable {
         connectsOnItsOwn = try c.decodeIfPresent(Bool.self, forKey: .connectsOnItsOwn) ?? defaults.connectsOnItsOwn
         askBeforeTakingDisplay = try c.decodeIfPresent(Bool.self, forKey: .askBeforeTakingDisplay)
             ?? defaults.askBeforeTakingDisplay
+        showsMacScreen = try c.decodeIfPresent(Bool.self, forKey: .showsMacScreen) ?? defaults.showsMacScreen
     }
 
     /// "mouse and keyboard, clipboard" / "view only" — for notices and the log

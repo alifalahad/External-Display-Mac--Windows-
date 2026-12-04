@@ -26,8 +26,8 @@ for the PC. You don't need Xcode or Visual Studio.
    - **Accessibility** (same place → Accessibility): lets the PC's mouse and keyboard work on the
      Mac.
    - **Local Network**: allow it, so the PC can find the Mac.
-4. In the app: choose a resolution (1920×1080 is a good start), click **Create Virtual
-   Display**, then **Start Capture**.
+4. In the app, click **Start**. Each PC that connects gets a screen of its own, the size of the
+   PC's screen. (**Size** is for a PC with an older receiver, which does not say its size.)
 
 ## On the PC
 
@@ -92,24 +92,44 @@ Good to know:
   Click **Pair a new PC…** again when your PC is ready.
 - A request you did not expect: click **Not my PC**. Someone who only sees your code cannot use
   it: the *Pair* click decides.
-- While another PC shows the display, the new PC pairs and then waits; it does not take the
-  display by itself ([several PCs](#several-pcs)).
+- The new PC gets a screen of its own as soon as it has paired, if the Mac has room for one
+  ([several PCs](#several-pcs)).
 
 ## Several PCs
 
+**A screen for each PC** (the Mac's choice above the preview, the default):
+- Every PC that connects gets a screen of its own, up to four, each the size of that PC's screen
+  (its logical size: a laptop at 150 % gets a screen of two thirds its pixels, with text as large
+  as on its own desktop). Arrange them in System Settings → Displays: each one keeps its place.
+- All screens are the same Mac, with one pointer and one keyboard. One PC uses the Mac's mouse
+  and keyboard: the first one that connected. The others watch their own screens and say
+  "Watching: ‘…’ uses the mouse and keyboard on …". When that PC leaves, the next one gets them.
+- The screens share the Mac's video encoder: with more screens, each may stream fewer frames a
+  second (the Mac lists each screen's FPS). On an M2, two 1080p screens are as smooth as one.
+- When the Mac shows all the screens it can, a new PC says "… is showing all the screens it can"
+  and gets one as soon as one is free.
+- When a PC leaves (Esc), its screen goes and the windows on it come to the Mac's screen. When it
+  drops off (it sleeps, its Wi-Fi drops), its screen waits 30 seconds for it, windows and all.
+- **Shows this Mac's screen** (Paired PCs, per PC): that PC shows the Mac's own screen instead
+  of a screen of its own (choose which one with **This Mac's screen** at the top of the window).
+
+**One PC at a time** (as before):
 - While one PC shows the display, another one that connects waits and says "… is showing on
   ‘…’. Press Enter to move the display here." **Enter** moves it; the first PC then offers
   **Enter** to bring it back, and the Mac shows a notice with *Move back*.
 - When the PC that shows the display drops off (it sleeps, its Wi-Fi drops, the Mac sleeps), the
   Mac keeps the display for it for 30 seconds, so it comes back there. Enter on another PC takes
   it at once.
+
+Both ways:
 - **What each PC may do:** on the Mac, **Paired PCs (N) → Paired PCs…** lists every paired PC.
   For each you choose: the mouse and keyboard (off: view only), the clipboard, whether it
   connects on its own or you are asked (*Allow* / *Not now*), and whether you are asked before
   it takes the display. You can also rename it and see when it last connected. When a PC
   connects, the Mac says which one and what it may do.
-- A receiver older than this version cannot wait: it keeps reconnecting until the display is
-  free.
+- A receiver older than this version gets a screen too, at the **Size** chosen on the Mac. While
+  another PC has the mouse and keyboard it says "view only". One from before the D4 version
+  cannot wait: it keeps reconnecting until a screen is free.
 
 ## Removing a device
 
@@ -140,7 +160,7 @@ Events**. On the PC: `security.log` next to the .exe.
   choose another Mac. It never forgets a Mac by itself.
 - On the Mac, **Quality** chooses Battery Saver, Balanced or High. High streams 120 frames a
   second if the PC's screen runs at 120 Hz.
-- The virtual display is arranged like any monitor: System Settings → Displays.
+- The PCs' screens are arranged like any monitor: System Settings → Displays.
 
 ## For the smoothest picture
 
@@ -153,8 +173,8 @@ Events**. On the PC: `security.log` next to the .exe.
 - **The PC does not find the Mac:** both must be on the same network, and not a guest Wi-Fi. The
   Mac app must show "Listening". Windows' network must be set to *Private*.
 - **The PC connected to the wrong Mac:** press **F6** and choose the right one.
-- **No picture:** click **Start Capture** on the Mac. Screen Recording must be allowed (step 3
-  above), and the app reopened afterwards.
+- **No picture:** click **Start** on the Mac. Screen Recording must be allowed (step 3 above),
+  and the app reopened afterwards.
 - **The mouse does nothing on the Mac:** allow Accessibility (step 3 above).
 - **To report a problem**, send these two files:
   - the PC's `receiver.log`, in the folder with the .exe;

@@ -157,7 +157,9 @@ void ReceiverApp::handleListInput() {
                 // D4: the display shows on another PC; this user asks for it
                 if (receiver_->takeDisplay()) setNote("");
             } else if (input.kind == Kind::Key && input.key == VK_F3 && receiver_ && !controlAllowed_.load()) {
-                showNotice(ViewOnlyNotice(macName_), PipelineClock::NowUs());   // D6: F3 has nothing to switch on
+                // D6: F3 has nothing to switch on (S2: nor while another PC has the mouse and keyboard)
+                showNotice(watchingPc_.empty() ? ViewOnlyNotice(macName_) : WatchingNotice(watchingPc_, macName_),
+                           PipelineClock::NowUs());
             }
             continue;   // otherwise a session: those were for the Mac
         }
@@ -534,17 +536,36 @@ void ReceiverApp::updateGoodbye(int64_t nowUs) {
 void ReceiverApp::updateRights(int64_t nowUs) {
     if (!receiver_) return;
     const StreamReceiver::Rights rights = receiver_->rights();
-    const bool control = !rights.known || rights.control;     // a Mac from before D6 allows everything
+    // SCREENS.md S2: another PC uses the Mac's mouse and keyboard while this one
+    // shows its own screen: it watches, as a view-only PC does
+    const std::string watching = receiver_->controllingPc();
+    const bool control = (!rights.known || rights.control) && watching.empty();   // a Mac before D6 allows everything
     const bool clipboard = !rights.known || rights.clipboard;
-    if (control != controlAllowed_.load()) {
+    if (control != controlAllowed_.load() || watching != watchingPc_) {
+        const bool changed = control != controlAllowed_.load();
         controlAllowed_.store(control);
-        // View only: F3 has nothing to switch on, and nothing is captured
-        if (!control && input_) input_->setEnabled(false);
+        watchingPc_ = watching;
+        // View only, or watching: F3 has nothing to switch on, and nothing is captured
+        if (!control && input_) {
+            if (!watching.empty() && input_->isEnabled()) resumeInput_ = true;
+            input_->setEnabled(false);
+        }
         window_.SetInputCapture(control ? input_.get() : nullptr);
-        LOG_INFO("Input") << (control ? "The Mac takes this PC's mouse and keyboard again"
-                                      : "View only: the Mac does not take this PC's mouse and keyboard");
-        showNotice(control ? macName_ + " takes this PC's mouse and keyboard again (F3)." : ViewOnlyNotice(macName_),
-                   nowUs);
+        if (!watching.empty()) {
+            LOG_INFO("Input") << "Watching: '" << watching << "' uses the Mac's mouse and keyboard";
+            showNotice(WatchingNotice(watching, macName_), nowUs);
+        } else if (changed && control && resumeInput_ && input_) {
+            // S2: the PC that controlled the Mac left: this one has the mouse and keyboard now
+            resumeInput_ = false;
+            input_->setEnabled(true);
+            LOG_INFO("Input") << "This PC uses the Mac's mouse and keyboard now";
+            showNotice(ControlNotice(macName_), nowUs);
+        } else if (changed) {
+            LOG_INFO("Input") << (control ? "The Mac takes this PC's mouse and keyboard again"
+                                          : "View only: the Mac does not take this PC's mouse and keyboard");
+            showNotice(control ? macName_ + " takes this PC's mouse and keyboard again (F3)." : ViewOnlyNotice(macName_),
+                       nowUs);
+        }
     }
     if (clipboard != clipboardAllowed_.load()) {
         clipboardAllowed_.store(clipboard);
@@ -617,6 +638,8 @@ std::string ReceiverApp::endSession() {
     codeSent_ = false;
     elsewhereSerial_ = 0;   // the next receiver counts from the start (D4)
     controlAllowed_.store(true);   // D6: the next Mac says for itself
+    watchingPc_.clear();           // S2: so does who controls it
+    resumeInput_ = false;
     clipboardAllowed_.store(true);
     elsewhereSinceUs_ = 0;
     macName_.clear();
@@ -695,6 +718,7 @@ void ReceiverApp::connectTo(const FoundMac& mac, const std::string& label) {
               options_.maxFps > 0 ? (" (asking the Mac for at most " + std::to_string(options_.maxFps) +
                                      " FPS: --max-fps)").c_str() : "");
     receiver_->setReceiverCaps(wantedCaps(), reportedRefreshHz());
+    reportScreenSize();   // SCREENS.md S2: the Mac makes this PC's screen at its size
     receiver_->enableRateFeedback(options_.adaptToDelay);
     if (options_.simulatedLinkKbps > 0) {
         LOGF_WARN("Net", "Simulating a %.0f kbps link with a %.0f ms queue (--simulate-link)",
@@ -1169,7 +1193,9 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         }
         if (phase != AppPhase::WaitingForApproval) codeSent_ = false;   // approved, or the connection dropped
         // D6: the picture appears on a view-only PC: say so once
-        if (phase == AppPhase::Streaming && !controlAllowed_.load()) showNotice(ViewOnlyNotice(macName_), nowUs);
+        if (phase == AppPhase::Streaming && !controlAllowed_.load()) {
+            showNotice(watchingPc_.empty() ? ViewOnlyNotice(macName_) : WatchingNotice(watchingPc_, macName_), nowUs);
+        }
         lastPhase_ = phase;
         phaseSinceUs_ = nowUs;
         lastStatusUs_ = 0;
@@ -1242,6 +1268,7 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
                      : where.where == StreamReceiver::DisplayWhere::Asking  ? ElsewhereWhy::Asking
                      : where.where == StreamReceiver::DisplayWhere::Kept    ? ElsewhereWhy::Kept
                      : where.where == StreamReceiver::DisplayWhere::Reconnecting ? ElsewhereWhy::Reconnecting   // D8
+                     : where.where == StreamReceiver::DisplayWhere::Full    ? ElsewhereWhy::Full           // S2
                                                                             : ElsewhereWhy::InUse;
         in.otherPc = where.otherPc;
         in.pcName = settings_.pcName.empty() ? DefaultReceiverName() : settings_.pcName;
@@ -1294,9 +1321,19 @@ void ReceiverApp::updateDisplayPath() {
             screenHz_ = hz;
             lastOverlayUs_ = 0;   // the overlay names it
         }
+        reportScreenSize();   // S2: another monitor, another size
     }
     // Real pixels (per-monitor DPI): the status card and overlay scale themselves
-    if (renderer_->SetUiScale(static_cast<float>(window_.GetDpi()) / 96.0f)) forceRender_ = true;
+    if (renderer_->SetUiScale(static_cast<float>(window_.GetDpi()) / 96.0f)) {
+        forceRender_ = true;
+        reportScreenSize();   // S2: another scale
+    }
+}
+
+void ReceiverApp::reportScreenSize() {
+    if (!receiver_) return;
+    const ScreenSize size = ScreenSizeForWindow(window_.GetHandle());
+    receiver_->setScreenSize(size.pixelsWide, size.pixelsHigh, size.scalePercent);
 }
 
 void ReceiverApp::updatePointer() {

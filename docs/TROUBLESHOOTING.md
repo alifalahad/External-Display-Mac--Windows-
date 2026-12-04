@@ -346,11 +346,22 @@ and port).
 [ARCHITECTURE.md](ARCHITECTURE.md#virtual-display). Look for `[Display]` errors in
 `sender.log`. Capturing a physical display still works.
 
-**After *Remove*, windows are gone, or the pointer disappears off the right edge.** *Remove*
-does not really remove the virtual display yet: it stays, invisible, until the app quits
-([SCREENS.md](../SCREENS.md) S1, to be fixed in S2). Quit the app: macOS then removes the display.
-Windows that were on it go to a desktop Space that may not be showing; find them with Mission
-Control. Creating the display again with the same size brings its windows back.
+**Windows are gone after a PC left, or the pointer disappears off an edge.** Since
+[SCREENS.md](../SCREENS.md) S2 a PC's screen goes when the PC leaves, and its windows are moved to
+the Mac's main screen first — with Accessibility allowed. Without it macOS puts them on a desktop
+Space that may not be showing: find them with Mission Control. (Before S2, *Remove* left the
+virtual display behind, invisible, until the app quit.)
+
+**A PC says "… is showing all the screens it can".** The Mac shows four screens, or the screens
+already need all the encoder can carry (large screens). The PC gets one as soon as one is free;
+or set another PC to **Shows this Mac's screen** (Paired PCs), or choose **One PC at a time**.
+
+**A PC says "Watching: ‘…’ uses the mouse and keyboard".** One PC at a time uses the Mac's mouse
+and keyboard: the one that connected first. When it leaves, the next one gets them.
+
+**A PC's screen has the wrong size.** The PC says its screen's size when it connects and when its
+window moves to another monitor. A receiver older than S2 says none: its screen gets the **Size**
+chosen on the Mac.
 
 **Battery drains fast.**
 - Use the **Battery Saver** preset (30 FPS, ≤ 12 Mbps).

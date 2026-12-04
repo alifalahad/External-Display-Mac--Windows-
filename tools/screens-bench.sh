@@ -30,7 +30,7 @@ RESULTS="$BUILD/results"
 # The app's files the bench compiles (BenchLog.swift stands in for App/Log.swift)
 APP_FILES=(Encoder/VideoEncoder.swift Encoder/EncoderConfig.swift Encoder/FrameRate.swift
            Encoder/QualityPreset.swift Performance/HostClock.swift Performance/RollingWindow.swift
-           Performance/ProcessMetrics.swift)
+           Performance/ProcessMetrics.swift Display/VirtualDisplayManager.swift Display/ScreenPlan.swift)
 
 FORCE=0
 ARGS=()

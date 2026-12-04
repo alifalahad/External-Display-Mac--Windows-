@@ -200,6 +200,7 @@ struct TestPc {
     std::mutex m;
     std::vector<int64_t> frameUs;     // when each frame completed
     std::vector<int64_t> startUs;     // when each START_STREAM came
+    uint32_t width = 0, height = 0;   // the last START_STREAM's size (SCREENS.md S2)
     size_t keyframesAsked = 0;
 
     TestPc(const std::string& pcName, const std::string& dir, uint16_t udpPort) : name(pcName), pm(dir) {
@@ -212,9 +213,11 @@ struct TestPc {
             std::lock_guard<std::mutex> lock(m);
             frameUs.push_back(t.completeUs);
         });
-        rx.setStreamInfoCallback([this](uint32_t, uint32_t, uint32_t) {
+        rx.setStreamInfoCallback([this](uint32_t w, uint32_t h, uint32_t) {
             std::lock_guard<std::mutex> lock(m);
             startUs.push_back(PipelineClock::NowUs());
+            width = w;
+            height = h;
         });
     }
     /// As the app does: a keyframe for every new stream
@@ -261,6 +264,14 @@ struct TestPc {
         std::lock_guard<std::mutex> lock(m);
         for (int64_t t : startUs) if (t >= us) return t;
         return 0;
+    }
+    bool sized(uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lock(m);
+        return width == w && height == h;
+    }
+    std::string sizeText() {
+        std::lock_guard<std::mutex> lock(m);
+        return std::to_string(width) + "x" + std::to_string(height);
     }
     bool told(StreamReceiver::DisplayWhere where, const std::string& other) {
         const StreamReceiver::DisplayElsewhere now = rx.displayElsewhere();
@@ -2227,6 +2238,187 @@ int RunAttacks(const std::string& host, uint16_t port, const std::string& codeFi
     return failures ? 1 : 0;
 }
 
+// ── A screen for each PC (SCREENS.md S2) ───────────────────────────────────
+
+void Move(TestPc& pc, int count) {
+    for (int i = 0; i < count; i++) {
+        exdp::InputEventPayload event{};
+        event.eventType = static_cast<uint8_t>(exdp::InputEventType::MouseMove);
+        event.x = event.y = 0.5f;
+        pc.rx.sendInputEvent(event);
+    }
+}
+
+/// S2 (run-loopback.sh, s2-screens, a Mac with up to 4 screens): three PCs,
+/// each a screen of its own at its size; only A's input counts; C, a PC
+/// before S2 behind a bad link, disturbs nobody; A drops and comes back to its
+/// kept screen, the mouse and keyboard go to B; A leaves for good
+int RunScreens(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    a.rx.setScreenSize(1280, 720, 100);
+    b.rx.setScreenSize(1920, 1200, 125);   // its logical size: 1536 × 960
+    c.rx.setOwnScreen(false);              // as a PC before S2: no feature bit, no size
+    c.rx.simulateLoss(20, 1);              // and a bad link: a fifth of its packets lost
+    std::vector<TestPc*> all = { &a, &b, &c };
+
+    Step("pairing three PCs");
+    a.rx.connect(host, port);   // a fresh Mac: pairing is open until the first PC pairs
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, { &a, &b }), "PC B pairs");
+    expect(OpenPairing(openFile), "pairing opened for C");
+    c.rx.connect(host, port);
+    expect(PairWithCode(c, codeFile, all), "PC C pairs");
+
+    Step("three screens");
+    expect(WaitFor(all, 15000, [&] { return a.frames() > 60 && b.frames() > 60 && c.frames() > 10; }),
+           "all three PCs show their screens (frames " + std::to_string(a.frames()) + " / " + std::to_string(b.frames()) +
+           " / " + std::to_string(c.frames()) + ")");
+    expect(a.sized(1280, 720), "PC A's screen has its size, 1280x720 (got " + a.sizeText() + ")");
+    expect(b.sized(1536, 960), "PC B's screen has its logical size, 1536x960 (got " + b.sizeText() + ")");
+    expect(c.sized(1280, 720), "PC C (no size said) gets the Mac's size, 1280x720 (got " + c.sizeText() + ")");
+    expect(WaitFor(all, 3000, [&] { return a.rx.controllingPc().empty() && b.rx.controllingPc() == "PC A"; }),
+           "A has the mouse and keyboard; B is told it watches 'PC A' (B hears '" + b.rx.controllingPc() + "')");
+    expect(WaitFor(all, 3000, [&] { const auto r = c.rx.rights(); return r.known && !r.control; }),
+           "C, before S2, hears 'view only' while A controls the Mac");
+    std::printf("[Client] three screens: A %s, B %s, C %s; B watches '%s'\n", a.sizeText().c_str(), b.sizeText().c_str(),
+                c.sizeText().c_str(), b.rx.controllingPc().c_str());
+
+    Step("input");
+    Move(a, 5);
+    Move(b, 7);
+    Move(c, 3);
+    Pause(all, 1000);
+    auto report = mac.report(all);
+    expect(report["inputBy"] == "PC A:5", "only A's input reaches the Mac (inputBy '" + report["inputBy"] + "')");
+    expect(Count(report, "inputDropped") == 10, "B's 7 and C's 3 are dropped and counted (" + report["inputDropped"] + ")");
+
+    Step("C's bad link");
+    int64_t from = PipelineClock::NowUs();
+    Pause(all, 4000);
+    int64_t to = PipelineClock::NowUs();
+    const int64_t gapA = a.longestGapUs(from, to), gapB = b.longestGapUs(from, to);
+    std::printf("[Client] 4 s with C losing a fifth of its packets: longest gap A %.0f ms, B %.0f ms; C got %zu frames\n",
+                Ms(gapA), Ms(gapB), c.framesBetween(from, to));
+    expect(gapA < 100'000 && gapB < 100'000, "C's bad link causes no gap over 100 ms for A or B");
+    expect(c.framesBetween(from, to) > 0, "C still gets frames");
+
+    Step("A drops");
+    from = PipelineClock::NowUs();
+    a.rx.disconnect(false);   // no goodbye: its PC slept, the network dropped
+    expect(WaitFor({ &b, &c }, 3000, [&] { return b.rx.controllingPc().empty(); }),
+           "B has the mouse and keyboard once A dropped");
+    Pause({ &b, &c }, 1000);
+    report = mac.report({ &b, &c });
+    expect(report["kept"] == "PC A", "A's screen is kept for it (kept '" + report["kept"] + "')");
+    expect(Contains(report["screens"], "PC A@1280x720"), "A's screen stays while it is kept (" + report["screens"] + ")");
+
+    Step("A is back");
+    const size_t framesBefore = a.frames();
+    a.rx.connect(host, port);
+    expect(WaitFor(all, 8000, [&] { return a.frames() > framesBefore + 30; }), "A shows its screen again, no code");
+    expect(WaitFor(all, 3000, [&] { return a.rx.controllingPc() == "PC B"; }),
+           "A watches now: 'PC B' has the mouse and keyboard (A hears '" + a.rx.controllingPc() + "')");
+    to = PipelineClock::NowUs();
+    expect(b.longestGapUs(from, to) < 100'000, "no gap over 100 ms for B while A dropped and came back ("
+           + std::to_string(int(Ms(b.longestGapUs(from, to)))) + " ms)");
+    report = mac.report(all);
+    expect(report["kept"].empty() && report["showing"] == "PC A;PC B;PC C",
+           "all three show again (showing '" + report["showing"] + "', kept '" + report["kept"] + "')");
+
+    Step("A leaves");
+    from = PipelineClock::NowUs();
+    a.rx.disconnect();   // goodbye: its user ended the session
+    Pause({ &b, &c }, 2000);
+    to = PipelineClock::NowUs();
+    report = mac.report({ &b, &c });
+    expect(report["showing"] == "PC B;PC C" && !Contains(report["screens"], "PC A"),
+           "A's screen is gone at once (showing '" + report["showing"] + "', screens '" + report["screens"] + "')");
+    expect(b.longestGapUs(from, to) < 100'000, "no gap over 100 ms for B when A left");
+    Move(b, 3);
+    Pause({ &b, &c }, 500);
+    report = mac.report({ &b, &c });
+    expect(report["inputBy"] == "PC A:5;PC B:3", "B's input reaches the Mac now (inputBy '" + report["inputBy"] + "')");
+
+    b.rx.disconnect();
+    c.rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+/// S2 (run-loopback.sh, s2-full, a Mac with up to 2 screens): A and B show;
+/// C waits ("full"), D before S2 waits ("in use by A, B") and its Enter does
+/// nothing; A leaves: the first one waiting, C, gets a screen
+int RunScreensFull(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    TestPc d("PC D", Env("EXDP_PC_D_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 4));
+    for (TestPc* pc : { &a, &b, &c }) pc->rx.setScreenSize(1280, 720, 100);
+    d.rx.setOwnScreen(false);   // as a PC before S2
+    std::vector<TestPc*> all = { &a, &b, &c, &d };
+
+    Step("pairing four PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, { &a, &b }), "PC B pairs");
+    expect(WaitFor(all, 10000, [&] { return a.frames() > 30 && b.frames() > 30; }), "A and B show their screens");
+    expect(OpenPairing(openFile), "pairing opened for C");
+    c.rx.connect(host, port);
+    expect(PairWithCode(c, codeFile, { &a, &b, &c }), "PC C pairs while the Mac is full");
+    expect(OpenPairing(openFile), "pairing opened for D");
+    d.rx.connect(host, port);
+    expect(PairWithCode(d, codeFile, all), "PC D (before S2) pairs while the Mac is full");
+
+    Step("full");
+    expect(WaitFor(all, 3000, [&] { return c.told(StreamReceiver::DisplayWhere::Full, "PC A, PC B"); }),
+           "C is told the Mac is full, its screens on 'PC A, PC B' ('" + c.rx.displayElsewhere().otherPc + "')");
+    expect(WaitFor(all, 3000, [&] { return d.told(StreamReceiver::DisplayWhere::InUse, "PC A, PC B"); }),
+           "D, before S2, is told 'in use by PC A, PC B' ('" + d.rx.displayElsewhere().otherPc + "')");
+    expect(!c.rx.takeDisplay(), "Enter does nothing on C: a screen comes by itself");
+    expect(d.rx.takeDisplay(), "D sends TAKE_DISPLAY (its user pressed Enter)");
+    const int64_t from = PipelineClock::NowUs();
+    Pause(all, 1500);
+    expect(c.frames() == 0 && d.frames() == 0, "neither C nor D shows anything while the Mac is full");
+    expect(d.told(StreamReceiver::DisplayWhere::InUse, "PC A, PC B"), "D still waits: Enter moves nobody's screen");
+    expect(a.longestGapUs(from, PipelineClock::NowUs()) < 100'000, "A is not interrupted by D's Enter");
+
+    Step("A leaves: C gets a screen");
+    a.rx.disconnect();
+    expect(WaitFor({ &b, &c, &d }, 6000, [&] { return c.frames() > 30; }), "C shows a screen of its own once A left");
+    expect(WaitFor({ &b, &c, &d }, 3000, [&] { return c.rx.controllingPc() == "PC B" && b.rx.controllingPc().empty(); }),
+           "B has the mouse and keyboard, C watches 'PC B' ('" + c.rx.controllingPc() + "')");
+    expect(WaitFor({ &b, &c, &d }, 3000, [&] { return d.told(StreamReceiver::DisplayWhere::InUse, "PC B, PC C"); }),
+           "D still waits: in use by 'PC B, PC C' ('" + d.rx.displayElsewhere().otherPc + "')");
+    expect(d.frames() == 0, "D shows nothing");
+    auto report = mac.report({ &b, &c, &d });
+    expect(report["showing"] == "PC B;PC C", "the Mac shows B's and C's screens ('" + report["showing"] + "')");
+    std::printf("[Client] full: C waited and got A's place; D, before S2, waits; showing %s\n", report["showing"].c_str());
+
+    b.rx.disconnect();
+    c.rx.disconnect();
+    d.rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 int RunSteady(const std::string& host, uint16_t port, int seconds) {
     int failures = 0;
     auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
@@ -2289,6 +2481,8 @@ int main(int argc, char** argv) {
     if (mode == "d8-ports") return RunPorts(host, port, codeFile);         // DEVICES.md D8
     if (mode == "d8-two-by-two") return RunTwoByTwo(host, port, codeFile);
     if (mode == "d9-attacks") return RunAttacks(host, port, codeFile);   // DEVICES.md D9
+    if (mode == "s2-screens") return RunScreens(host, port, codeFile);   // SCREENS.md S2
+    if (mode == "s2-full") return RunScreensFull(host, port, codeFile);
 
     PairingManager pm(Env("EXDP_PC_DIR"));   // "": next to the .exe
     pm.initialize();

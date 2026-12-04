@@ -100,6 +100,8 @@ struct PairedPCsView: View {
                     .help("Off: the Mac asks you each time this PC connects")
                 Toggle("Ask before it takes the display", isOn: permission(device, \.askBeforeTakingDisplay))
                     .help("When another PC shows the display and this one asks for it")
+                Toggle("Shows this Mac's screen", isOn: permission(device, \.showsMacScreen))
+                    .help("On: this PC shows the Mac's own screen (mirror). Off: a screen of its own (extend).")
             }
             .toggleStyle(.checkbox)
             .font(.caption)

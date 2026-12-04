@@ -400,6 +400,22 @@ static void TestDisplayStateMessage() {
     CHECK(exdp::DISPLAY_IN_USE == 1 && exdp::DISPLAY_FREE == 3);
 }
 
+/// SCREENS.md S2: the Mac's bytes (ScreenPlanTests.swift checks the same)
+static void TestOwnScreenStates() {
+    std::printf("DISPLAY_STATE 7 and 8: a screen of its own, the Mac full (S2)\n");
+    CHECK(exdp::DISPLAY_OWN_SCREEN == 7 && exdp::DISPLAY_FULL == 8);
+    const uint8_t watching[8] = { 7, 0, 0, 0, 0x50, 0x43, 0x20, 0x41 };   // "PC A" uses the mouse and keyboard
+    std::vector<uint8_t> wire(watching, watching + 8);
+    wire.resize(68, 0);
+    exdp::DisplayStatePayload p;
+    std::memcpy(&p, wire.data(), sizeof(p));
+    CHECK(p.state == exdp::DISPLAY_OWN_SCREEN && std::string(p.otherName) == "PC A");
+    wire.assign(68, 0);
+    wire[0] = 7;   // no name: this PC's own mouse and keyboard
+    std::memcpy(&p, wire.data(), sizeof(p));
+    CHECK(p.state == exdp::DISPLAY_OWN_SCREEN && std::string(p.otherName).empty());
+}
+
 /// DEVICES.md D6: the Mac's bytes (DeviceRightsTests.swift checks the same)
 static void TestDeviceRightsMessages() {
     std::printf("PERMISSIONS, ACCESS, FORGOTTEN: the Mac's bytes (D6)\n");
@@ -423,6 +439,7 @@ static void TestDeviceRightsMessages() {
 int main() {
     TestDisplayStateMessage();
     TestDeviceRightsMessages();
+    TestOwnScreenStates();
     TestReferenceVectors();
     TestAssembly();
     TestRepair();

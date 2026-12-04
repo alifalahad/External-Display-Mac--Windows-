@@ -254,6 +254,10 @@ PC goes away, the virtual display stays, and windows on it are out of sight.
 **Done when.** With both apps set to start automatically, opening the PC makes it a display
 within a few seconds, with no clicks. Closing it brings the windows back to the Mac.
 
+**Since [SCREENS.md](SCREENS.md) S2:** the PC says its screen's size (RECEIVER_CAPS) and the Mac
+makes a screen to match; screens come and go with the PCs, and the windows of a screen that goes
+come back to the Mac. What remains here: start at login, and sharing on without a click.
+
 ### R10 — Windows: tray icon, settings window, start with Windows
 
 **Prompt:** `Start R10`

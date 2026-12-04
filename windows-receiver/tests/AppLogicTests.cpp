@@ -597,6 +597,26 @@ static void TestDeviceRightsTexts() {
     CHECK(ViewOnlyNotice("Studio") == "View only: Studio does not take this PC's mouse and keyboard.");
 }
 
+static void TestOwnScreenTexts() {
+    std::printf("Status card (SCREENS.md S2): the Mac shows all the screens it can; watching\n");
+    StatusInputs in;
+    in.macName = "Studio";
+    in.phase = AppPhase::DisplayElsewhere;
+    in.elsewhere = ElsewhereWhy::Full;
+    in.otherPc = "PC A, PC B";
+    in.pcName = "PC C";
+    StatusStrings s = BuildStatus(in);
+    CHECK(s.title == "Studio is showing all the screens it can");
+    CHECK(Contains(s.body, "‘PC A, PC B’") && Contains(s.body, "gets one as soon as one is free"));
+    CHECK(!Contains(s.footer, "Enter") && Contains(s.footer, "F6 choose a Mac"));   // no key to press: it comes by itself
+    in.otherPc.clear();
+    s = BuildStatus(in);
+    CHECK(s.body == "This PC gets one as soon as one is free.");
+    CHECK(WatchingNotice("PC A", "Studio") == "Watching: ‘PC A’ uses the mouse and keyboard on Studio.");
+    CHECK(WatchingNotice("PC A", "") == "Watching: ‘PC A’ uses the mouse and keyboard on the Mac.");
+    CHECK(ControlNotice("Studio") == "This PC uses the mouse and keyboard on Studio now.");
+}
+
 static void TestTypedAddresses() {
     std::printf("Typed addresses, this PC's networks, remembered addresses (DEVICES.md D7)\n");
     TypedAddress t;
@@ -931,6 +951,7 @@ int main() {
     TestDeviceRightsTexts();
     TestSeveralMacs();
     TestSameNamesAndKeptTexts();
+    TestOwnScreenTexts();
     TestTypedAddresses();
     TestSearchHelp();
     TestWiden();

@@ -5,8 +5,9 @@
 ```
 MAC (Swift)                                             WINDOWS (C++)
 ───────────────────────────────────────────────         ───────────────────────────────────────────────
-VirtualDisplayManager   CGVirtualDisplay (2nd monitor)
-ScreenCaptureEngine     ScreenCaptureKit, NV12 IOSurface, 60 or 120 FPS
+ScreenCaptureEngine     a ScreenStream for each PC that shows a screen (SCREENS.md S2):
+ScreenStream            VirtualDisplayManager (CGVirtualDisplay, one per PC) or the Mac's own
+                        display; ScreenCaptureKit, NV12 IOSurface, 30–120 FPS
         │ CVPixelBuffer (stays on the GPU)
 VideoEncoder            VideoToolbox H.264, low-latency RC
         │ AVCC → Annex B (H264Converter) + timing prefix
@@ -31,10 +32,10 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 
 | Folder | Responsibility |
 |---|---|
-| `Capture/` | `ScreenCaptureEngine`: capture, encoder wiring, preview, quality presets, recovery, diagnostics tick |
-| `Display/` | `VirtualDisplayManager`: creates and removes the virtual monitor |
+| `Capture/` | `ScreenCaptureEngine`: sharing on and off, a `ScreenStream` for each PC that gets a screen (SCREENS.md S2), the frame rates the shared encoder allows, preview, quality presets, diagnostics tick. `ScreenStream`: one screen's display, capture, encoder, bitrate governor, keyframes, pointer monitor and input mapping, and its recovery |
+| `Display/` | `VirtualDisplayManager`: creates and removes one virtual monitor (since S2 one per PC, each with its identity); `ScreenPlan` (S2): a PC's screen size, its identity, and the frame rate when screens share the encoder; `WindowRescuer` (S2): the windows of a screen that goes, moved to the Mac's main screen |
 | `Encoder/` | `VideoEncoder` (VideoToolbox), `H264Converter`, `FrameRate` and `EncoderLoad` (60 or 120 FPS, and whether the encoder keeps up), `DelayRateController` and `BitrateGovernor` (bitrate from the PC's delay reports), `AdaptiveQuality` (loss/RTT tiers), `QualityPreset`, `EncoderConfig` |
-| `Network/` | `Protocol` (wire format, handshake extensions, names; `MessageRules`: what may cross before the proof, D9), `LocalAddresses` (what a PC can type: D7), `ListeningPort` (the TCP port: the next free one when another program holds the usual one, and which program: D8), `StreamSender` (listener and Bonjour TXT record; one handshake, session and heartbeat per connection; the PC that shows the display, moving it, and keeping it for a PC that lost its connection: D8; "not this Mac" to a PC looking for another; encryption, video packets), `ConnectionPolicy` (who may take the Mac's time, and what a proven PC gets: D4, D8; at most 1,024 addresses remembered: D9), `FrameParity` (parity packets, pacing) |
+| `Network/` | `Protocol` (wire format, handshake extensions, names; `MessageRules`: what may cross before the proof, D9), `LocalAddresses` (what a PC can type: D7), `ListeningPort` (the TCP port: the next free one when another program holds the usual one, and which program: D8), `StreamSender` (listener and Bonjour TXT record; one handshake, session and heartbeat per connection; the PC that shows the display, moving it, and keeping it for a PC that lost its connection: D8; "not this Mac" to a PC looking for another; S2: the PCs that show a screen, each with its own video channel, the one that controls the Mac, the ones that wait; encryption, video packets), `ConnectionPolicy` (who may take the Mac's time, and what a proven PC gets: D4, D8; at most 1,024 addresses remembered: D9), `FrameParity` (parity packets, pacing) |
 | `Security/` | `SecureChannel` (key agreement, AES-GCM), `PairingManager` (pairings, approval, what each PC may do: `DevicePermissions`, D6), `PairingWindow` (when an unknown PC may pair, and the queue of new PCs: D5), `MacIdentity` (this Mac's ID and chosen name) |
 | `Input/`, `Clipboard/` | Injecting Windows input with CGEvent; pasteboard sync |
 | `Performance/` | Clock, rolling statistics, process CPU and memory |
@@ -59,7 +60,7 @@ matters more than a complete history.
 
 | Where | Thread / queue | Work | Bound / drop rule |
 |---|---|---|---|
-| Mac | ScreenCaptureKit sample queue | frame arrives, submit to VideoToolbox | SCK `queueDepth` 3 |
+| Mac | ScreenCaptureKit sample queue (one per screen, S2) | frame arrives, submit to that screen's VideoToolbox session | SCK `queueDepth` 3 |
 | Mac | VideoToolbox callback | AVCC → Annex B | encoder's own (real-time mode) |
 | Mac | `networkQueue` (serial) | packetize, encrypt, send; control messages; every connection's handshake; once a second: pings and the deadlines of unproven connections (D4) | sends immediately, no app queue; at most 8 unproven connections |
 | Mac | main | SwiftUI, 1 Hz diagnostics, clipboard poll | — |
@@ -156,6 +157,21 @@ the Mac's. That is how the overlay and the benchmark measure each stage
 macOS has no public API to create a display. `CGVirtualDisplay`, a private CoreGraphics class,
 is reached at runtime with `NSClassFromString`. The display appears
 in System Settings → Displays and can be arranged like any monitor.
+
+What SCREENS.md S1 measured, and `VirtualDisplayManager` follows since S2:
+- The display goes only when its object is freed; there is no method to remove it. The objects
+  are made with balanced references inside an autorelease pool (the private classes hand out
+  autoreleased references). Before S2 one reference too many kept every display until the app
+  quit.
+- macOS refuses two displays with the same vendor, product and serial number, and keeps a
+  display's place by them. Each PC's screen has a serial number from the PC's device ID
+  (`ScreenPlan.serial`), so it comes back where it was.
+- macOS adds and removes displays in a transaction that waits for every app's main thread: the
+  app never blocks it while a display comes or goes (`whenActive` calls back instead).
+- A new display starts at its highest refresh rate; it is switched to the one asked for once
+  macOS lists it.
+- Windows on a display that goes end up on a Space that is not showing: `WindowRescuer` moves them
+  to the Mac's main screen first (Accessibility).
 
 Risk: a macOS update can change or remove the class. `VirtualDisplayManager` checks for every
 class and selector before using it, and reports a clear error instead of crashing. Capturing a

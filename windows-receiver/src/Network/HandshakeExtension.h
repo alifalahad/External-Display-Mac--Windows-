@@ -52,6 +52,10 @@ constexpr uint32_t FEATURE_GOODBYE = 1u << 3;
 /// HELLO: this PC reads DISPLAY_STATE 6, "kept for a PC that lost its
 /// connection" (D8), and sends DISCONNECT when its user ends the session
 constexpr uint32_t FEATURE_KEPT_DISPLAY = 1u << 4;
+/// HELLO: this PC shows a screen of its own on a Mac that makes one for each
+/// PC: it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7
+/// and 8 (SCREENS.md S2)
+constexpr uint32_t FEATURE_OWN_SCREEN = 1u << 5;
 
 constexpr size_t MAC_ID_SIZE = 16;
 constexpr size_t MAX_NAME_BYTES = 63;      // as HELLO's 64-byte name field

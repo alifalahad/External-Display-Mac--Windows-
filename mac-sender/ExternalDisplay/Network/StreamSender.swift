@@ -17,6 +17,14 @@
 // are taken. ConnectionPolicy decides who may wait and who is turned away;
 // a connection that has not proven who it is never touches the active one.
 //
+// A screen for each PC (SCREENS.md S2): with maxScreens above 1, every PC
+// that is allowed gets a screen of its own while there is room, each with its
+// own video channel (UDP, sequence numbers, parity, pacing). The engine makes
+// the screens (onScreenShow / onScreenPause / onScreenRemove) and feeds each
+// one's video (sendVideoFrame(deviceId:…)). The first PC that shows a screen
+// controls the Mac: only its input and clipboard are taken. With maxScreens 1
+// everything is as in D4: one PC shows the display, the others wait.
+//
 // Uses Apple's Network.framework (NWConnection/NWListener).
 // =============================================================================
 
@@ -81,6 +89,7 @@ fileprivate struct KeptDisplay {
     let deviceId: String
     let name: String
     let until: Double
+    var size = (width: 1920, height: 1080)   // its screen, still counted (SCREENS.md S2)
 }
 
 /// The display moved from one PC to another (D4): the Mac shows a short notice
@@ -121,6 +130,15 @@ struct DeviceQuestion: Equatable {
     let name: String
     let address: String
     let kind: Kind
+}
+
+/// A PC that gets a screen (SCREENS.md S2), as the engine needs it
+struct ScreenRequest: Equatable {
+    let deviceId: String
+    let name: String                      // as this Mac shows it
+    let caps: ReceiverCapsPayload?        // nil: it said nothing (an app before step 1)
+    let showsMacScreen: Bool              // D6 setting: this Mac's own screen instead of its own
+    let ownScreenAware: Bool              // HELLO feature bit 5: it says its size, reads DISPLAY_STATE 7 and 8
 }
 
 /// A PC connected, or removed its pairing (D6): a line, and a notification
@@ -169,6 +187,11 @@ fileprivate final class Peer {
     var managesRights = false          // HELLO feature: reads PERMISSIONS, ACCESS, FORGOTTEN
     var goodbye = false                // HELLO feature: only asks to be forgotten
     var keptDisplayAware = false       // HELLO feature: reads DISPLAY_STATE 6, sends DISCONNECT (D8)
+    var ownScreenAware = false         // HELLO feature: says its size, reads DISPLAY_STATE 7 and 8 (SCREENS.md S2)
+    // SCREENS.md S2, while it shows a screen
+    var channel: VideoChannel?         // its video: UDP, sequence numbers, parity, pacing
+    var screenAnnounced = false        // the engine was asked for its screen
+    var screenWaited = false           // its size was waited for once (RECEIVER_CAPS)
 
     var authenticated: Bool { session != nil }
     /// A new pairing whose code is shown on the Mac: the user takes time
@@ -186,6 +209,46 @@ fileprivate final class Peer {
         }
         openedAt = now
         lastHeard = now
+    }
+}
+
+/// One PC's video (SCREENS.md S2: one per PC that shows a screen; networkQueue)
+fileprivate final class VideoChannel {
+    let udp: NWConnection
+    let startTime: Double
+    var packetSequence: UInt32 = 0     // UDP video packets — gaps = loss
+    var frameSequence: UInt32 = 0
+    var width: UInt32, height: UInt32, fps: UInt32, bitrate: UInt32
+    var sendParity = false             // asked for in RECEIVER_CAPS (step 5)
+    var pacePackets = false
+    let pacer = PacketPacer()
+
+    init(udp: NWConnection, width: Int, height: Int, fps: Int, bitrate: Int, startTime: Double) {
+        self.udp = udp
+        self.width = UInt32(width)
+        self.height = UInt32(height)
+        self.fps = UInt32(fps)
+        self.bitrate = UInt32(bitrate)
+        self.startTime = startTime
+    }
+
+    func apply(_ caps: ReceiverCapsPayload) {
+        sendParity = caps.flags & ReceiverCapsPayload.parity != 0
+        pacePackets = caps.flags & ReceiverCapsPayload.pacing != 0
+    }
+
+    func nextPacketSequence() -> UInt32 {
+        packetSequence &+= 1
+        return packetSequence
+    }
+
+    var startPayload: StartStreamPayload {
+        var payload = StartStreamPayload()
+        payload.width = width
+        payload.height = height
+        payload.fps = fps
+        payload.bitrate = bitrate
+        return payload
     }
 }
 
@@ -208,6 +271,8 @@ final class StreamSender: ObservableObject {
     @Published private(set) var question: DeviceQuestion?
     /// The last PC that connected, or removed its pairing (D6)
     @Published private(set) var deviceNotice: DeviceNotice?
+    /// The PC whose mouse and keyboard reach the Mac (SCREENS.md S2: the first that shows a screen)
+    @Published private(set) var controllerDeviceId: String?
 
     /// Counters are updated per packet on the network queue and read by the UI
     /// through statsSnapshot() — never published per packet (that was ~3,600
@@ -220,7 +285,6 @@ final class StreamSender: ObservableObject {
     // ── Network objects (networkQueue) ──────────────────────────────────────
 
     private var tcpListener: NWListener?
-    private var udpConnection: NWConnection?       // to the active PC while streaming
 
     private let networkQueue = DispatchQueue(
         label: "com.externaldisplay.network",
@@ -231,8 +295,23 @@ final class StreamSender: ObservableObject {
 
     private var peers: [Int: Peer] = [:]
     private var nextPeerId = 1
-    private var activeId: Int?                     // the PC that shows the display
-    private var active: Peer? { activeId.flatMap { peers[$0] } }
+    /// The PCs that show a screen, in the order they got one (SCREENS.md S2;
+    /// at most one with maxScreens 1, as in D4). The first one controls the Mac.
+    private var showing: [Int] = []
+    /// The PC that shows the display, one PC at a time (D4); with a screen for
+    /// each PC, the first one: it controls the Mac
+    private var active: Peer? { showing.first.flatMap { peers[$0] } }
+    private var controller: Peer? { active }
+    /// SCREENS.md S2: 1 = one PC at a time (D4), more = a screen for each PC
+    private var maxScreens = 1
+    private var multiScreen: Bool { maxScreens > 1 }
+    /// The size of a PC's screen when it says none, and of this Mac's own screen
+    /// (for a PC that shows it): what the encoder must carry (ScreenPlan.fits)
+    private var fallbackSize = (width: 1920, height: 1080)
+    private var macScreenSize = (width: 1920, height: 1080)
+    /// Every channel's pacer and send rate, by device ID, for the statistics (countersLock)
+    private var pacers: [String: PacketPacer] = [:]
+    private var channelRates: [String: RateMeter] = [:]
     private var pairingPeerId: Int?                // the one new PC pairing: from its HELLO (its request shows after KEY_REVEAL)
     private var pairingWindow = PairingWindow()    // D5: unknown PCs pair only while it is open
     private var pairingQueue = PairingQueue()      // D5: and one at a time, in order of arrival
@@ -258,9 +337,6 @@ final class StreamSender: ObservableObject {
     private let heartbeatInterval: TimeInterval = 5.0   // Send Ping every 5s
     private let heartbeatTimeout: TimeInterval = 15.0    // Dead if nothing heard in 15s
 
-    /// Called when the receiver needs a keyframe (stream start, packet loss,
-    /// decoder reset). Invoked on the network queue.
-    var onKeyframeRequest: (() -> Void)?
 
     /// Largest control payload accepted (clipboard text is the biggest, ≤ 1 MB).
     /// Anything larger means a corrupted or hostile stream.
@@ -268,33 +344,28 @@ final class StreamSender: ObservableObject {
     /// Before authentication only the handshake: a few hundred bytes (D4)
     private let maxHandshakePayload = 4096
 
-    // ── Stream state (the active PC's; networkQueue) ────────────────────────
+    // ── What the engine is told, and does (SCREENS.md S2; network queue) ────
 
-    private var udpPacketSequence: UInt32 = 0       // UDP video packets — gaps = loss
-    private var frameSequenceNumber: UInt32 = 0
-    private var streamStartTime: Double = 0
+    /// Make (or resume) this PC's screen, then call startStreaming(deviceId:…)
+    var onScreenShow: ((ScreenRequest) -> Void)?
+    /// A PC that shows a screen said what it can do (RECEIVER_CAPS: pointer,
+    /// refresh rate, size)
+    var onScreenCaps: ((String, ReceiverCapsPayload) -> Void)?
+    /// Its PC lost its connection: its screen is kept for it for a while (D8)
+    var onScreenPause: ((String) -> Void)?
+    /// The PC no longer shows its screen: remove it
+    var onScreenRemove: ((String) -> Void)?
 
-    // Stream config (set before startStreaming)
-    var streamWidth: UInt32 = 0
-    var streamHeight: UInt32 = 0
-    var streamFPS: UInt32 = 60
-    var streamBitrate: UInt32 = 15_000_000
-
-    /// Called when a quality report is received from the Windows receiver
-    var onQualityReport: ((QualityReportPayload) -> Void)?
-
-    /// Called when an input event is received from the Windows receiver
-    var onInputEvent: ((InputEventPayload) -> Void)?
-
-    /// Called when clipboard data is received from the Windows receiver
+    /// A PC that shows a screen needs a keyframe (stream start, packet loss, decoder reset)
+    var onKeyframeRequest: ((String) -> Void)?
+    /// Its quality report (every 2 s)
+    var onQualityReport: ((String, QualityReportPayload) -> Void)?
+    /// Its queuing delay and received rate, every 100 ms (step 6)
+    var onRateFeedback: ((String, RateFeedbackPayload) -> Void)?
+    /// Input from the PC that controls the Mac, and the screen it shows
+    var onInputEvent: ((String, InputEventPayload) -> Void)?
+    /// Clipboard text from the PC that controls the Mac
     var onClipboardData: ((Data) -> Void)?
-
-    /// Called when the active receiver announces what it can do
-    /// (RECEIVER_CAPS: flags and its screen's refresh rate). Network queue.
-    var onReceiverCaps: ((ReceiverCapsPayload) -> Void)?
-
-    /// Queuing delay and received rate, every 100 ms (step 6). Network queue.
-    var onRateFeedback: ((RateFeedbackPayload) -> Void)?
 
     /// Pairing manager for secure authentication
     var pairingManager: PairingManager?
@@ -305,12 +376,6 @@ final class StreamSender: ObservableObject {
     // ── This Mac as PCs see it (DEVICES.md D2; networkQueue) ────────────────
     private var macId: Data? = nil
     private var macName = DeviceName.sanitized(Host.current().localizedName ?? "Mac")
-
-    // ── Loss repair and pacing (docs/SMOOTHNESS.md, step 5; networkQueue) ──
-    /// Asked for by the active receiver in RECEIVER_CAPS
-    private var sendParity = false
-    private var pacePackets = false
-    private let pacer = PacketPacer()
 
     // ── Lifecycle ───────────────────────────────────────────────────────────
 
@@ -331,9 +396,11 @@ final class StreamSender: ObservableObject {
 
     /// Start listening for incoming connections
     func startListening() {
-        guard case .idle = state else { return }
+        // On the network queue: the published state may still say the last
+        // session's (main thread), right after a shutdown
         networkQueue.async { [weak self] in
-            self?.createListener()
+            guard let self, self.tcpListener == nil else { return }
+            self.createListener()
         }
     }
 
@@ -450,11 +517,9 @@ final class StreamSender: ObservableObject {
     }
 
     private func stopOnNetworkQueue() {
-        setKept(nil)
-        stopStreamingOnNetworkQueue()
-        for peer in Array(peers.values) { closeQuietly(peer) }
-        activeId = nil
-        frameSequenceNumber = 0
+        setKept([:])
+        for peer in Array(peers.values) { closeQuietly(peer) }   // its video too
+        showing = []
         publishState(tcpListener != nil ? .listening(boundPort) : .idle)
         resetCounters()
     }
@@ -466,20 +531,18 @@ final class StreamSender: ObservableObject {
 
     private func shutdownOnNetworkQueue() {
         listenerWanted = false
-        setKept(nil)
-        stopStreamingOnNetworkQueue()
-        for peer in Array(peers.values) { closeQuietly(peer) }
-        activeId = nil
+        setKept([:])
+        for peer in Array(peers.values) { closeQuietly(peer) }   // its video too
+        showing = []
         tcpListener?.cancel()
         tcpListener = nil
         housekeepingTimer?.cancel()
         housekeepingTimer = nil
-        frameSequenceNumber = 0
         publishState(.idle)
         resetCounters()
     }
 
-    /// The app's state follows the active PC; with none, a handshake in progress.
+    /// The app's state follows the PCs that show a screen; with none, a handshake in progress.
     /// Network queue: published in order, and only when it changes.
     private func publishState(_ newState: SenderState) {
         guard newState != publishedState else { return }
@@ -492,12 +555,20 @@ final class StreamSender: ObservableObject {
     private var publishedState: SenderState = .idle
 
     private func publishIdleState() {
-        guard activeId == nil else { return }
+        guard showing.isEmpty else { return publishShowingState() }
         if let pairing = peers.values.first(where: { $0.sawHello && !$0.authenticated }) {
             publishState(.pairing(label(pairing)))
         } else {
             publishState(tcpListener != nil ? .listening(boundPort) : .idle)
         }
+    }
+
+    /// The PCs that show a screen (streaming once video flows to one of them)
+    private func publishShowingState() {
+        let shown = showing.compactMap { peers[$0] }
+        guard !shown.isEmpty else { return publishIdleState() }
+        let names = shown.map { label($0) }.joined(separator: ", ")
+        publishState(shown.contains { $0.channel != nil } ? .streaming(names) : .connected(names))
     }
 
     // ── Connections (D4) ────────────────────────────────────────────────────
@@ -544,8 +615,10 @@ final class StreamSender: ObservableObject {
     /// the PC that showed it (D8).
     private func close(_ peer: Peer, _ reason: String, failure: Bool = false, deliberate: Bool = false) {
         guard peers[peer.id] === peer else { return }
-        let wasActive = activeId == peer.id
-        closeQuietly(peer)
+        let wasShowing = showing.contains(peer.id)
+        let wasController = controller === peer
+        let size = screenSize(of: peer)
+        closeQuietly(peer)   // its video stops; it no longer shows
         if failure { noteFailure(peer) }
         if peer.authenticated || (peer.sawHello && !peer.rejected) {
             Log.info(.net, "Connection #\(peer.id) ('\(label(peer))') closed: \(reason)")
@@ -555,71 +628,93 @@ final class StreamSender: ObservableObject {
         } else {
             Log.debug(.net, "Connection #\(peer.id) from \(peer.address) closed: \(reason)")
         }
-        guard wasActive else {
+        guard wasShowing else {
             publishIdleState()
             return
         }
-        // The PC that showed the display is gone
-        stopStreamingOnNetworkQueue(sendStop: false)
-        activeId = nil
-        frameSequenceNumber = 0
+        // A PC that showed a screen is gone
         if !deliberate && peer.authenticated {
             // D8: it lost its connection (its PC slept, the network dropped): kept
             // for it, so that it shows again even when another PC is back first
-            keep(for: peer)
+            keep(for: peer, size: size)
+            onScreenPause?(peer.deviceId)
         } else {
-            setKept(nil)
-            tellDisplayFree()   // the others may take it
+            if !multiScreen { setKept([:]) }
+            onScreenRemove?(peer.deviceId)
+            if multiScreen { admitWaiting() } else { tellDisplayFree() }   // the others may take it
         }
+        if wasController { tellControl() }   // S2: the next PC has the mouse and keyboard
         Log.info(.net, "Client disconnected — waiting for reconnection...")
         publishIdleState()
     }
 
     // ── Kept for a PC that lost its connection (DEVICES.md D8) ──────────────
 
-    private var kept: KeptDisplay?
+    /// Screens kept for PCs that lost their connection, by device ID (D8; one
+    /// PC at a time: at most one)
+    private var kept: [String: KeptDisplay] = [:]
 
-    /// The device the display is kept for now, if any
-    private var keptFor: String? {
-        guard let kept, CACurrentMediaTime() < kept.until else { return nil }
-        return kept.deviceId
+    /// The devices whose screen is kept now, oldest first
+    private var keptDevices: [String] {
+        let now = CACurrentMediaTime()
+        return kept.values.filter { now < $0.until }.sorted { $0.until < $1.until }.map(\.deviceId)
     }
 
-    private func setKept(_ value: KeptDisplay?) {
+    private func setKept(_ value: [String: KeptDisplay]) {
         kept = value
-        let name = value?.name
+        publishKept()
+    }
+
+    private func publishKept() {
+        let names = kept.values.sorted { $0.until < $1.until }.map(\.name)
+        let text = names.isEmpty ? nil : names.joined(separator: ", ")
         DispatchQueue.main.async { [weak self] in
-            if self?.displayKeptFor != name { self?.displayKeptFor = name }
+            if self?.displayKeptFor != text { self?.displayKeptFor = text }
         }
     }
 
     /// How long (ConnectionPolicy.keepForSeconds; the loopback test shortens it)
     var keepForSeconds = ConnectionPolicy.keepForSeconds
 
-    private func keep(for peer: Peer) {
+    private func keep(for peer: Peer, size: (width: Int, height: Int)) {
         let name = label(peer)
-        setKept(KeptDisplay(deviceId: peer.deviceId, name: name, until: CACurrentMediaTime() + keepForSeconds))
-        Log.info(.net, "'\(name)' lost its connection: the display is kept for it for \(Int(keepForSeconds)) s")
+        if !multiScreen { kept = [:] }
+        kept[peer.deviceId] = KeptDisplay(deviceId: peer.deviceId, name: name,
+                                          until: CACurrentMediaTime() + keepForSeconds, size: size)
+        publishKept()
+        Log.info(.net, "'\(name)' lost its connection: " + (multiScreen ? "its screen" : "the display")
+                 + " is kept for it for \(Int(keepForSeconds)) s")
         SecurityLog.record("Display kept for ‘\(name)’ for \(Int(keepForSeconds)) s (it lost its connection)")
-        for other in peers.values where other.authenticated && other.allowed && other.canWait {
-            sendKept(to: other)
+        if multiScreen {
+            tellWaiting()
+        } else {
+            for other in peers.values where other.authenticated && other.allowed && other.canWait {
+                sendKept(to: other)
+            }
         }
     }
 
     /// A PC that waits: who the display is kept for (one before D8 hears "in use by")
     private func sendKept(to peer: Peer) {
-        guard let kept else { return }
+        guard let kept = kept.values.first else { return }
         let state: DisplayStatePayload.State = peer.keptDisplayAware ? .reconnecting : .inUse
         send(peer, .displayState, DisplayStatePayload(state: state, otherName: kept.name).serialize())
     }
 
-    /// Housekeeping: the PC did not come back in time; the display is free
+    /// Housekeeping: a PC did not come back in time; its screen is free
     private func expireKept(now: Double) {
-        guard let kept, now >= kept.until else { return }
-        setKept(nil)
-        guard activeId == nil else { return }
-        Log.info(.net, "'\(kept.name)' did not come back in time: the display is free")
-        tellDisplayFree()
+        let expired = kept.values.filter { now >= $0.until }
+        guard !expired.isEmpty else { return }
+        for gone in expired { kept[gone.deviceId] = nil }
+        publishKept()
+        for gone in expired {
+            if multiScreen || showing.isEmpty {
+                Log.info(.net, "'\(gone.name)' did not come back in time: "
+                         + (multiScreen ? "its screen goes" : "the display is free"))
+            }
+            onScreenRemove?(gone.deviceId)
+        }
+        if multiScreen { admitWaiting() } else if showing.isEmpty { tellDisplayFree() }
     }
 
     /// The loopback test (DEVICES.md D8): the Mac "sleeps" — every connection
@@ -664,9 +759,9 @@ final class StreamSender: ObservableObject {
         if peer.allowed { allowedLately[peer.deviceId] = CACurrentMediaTime() }
         if peer.askedSince != nil || peer.askedForDisplaySince != nil { publishQuestion() }
         if peer.authenticated { publishConnected() }
-        if activeId == peer.id {
-            stopStreamingOnNetworkQueue(sendStop: false)
-            activeId = nil
+        if let index = showing.firstIndex(of: peer.id) {
+            stopVideo(peer, sendStop: false)
+            showing.remove(at: index)
         }
     }
 
@@ -819,8 +914,10 @@ final class StreamSender: ObservableObject {
             return
         }
 
-        // D4: only the PC that shows the display controls the Mac and steers the stream
-        let isActive = activeId == peer.id
+        // Every PC that shows a screen steers its own stream; only the one that
+        // controls the Mac (D4: the one that shows the display; S2: the first) reaches it
+        let shows = showing.contains(peer.id)
+        let controls = shows && controller === peer
         switch msgType {
         case .hello:
             handleHello(payload, from: peer)
@@ -829,23 +926,20 @@ final class StreamSender: ObservableObject {
         case .pong:
             break   // lastHeard is updated for every message
         case .keyframeReq:
-            if isActive { onKeyframeRequest?() }
+            if shows { onKeyframeRequest?(peer.deviceId) }
         case .qualityReport:
-            if isActive { handleQualityReport(payload) }
+            if shows { handleQualityReport(payload, from: peer) }
         case .rateFeedback:
-            if isActive, let feedback = RateFeedbackPayload.deserialize(from: payload) { onRateFeedback?(feedback) }
+            if shows, let feedback = RateFeedbackPayload.deserialize(from: payload) { onRateFeedback?(peer.deviceId, feedback) }
         case .inputEvent:
-            // D6: only from the PC that shows the display, allowed, with mouse and keyboard
-            if isActive && peer.allowed && peer.rights.control { handleInputEvent(payload) } else { dropped(.input, from: peer) }
+            // D6: only from the PC that controls the Mac, allowed, with mouse and keyboard
+            if controls && peer.allowed && peer.rights.control { handleInputEvent(payload, from: peer) } else { dropped(.input, from: peer) }
         case .clipboardData:
-            if isActive && peer.allowed && peer.rights.clipboard { handleClipboardData(payload) } else { dropped(.clipboard, from: peer) }
+            if controls && peer.allowed && peer.rights.clipboard { handleClipboardData(payload) } else { dropped(.clipboard, from: peer) }
         case .receiverCaps:
-            if let caps = ReceiverCapsPayload.deserialize(from: payload) {
-                peer.caps = caps
-                if isActive { applyCaps(caps) }
-            }
+            if let caps = ReceiverCapsPayload.deserialize(from: payload) { receivedCaps(caps, from: peer) }
         case .takeDisplay:
-            if !isActive && peer.allowed { takeDisplay(for: peer) }
+            if !shows && peer.allowed { takeDisplay(for: peer) }
         case .keyReveal:
             handleKeyReveal(payload, from: peer)
         case .pairConfirm:
@@ -857,33 +951,42 @@ final class StreamSender: ObservableObject {
         }
     }
 
-    private func applyCaps(_ caps: ReceiverCapsPayload) {
-        sendParity = caps.flags & ReceiverCapsPayload.parity != 0
-        pacePackets = caps.flags & ReceiverCapsPayload.pacing != 0
+    /// RECEIVER_CAPS: kept for its screen. A PC that shows one gets its video as
+    /// it asked (parity, pacing), and the engine follows (pointer, refresh rate, size).
+    private func receivedCaps(_ caps: ReceiverCapsPayload, from peer: Peer) {
+        peer.caps = caps
+        let parity = caps.flags & ReceiverCapsPayload.parity != 0
+        let pacing = caps.flags & ReceiverCapsPayload.pacing != 0
         Log.info(.net, "Receiver capabilities: 0x\(String(caps.flags, radix: 16)) — parity "
-                 + (sendParity ? "on" : "off") + ", pacing " + (pacePackets ? "on" : "off")
-                 + ", screen \(caps.refreshHz) Hz")
-        onReceiverCaps?(caps)
+                 + (parity ? "on" : "off") + ", pacing " + (pacing ? "on" : "off")
+                 + ", screen \(caps.refreshHz) Hz"
+                 + (caps.pixelsWide > 0 ? ", \(caps.pixelsWide)×\(caps.pixelsHigh) px at \(caps.scalePercent) %" : "")
+                 + " ('\(label(peer))')")
+        guard showing.contains(peer.id) else { return }
+        peer.channel?.apply(caps)
+        if peer.screenAnnounced { onScreenCaps?(peer.deviceId, caps) } else { announceScreen(peer) }
     }
 
-    private func handleInputEvent(_ payload: Data) {
+    private func handleInputEvent(_ payload: Data, from peer: Peer) {
         guard let event = InputEventPayload.deserialize(from: payload) else {
             return  // Silent fail — input events are high frequency
         }
-        onInputEvent?(event)
+        onInputEvent?(peer.deviceId, event)
     }
 
-    private func handleQualityReport(_ payload: Data) {
+    private func handleQualityReport(_ payload: Data, from peer: Peer) {
         guard let report = QualityReportPayload.deserialize(from: payload) else {
             Log.error(.net, "Invalid QualityReport payload")
             return
         }
-        countersLock.lock()
-        counters.receiverRttMs = report.rttMs > 0 ? Double(report.rttMs) : nil
-        counters.receiverLatencyMs = report.latencyUs > 0 ? Double(report.latencyUs) / 1000 : nil
-        counters.receiverLossPercent = Double(report.packetLossPercent) / 100
-        countersLock.unlock()
-        onQualityReport?(report)
+        if controller === peer {   // the window's numbers: the PC that controls the Mac
+            countersLock.lock()
+            counters.receiverRttMs = report.rttMs > 0 ? Double(report.rttMs) : nil
+            counters.receiverLatencyMs = report.latencyUs > 0 ? Double(report.latencyUs) / 1000 : nil
+            counters.receiverLossPercent = Double(report.packetLossPercent) / 100
+            countersLock.unlock()
+        }
+        onQualityReport?(peer.deviceId, report)
     }
 
     private func handleClipboardData(_ payload: Data) {
@@ -923,6 +1026,7 @@ final class StreamSender: ObservableObject {
             peer.managesRights = ext.features & HandshakeExtension.featureDeviceRights != 0   // D6
             peer.goodbye = ext.features & HandshakeExtension.featureGoodbye != 0
             peer.keptDisplayAware = ext.features & HandshakeExtension.featureKeptDisplay != 0   // D8
+            peer.ownScreenAware = ext.features & HandshakeExtension.featureOwnScreen != 0   // SCREENS.md S2
             wantedMac = ext.wantedMac
             receiverApp = ext.appVersion.isEmpty ? "unknown" : ext.appVersion
         }
@@ -963,9 +1067,9 @@ final class StreamSender: ObservableObject {
                 return
             }
             // A PC before D4 could not wait once paired: no pairing for it while
-            // another PC shows the display (it retries quietly)
-            if let showing = active, !peer.canWait {
-                Log.info(.pairing, "'\(label(peer))' must wait: the display is shown on '\(label(showing))' (busy)")
+            // no screen is free (another PC shows the display; it retries quietly)
+            if !peer.canWait && !roomForANewScreen() {
+                Log.info(.pairing, "'\(label(peer))' must wait: the display is shown on '\(occupantNames())' (busy)")
                 reject(peer, .busy)
                 return
             }
@@ -1003,7 +1107,7 @@ final class StreamSender: ObservableObject {
         Log.info(.pairing, "HELLO from '\(label(peer))' at \(peer.address) (UDP port \(hello.udpPort), app \(receiverApp)) — "
                  + (mode == .paired ? "paired receiver, authenticating" : "new receiver, pairing"))
 
-        if activeId == nil { publishState(.pairing(label(peer))) }   // never over a PC that shows the display
+        if showing.isEmpty { publishState(.pairing(label(peer))) }   // never over a PC that shows the display
     }
 
     private func handleKeyReveal(_ payload: Data, from peer: Peer) {
@@ -1099,11 +1203,9 @@ final class StreamSender: ObservableObject {
         let rights = pairingManager?.permissions(for: peer.deviceId) ?? DevicePermissions()
         let mustAsk = !peer.goodbye && !newlyPaired && !rights.connectsOnItsOwn && !allowedRecently(peer.deviceId, now: now)
         if !mustAsk && !peer.goodbye {
-            let decision = ConnectionPolicy.afterProof(newcomerDevice: peer.deviceId, newcomerCanWait: peer.canWait,
-                                                       activeDevice: active?.deviceId, keptFor: keptFor)
-            if decision == .busy {
+            if screenDecision(for: peer) == .busy {
                 // A PC before D4 cannot wait: turned away in a way it understands, it retries quietly
-                Log.info(.net, "'\(label(peer))' must wait: the display is shown on '\(active.map { label($0) } ?? "?")' (busy)")
+                Log.info(.net, "'\(label(peer))' must wait: the display is shown on '\(occupantNames())' (busy)")
                 reject(peer, .busy)
                 return false
             }
@@ -1160,23 +1262,25 @@ final class StreamSender: ObservableObject {
         peer.allowed = true
         peer.askedSince = nil
         if peer.managesRights { send(peer, .permissions, PermissionsPayload(peer.rights).serialize()) }
-        let decision = ConnectionPolicy.afterProof(newcomerDevice: peer.deviceId, newcomerCanWait: peer.canWait,
-                                                   activeDevice: active?.deviceId, keptFor: keptFor)
-        switch decision {
+        switch screenDecision(for: peer) {
         case .show:
             activate(peer)
         case .replaceActive:
             // The same PC again (a network drop): the new connection takes over at once
-            if let old = active {
+            if let old = showing.compactMap({ peers[$0] }).first(where: { $0.deviceId == peer.deviceId && $0 !== peer }) {
                 Log.info(.net, "'\(label(peer))' connected again: connection #\(peer.id) replaces #\(old.id)")
-                closeQuietly(old)
+                activate(peer, replacing: old)
+            } else {
+                activate(peer)
             }
-            activate(peer)
         case .standby:
-            if let showing = active {
+            if multiScreen {
+                tellWaiting(peer)
+                Log.info(.net, "'\(label(peer))' waits: this Mac shows all the screens it can (\(occupantNames()))")
+            } else if let showing = active {
                 send(peer, .displayState, DisplayStatePayload(state: .inUse, otherName: label(showing)).serialize())
                 Log.info(.net, "'\(label(peer))' waits: the display is shown on '\(label(showing))'")
-            } else if let kept {
+            } else if let kept = kept.values.first {
                 sendKept(to: peer)   // D8
                 Log.info(.net, "'\(label(peer))' waits: the display is kept for '\(kept.name)' (it lost its connection)")
             }
@@ -1195,43 +1299,188 @@ final class StreamSender: ObservableObject {
         publishConnected()
     }
 
-    /// This PC shows the display now: the engine starts streaming on .connected.
-    /// Every other PC that waits learns where it is (`movedFrom` was told already).
-    private func activate(_ peer: Peer, movedFrom: Peer? = nil) {
-        if let kept {
-            if kept.deviceId == peer.deviceId {
-                Log.info(.net, "'\(label(peer))' is back: it shows the display again")
-                SecurityLog.record("Display back on ‘\(label(peer))’ (it had lost its connection)")
-            }
-            setKept(nil)
+    /// This PC shows a screen now; the engine makes (or resumes) it once the PC
+    /// said its size (announceScreen). Every other PC learns what changed
+    /// (`movedFrom` was told already). `replacing`: its own older connection (a
+    /// network drop), whose place it takes.
+    private func activate(_ peer: Peer, movedFrom: Peer? = nil, replacing old: Peer? = nil) {
+        if kept[peer.deviceId] != nil {
+            Log.info(.net, "'\(label(peer))' is back: it shows " + (multiScreen ? "its screen" : "the display") + " again")
+            SecurityLog.record("Display back on ‘\(label(peer))’ (it had lost its connection)")
         }
-        activeId = peer.id
-        frameSequenceNumber = 0
-        defer { publishConnected() }   // D6: who shows the display
-        for other in peers.values where other.authenticated && other.allowed && other.canWait && other.id != peer.id
-            && other.id != movedFrom?.id {   // D6: a PC still asked about hears nothing yet
-            send(other, .displayState, DisplayStatePayload(state: .inUse, otherName: label(peer)).serialize())
-        }
-        // Its own pointer mode, refresh rate, parity and pacing; nothing known
-        // yet until it says (RECEIVER_CAPS follows PAIR_ACCEPT)
-        if let caps = peer.caps {
-            applyCaps(caps)
+        if multiScreen {
+            kept[peer.deviceId] = nil
+            publishKept()
         } else {
-            sendParity = false
-            pacePackets = false
-            onReceiverCaps?(ReceiverCapsPayload())
+            setKept([:])   // D4: whoever shows the display now, it is not kept any more
         }
-        publishState(.connected(label(peer)))
+        var position = showing.count
+        if let old {
+            position = showing.firstIndex(of: old.id) ?? showing.count
+            closeQuietly(old)
+        }
+        showing.insert(peer.id, at: min(position, showing.count))
+        peer.screenAnnounced = false
+        defer { publishConnected() }   // D6: who shows the display
+        if multiScreen {
+            tellControl()   // who has the mouse and keyboard, to every PC that shows
+            tellWaiting()   // and to the PCs that wait, who shows now
+        } else {
+            for other in peers.values where other.authenticated && other.allowed && other.canWait && other.id != peer.id
+                && other.id != movedFrom?.id {   // D6: a PC still asked about hears nothing yet
+                send(other, .displayState, DisplayStatePayload(state: .inUse, otherName: label(peer)).serialize())
+            }
+        }
+        announceScreen(peer)
+        publishShowingState()
+    }
+
+    // ── A screen for each PC (SCREENS.md S2; network queue) ─────────────────
+
+    /// 1 = one PC at a time (D4), more = a screen for each PC. fallbackSize: a
+    /// PC that says no size gets it; macScreenSize: this Mac's own screen, for
+    /// a PC that shows it. Any thread. From more screens to fewer, the PCs that
+    /// got theirs last wait again.
+    func setScreens(max: Int, fallbackSize: (width: Int, height: Int), macScreenSize: (width: Int, height: Int)) {
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            let wasMulti = self.multiScreen
+            self.maxScreens = Swift.max(1, max)
+            self.fallbackSize = fallbackSize
+            self.macScreenSize = macScreenSize
+            while self.showing.count > self.maxScreens, let last = self.showing.last.flatMap({ self.peers[$0] }) {
+                Log.info(.net, "'\(self.label(last))' waits: this Mac shows fewer screens now")
+                self.stopVideo(last)
+                self.showing.removeLast()
+                self.onScreenRemove?(last.deviceId)
+                if self.multiScreen { self.tellWaiting(last) }
+                else if last.canWait, let first = self.active {
+                    self.send(last, .displayState, DisplayStatePayload(state: .inUse, otherName: self.label(first)).serialize())
+                }
+            }
+            if !self.multiScreen && self.kept.count > 1 {
+                self.setKept(self.kept.values.min(by: { $0.until < $1.until }).map { [$0.deviceId: $0] } ?? [:])
+            }
+            if self.multiScreen { self.admitWaiting() }
+            if wasMulti != self.multiScreen { self.tellControl() }
+            self.publishConnected()
+            self.publishShowingState()
+        }
+    }
+
+    /// Show, replace itself, wait or busy: with the screens there are, those
+    /// kept (D8), and what the encoder can still carry
+    private func screenDecision(for peer: Peer) -> ConnectionPolicy.AfterProof {
+        let devices = showing.compactMap { peers[$0]?.deviceId }
+        return ConnectionPolicy.afterProof(newcomerDevice: peer.deviceId, newcomerCanWait: peer.canWait,
+                                           showing: devices, kept: keptDevices, maxScreens: maxScreens,
+                                           fits: ScreenPlan.fits(screenSize(of: peer), besides: occupiedSizes()))
+    }
+
+    /// Could one more PC (size not said yet) get a screen now?
+    private func roomForANewScreen() -> Bool {
+        showing.count + keptDevices.count < maxScreens && ScreenPlan.fits(fallbackSize, besides: occupiedSizes())
+    }
+
+    /// The size its screen gets (ScreenPlan.size): this Mac's own screen's for a
+    /// PC that shows it
+    private func screenSize(of peer: Peer) -> (width: Int, height: Int) {
+        if peer.rights.showsMacScreen { return macScreenSize }
+        return ScreenPlan.size(pixelsWide: Int(peer.caps?.pixelsWide ?? 0), pixelsHigh: Int(peer.caps?.pixelsHigh ?? 0),
+                               scalePercent: Int(peer.caps?.scalePercent ?? 0), fallback: fallbackSize)
+    }
+
+    /// The screens shown and kept now
+    private func occupiedSizes() -> [(width: Int, height: Int)] {
+        showing.compactMap { peers[$0] }.map { screenSize(of: $0) } + kept.values.map(\.size)
+    }
+
+    /// The PCs that show a screen or have one kept: "PC A, PC B"
+    private func occupantNames() -> String {
+        (showing.compactMap { peers[$0] }.map { label($0) } + kept.values.sorted { $0.until < $1.until }.map(\.name))
+            .joined(separator: ", ")
+    }
+
+    /// Asks the engine for this PC's screen. Its size comes in RECEIVER_CAPS
+    /// right after PAIR_ACCEPT: a PC that has not said it yet gets a second (an
+    /// app before step 1 never says it).
+    private func announceScreen(_ peer: Peer) {
+        guard showing.contains(peer.id), !peer.screenAnnounced else { return }
+        if peer.caps == nil && !peer.screenWaited {
+            peer.screenWaited = true
+            networkQueue.asyncAfter(deadline: .now() + 1) { [weak self, weak peer] in
+                guard let self, let peer, self.peers[peer.id] === peer else { return }
+                self.announceScreen(peer)
+            }
+            return
+        }
+        peer.screenAnnounced = true
+        onScreenShow?(ScreenRequest(deviceId: peer.deviceId, name: label(peer), caps: peer.caps,
+                                    showsMacScreen: peer.rights.showsMacScreen, ownScreenAware: peer.ownScreenAware))
+    }
+
+    /// Who has the mouse and keyboard, to every PC that shows a screen:
+    /// DISPLAY_STATE 7 to a PC that reads it. A PC before S2 that reads
+    /// PERMISSIONS (D6) hears "view only" while another one controls.
+    private func tellControl() {
+        guard multiScreen else { return }
+        let controlling = controller
+        for peer in showing.compactMap({ peers[$0] }) where peer.authenticated {
+            if peer.ownScreenAware {
+                let other = controlling === peer ? "" : controlling.map { label($0) } ?? ""
+                send(peer, .displayState, DisplayStatePayload(state: .ownScreen, otherName: other).serialize())
+            } else if peer.managesRights && peer.allowed {
+                send(peer, .permissions, PermissionsPayload(effectiveRights(peer)).serialize())
+            }
+        }
+    }
+
+    /// The rights a PC is told: with a screen for each PC, a PC before S2 that
+    /// does not control the Mac hears "view only" (it has no other way to know)
+    private func effectiveRights(_ peer: Peer) -> DevicePermissions {
+        var rights = peer.rights
+        if multiScreen && !peer.ownScreenAware && showing.contains(peer.id) && controller !== peer { rights.control = false }
+        return rights
+    }
+
+    /// The PCs waiting for a screen (or only `peer`): the Mac is full, and who
+    /// has the screens (a PC before S2 that can wait hears "in use by")
+    private func tellWaiting(_ only: Peer? = nil) {
+        guard multiScreen else { return }
+        let names = occupantNames()
+        for peer in only.map({ [$0] }) ?? waitingPeers() {
+            if peer.ownScreenAware {
+                send(peer, .displayState, DisplayStatePayload(state: .full, otherName: names).serialize())
+            } else if peer.canWait {
+                send(peer, .displayState, DisplayStatePayload(state: .inUse, otherName: names).serialize())
+            }
+        }
+    }
+
+    /// Authenticated and allowed, without a screen: in order of arrival
+    private func waitingPeers() -> [Peer] {
+        peers.values.filter { $0.authenticated && $0.allowed && !$0.goodbye && !showing.contains($0.id) }
+            .sorted { $0.id < $1.id }
+    }
+
+    /// A screen came free: the PCs that wait get one, oldest first, while there is room
+    private func admitWaiting() {
+        guard multiScreen else { return }
+        for peer in waitingPeers() where screenDecision(for: peer) == .show {
+            Log.info(.net, "'\(label(peer))' gets a screen now")
+            activate(peer)
+        }
+        tellWaiting()
     }
 
     /// Moves the display to another authenticated PC (its user pressed Enter,
     /// or the Mac's "Move back"). The PC that had it keeps its connection.
     private func moveDisplay(to peer: Peer, askedOnTheMac: Bool) {
-        guard peers[peer.id] === peer, peer.authenticated, activeId != peer.id else { return }
+        guard peers[peer.id] === peer, peer.authenticated, !showing.contains(peer.id) else { return }
         let old = active
         if let old {
-            stopStreamingOnNetworkQueue()
-            activeId = nil
+            stopVideo(old)
+            showing.removeAll { $0 == old.id }
             if old.canWait {
                 send(old, .displayState, DisplayStatePayload(state: .movedTo, otherName: label(peer)).serialize())
             } else {
@@ -1445,7 +1694,8 @@ final class StreamSender: ObservableObject {
         case .clipboard: counters.clipboardDropped += 1
         }
         countersLock.unlock()
-        let why = !peer.allowed ? "not allowed yet" : activeId != peer.id ? "it does not show the display"
+        let why = !peer.allowed ? "not allowed yet" : !showing.contains(peer.id) ? "it does not show the display"
+            : controller !== peer ? "another PC has the mouse and keyboard"
             : kind == .input ? "view only" : "no clipboard"
         Log.every(10, key: "dropped-\(kind)-\(peer.id)", .info, .input,
                   "Dropped \(kind == .input ? "input" : "clipboard") from '\(label(peer))': \(why)")
@@ -1456,9 +1706,16 @@ final class StreamSender: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, let rights = self.pairingManager?.permissions(for: deviceId) else { return }
             for peer in self.peers.values where peer.deviceId == deviceId && peer.authenticated {
+                let screenChanged = peer.rights.showsMacScreen != rights.showsMacScreen
                 peer.rights = rights
                 if peer.managesRights && peer.allowed {
-                    self.send(peer, .permissions, PermissionsPayload(rights).serialize())
+                    self.send(peer, .permissions, PermissionsPayload(self.effectiveRights(peer)).serialize())
+                }
+                if screenChanged && self.showing.contains(peer.id) && peer.screenAnnounced {
+                    // Its own screen or this Mac's (SCREENS.md S2): the engine makes the other
+                    peer.screenAnnounced = false
+                    self.stopVideo(peer)
+                    self.announceScreen(peer)
                 }
             }
         }
@@ -1470,9 +1727,11 @@ final class StreamSender: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self else { return }
             for peer in Array(self.peers.values) where peer.deviceId == deviceId { self.forget(peer) }
-            if self.kept?.deviceId == deviceId {   // D8: it will not come back
-                self.setKept(nil)
-                if self.activeId == nil { self.tellDisplayFree() }
+            if self.kept[deviceId] != nil {   // D8: it will not come back
+                self.kept[deviceId] = nil
+                self.publishKept()
+                self.onScreenRemove?(deviceId)
+                if self.multiScreen { self.admitWaiting() } else if self.showing.isEmpty { self.tellDisplayFree() }
             }
             self.allowedLately[deviceId] = nil
             self.refusedLately[deviceId] = nil
@@ -1549,6 +1808,11 @@ final class StreamSender: ObservableObject {
 
     /// TAKE_DISPLAY from an allowed PC: at once, or the Mac's user is asked first
     private func takeDisplay(for peer: Peer) {
+        if multiScreen {
+            // S2: every PC gets a screen while there is room; when the Mac is full it waits
+            if screenDecision(for: peer) == .show { activate(peer) } else { tellWaiting(peer) }
+            return
+        }
         guard peer.rights.askBeforeTakingDisplay else {
             moveDisplay(to: peer, askedOnTheMac: false)
             return
@@ -1604,12 +1868,14 @@ final class StreamSender: ObservableObject {
         var connected: [String: ConnectedDevice] = [:]
         for peer in peers.values where peer.authenticated && !peer.goodbye && !peer.deviceId.isEmpty {
             var entry = connected[peer.deviceId] ?? ConnectedDevice()
-            entry.showsDisplay = entry.showsDisplay || peer.id == activeId
+            entry.showsDisplay = entry.showsDisplay || showing.contains(peer.id)
             entry.waitingForApproval = entry.waitingForApproval || peer.askedSince != nil
             connected[peer.deviceId] = entry
         }
+        let controlling = controller?.deviceId
         DispatchQueue.main.async { [weak self] in
             if self?.connectedDevices != connected { self?.connectedDevices = connected }
+            if self?.controllerDeviceId != controlling { self?.controllerDeviceId = controlling }
         }
     }
 
@@ -1661,101 +1927,96 @@ final class StreamSender: ObservableObject {
         }
     }
 
-    // ── Streaming Control (the active PC) ───────────────────────────────────
+    // ── Streaming (SCREENS.md S2: a video channel for each PC that shows a screen) ──
 
-    /// Begin streaming: open UDP channel and send START_STREAM.
-    /// Called from the main thread; connection state lives on networkQueue.
-    func startStreaming() {
+    /// The engine made (or resumed) this PC's screen: its video begins with
+    /// START_STREAM. Again for a channel that runs: the new parameters (a
+    /// capture restarted, maybe at another size); the receiver rebuilds its
+    /// decoder and asks for a keyframe. Any thread.
+    func startStreaming(deviceId: String, width: Int, height: Int, fps: Int, bitrate: Int) {
         networkQueue.async { [weak self] in
-            self?.startStreamingOnNetworkQueue()
+            self?.startVideo(deviceId: deviceId, width: width, height: height, fps: fps, bitrate: bitrate)
         }
     }
 
-    private func startStreamingOnNetworkQueue() {
-        guard let peer = active, let host = peer.host else {
-            Log.error(.net, "Cannot start streaming — not connected")
-            return
-        }
-        guard peer.authenticated else {
-            Log.error(.net, "Cannot start streaming — peer not authenticated")
-            return
-        }
-        guard udpConnection == nil else { return }  // already streaming
+    /// The PC with this device ID that shows a screen now
+    private func showingPeer(_ deviceId: String) -> Peer? {
+        showing.compactMap { peers[$0] }.first { $0.deviceId == deviceId }
+    }
 
-        // Open UDP connection to receiver
+    private func startVideo(deviceId: String, width: Int, height: Int, fps: Int, bitrate: Int) {
+        guard let peer = showingPeer(deviceId), let host = peer.host, peer.authenticated else {
+            Log.info(.net, "Not streaming: that PC no longer shows a screen")
+            return
+        }
+        if let channel = peer.channel {
+            channel.width = UInt32(width)
+            channel.height = UInt32(height)
+            channel.fps = UInt32(fps)
+            channel.bitrate = UInt32(bitrate)
+            send(peer, .startStream, channel.startPayload.serialize())
+            Log.info(.net, "Stream parameters re-sent to '\(label(peer))': \(width)×\(height)")
+            return
+        }
+        // Open the UDP channel to the receiver
         let udpParams = NWParameters.udp
         udpParams.allowLocalEndpointReuse = true
         let port = peer.udpPort
-        let udp = NWConnection(
-            host: host,
-            port: NWEndpoint.Port(rawValue: port)!,
-            using: udpParams
-        )
+        let udp = NWConnection(host: host, port: NWEndpoint.Port(rawValue: port)!, using: udpParams)
         udp.stateUpdateHandler = { state in
             if case .ready = state {
                 Log.info(.net, "UDP channel ready → \(host):\(port)")
             }
         }
         udp.start(queue: networkQueue)
-        udpConnection = udp
-
-        // Send START_STREAM control message
-        var startPayload = StartStreamPayload()
-        startPayload.width = streamWidth
-        startPayload.height = streamHeight
-        startPayload.fps = streamFPS
-        startPayload.bitrate = streamBitrate
-        send(peer, .startStream, startPayload.serialize())
-
-        streamStartTime = CACurrentMediaTime()
-        frameSequenceNumber = 0
-        udpPacketSequence = 0
-
-        publishState(.streaming(label(peer)))
-        Log.info(.net, "Streaming started: \(streamWidth)×\(streamHeight) @ \(streamFPS) FPS to '\(label(peer))'")
+        let channel = VideoChannel(udp: udp, width: width, height: height, fps: fps, bitrate: bitrate,
+                                   startTime: CACurrentMediaTime())
+        if let caps = peer.caps { channel.apply(caps) }
+        peer.channel = channel
+        countersLock.lock()
+        pacers[deviceId] = channel.pacer
+        countersLock.unlock()
+        send(peer, .startStream, channel.startPayload.serialize())
+        publishShowingState()
+        Log.info(.net, "Streaming started: \(width)×\(height) @ \(fps) FPS to '\(label(peer))'")
     }
 
-    /// Phase 15: capture restarted (possibly at a new resolution) — tell the
-    /// receiver so it rebuilds its decoder, then it requests a keyframe.
-    func restartStreamIfActive() {
-        networkQueue.async { [weak self] in
-            guard let self = self, let peer = self.active, peer.authenticated, self.udpConnection != nil else { return }
-            var startPayload = StartStreamPayload()
-            startPayload.width = self.streamWidth
-            startPayload.height = self.streamHeight
-            startPayload.fps = self.streamFPS
-            startPayload.bitrate = self.streamBitrate
-            self.send(peer, .startStream, startPayload.serialize())
-            Log.info(.net, "Stream parameters re-sent: \(self.streamWidth)×\(self.streamHeight)")
+    /// Video to this PC stops (it stays connected); STOP_STREAM unless it is gone
+    private func stopVideo(_ peer: Peer, sendStop: Bool = true) {
+        guard let channel = peer.channel else { return }
+        if sendStop && peer.authenticated && peers[peer.id] === peer { send(peer, .stopStream, Data()) }
+        channel.udp.cancel()
+        peer.channel = nil
+        countersLock.lock()
+        if pacers[peer.deviceId] === channel.pacer {
+            pacers[peer.deviceId] = nil
+            channelRates[peer.deviceId] = nil
         }
-    }
-
-    /// Stops the video to the active PC (it stays connected)
-    private func stopStreamingOnNetworkQueue(sendStop: Bool = true) {
-        guard let udp = udpConnection else { return }
-        if sendStop, let peer = active, peer.authenticated { send(peer, .stopStream, Data()) }
-        udp.cancel()
-        udpConnection = nil
+        countersLock.unlock()
     }
 
     // ── Send Video Frame ────────────────────────────────────────────────────
 
-    /// Send an H.264 Annex B frame over UDP (fragmented if needed).
-    /// `frameData` must start with FrameTimingPrefix.size reserved bytes
-    /// (H264Converter reservedPrefix) — they are filled in here.
+    /// Send an H.264 Annex B frame of this PC's screen over its UDP channel
+    /// (fragmented if needed). `frameData` must start with FrameTimingPrefix.size
+    /// reserved bytes (H264Converter reservedPrefix) — they are filled in here.
     /// Called on VideoToolbox's callback thread; the work runs on the network
-    /// queue, which owns the UDP connection and the sequence counters.
-    func sendVideoFrame(frameData: Data, isKeyframe: Bool, timing: FrameTiming) {
+    /// queue, which owns the channels and their sequence counters.
+    func sendVideoFrame(deviceId: String, frameData: Data, isKeyframe: Bool, timing: FrameTiming) {
         networkQueue.async { [weak self] in
-            self?.sendVideoFrameOnNetworkQueue(frameData, isKeyframe: isKeyframe, timing: timing)
+            guard let self, let peer = self.showingPeer(deviceId), let channel = peer.channel,
+                  let session = peer.session else { return }
+            self.sendVideoFrame(frameData, isKeyframe: isKeyframe, timing: timing, channel: channel, session: session,
+                                deviceId: deviceId)
         }
     }
 
-    private func sendVideoFrameOnNetworkQueue(_ frameData: Data, isKeyframe: Bool, timing: FrameTiming) {
-        guard let udp = udpConnection, let session = active?.session, frameData.count > FrameTimingPrefix.size else { return }
+    private func sendVideoFrame(_ frameData: Data, isKeyframe: Bool, timing: FrameTiming,
+                                channel: VideoChannel, session: SecureSession, deviceId: String) {
+        guard frameData.count > FrameTimingPrefix.size else { return }
 
-        let frameSeq = frameSequenceNumber
-        frameSequenceNumber &+= 1
+        let frameSeq = channel.frameSequence
+        channel.frameSequence &+= 1
 
         // ── Phase 16: per-frame timestamps for the receiver's latency breakdown
         var prefix = FrameTimingPrefix()
@@ -1770,7 +2031,7 @@ final class StreamSender: ObservableObject {
         frame.replaceSubrange(frame.startIndex..<frame.startIndex + FrameTimingPrefix.size,
                               with: prefix.serialize())
 
-        let timestamp = UInt64((CACurrentMediaTime() - streamStartTime) * 1_000_000)
+        let timestamp = UInt64((CACurrentMediaTime() - channel.startTime) * 1_000_000)
         var flags = MessageFlags.timing
         if isKeyframe { flags.insert(.keyframe) }
 
@@ -1779,10 +2040,10 @@ final class StreamSender: ObservableObject {
         var datagrams: [Data] = []
         var parityPackets = 0
 
-        if frame.count <= ProtocolConstants.maxFragmentPayload && !sendParity {
+        if frame.count <= ProtocolConstants.maxFragmentPayload && !channel.sendParity {
             // ── Single packet ───────────────────────────────────────────
             datagrams.append(encryptedPacket(type: .videoFrame, flags: flags, timestamp: timestamp,
-                                             payload: frame, session: session))
+                                             payload: frame, session: session, channel: channel))
         } else {
             // ── Fragmented (also one fragment of one: parity refers to fragments)
             let maxDataPerFragment = ProtocolConstants.maxFragmentPayload
@@ -1801,11 +2062,11 @@ final class StreamSender: ObservableObject {
                 payload.append(fragHeader.serialize())
                 payload.append(frame[offset..<end])
                 datagrams.append(encryptedPacket(type: .videoFragment, flags: flags, timestamp: timestamp,
-                                                 payload: payload, session: session))
+                                                 payload: payload, session: session, channel: channel))
             }
 
             // ── Parity after the data: rebuilds a lost fragment per group ──
-            if sendParity {
+            if channel.sendParity {
                 let groups = FrameParity.groupCount(fragments: fragmentCount)
                 for group in 0..<groups {
                     var header = ParityHeader()
@@ -1818,16 +2079,16 @@ final class StreamSender: ObservableObject {
                     payload.append(FrameParity.parity(of: frame, fragmentSize: maxDataPerFragment,
                                                       group: group, groups: groups))
                     datagrams.append(encryptedPacket(type: .videoParity, flags: flags, timestamp: timestamp,
-                                                     payload: payload, session: session))
+                                                     payload: payload, session: session, channel: channel))
                 }
                 parityPackets = groups
             }
         }
 
-        if pacePackets && datagrams.count > PacingPlan.burst {
-            pacer.send(datagrams, over: udp)
+        if channel.pacePackets && datagrams.count > PacingPlan.burst {
+            channel.pacer.send(datagrams, over: channel.udp)
         } else {
-            for packet in datagrams { udp.send(content: packet, completion: .contentProcessed { _ in }) }
+            for packet in datagrams { channel.udp.send(content: packet, completion: .contentProcessed { _ in }) }
         }
         let packets = datagrams.count
         let bytes = datagrams.reduce(0) { $0 + $1.count }
@@ -1839,7 +2100,9 @@ final class StreamSender: ObservableObject {
         counters.parityPacketsSent += UInt64(parityPackets)
         counters.bytesSent += UInt64(bytes)
         counters.framesSent += 1
-        sendRate.record(at: CACurrentMediaTime(), bytes: bytes)
+        let now = CACurrentMediaTime()
+        sendRate.record(at: now, bytes: bytes)
+        channelRates[deviceId, default: RateMeter()].record(at: now, bytes: bytes)
         sendLatencies.add(sendLatencyMs)
         countersLock.unlock()
     }
@@ -1847,11 +2110,11 @@ final class StreamSender: ObservableObject {
     /// header ‖ counter(8, big-endian) ‖ AES-GCM(payload) ‖ tag.
     /// Header and counter are authenticated as associated data.
     private func encryptedPacket(type: MessageType, flags: MessageFlags, timestamp: UInt64,
-                                 payload: Data, session: SecureSession) -> Data {
+                                 payload: Data, session: SecureSession, channel: VideoChannel) -> Data {
         var header = ProtocolHeader()
         header.type = type.rawValue
         header.flags = flags.union(.encrypted).rawValue
-        header.sequence = nextUDPSequence()
+        header.sequence = channel.nextPacketSequence()
         header.timestamp = timestamp
         header.payloadLength = UInt32(ProtocolConstants.udpCounterSize + payload.count + PacketCipher.tagSize)
 
@@ -1871,7 +2134,7 @@ final class StreamSender: ObservableObject {
         var snapshot = counters
         snapshot.sendMbps = sendRate.megabitsPerSecond(now: CACurrentMediaTime())
         snapshot.sendLatency = sendLatencies.summary()
-        snapshot.pacingSpreadUs = pacer.averageSpreadUs()
+        snapshot.pacingSpreadUs = pacers.values.map { $0.averageSpreadUs() }.max() ?? 0
         return snapshot
     }
 
@@ -1879,14 +2142,30 @@ final class StreamSender: ObservableObject {
         countersLock.lock()
         counters = NetworkStats()
         sendRate.reset()
+        channelRates = [:]
         sendLatencies.reset()
         countersLock.unlock()
     }
 
-    /// Phase 16: sender-side performance for the receiver's diagnostics overlay
-    func sendSenderStats(_ stats: SenderStatsPayload) {
+    /// What this PC's channel sent in the last second (headers and parity included),
+    /// for its screen's bitrate governor (step 6)
+    func sendMbps(deviceId: String) -> Double {
+        countersLock.lock()
+        defer { countersLock.unlock() }
+        return channelRates[deviceId]?.megabitsPerSecond(now: CACurrentMediaTime()) ?? 0
+    }
+
+    /// How long this PC's paced frames take to leave, for its SENDER_STATS (µs; 0: none paced)
+    func pacingSpreadUs(deviceId: String) -> Double {
+        countersLock.lock()
+        defer { countersLock.unlock() }
+        return pacers[deviceId]?.averageSpreadUs() ?? 0
+    }
+
+    /// Phase 16: sender-side performance for this PC's diagnostics overlay
+    func sendSenderStats(deviceId: String, _ stats: SenderStatsPayload) {
         networkQueue.async { [weak self] in
-            guard let self = self, let peer = self.active, peer.authenticated, self.udpConnection != nil else { return }
+            guard let self, let peer = self.showingPeer(deviceId), peer.authenticated, peer.channel != nil else { return }
             self.send(peer, .senderStats, stats.serialize())
         }
     }
@@ -1898,19 +2177,19 @@ final class StreamSender: ObservableObject {
 
     // ── Pointer (docs/SMOOTHNESS.md, step 1) ────────────────────────────────
 
-    /// Pointer image for a receiver that draws the pointer. Any thread.
-    func sendCursorShape(_ shape: CursorShapePayload) {
+    /// Pointer image for a PC that draws the pointer on its screen. Any thread.
+    func sendCursorShape(deviceId: String, _ shape: CursorShapePayload) {
         let payload = shape.serialize()
         networkQueue.async { [weak self] in
-            guard let self = self, let peer = self.active, peer.authenticated else { return }
+            guard let self, let peer = self.showingPeer(deviceId), peer.authenticated else { return }
             self.send(peer, .cursorShape, payload)
         }
     }
 
-    /// Pointer moved on the Mac. Any thread.
-    func sendCursorPosition(_ position: CursorPositionPayload) {
+    /// Pointer moved on the Mac, as seen on this PC's screen. Any thread.
+    func sendCursorPosition(deviceId: String, _ position: CursorPositionPayload) {
         networkQueue.async { [weak self] in
-            guard let self = self, let peer = self.active, peer.authenticated else { return }
+            guard let self, let peer = self.showingPeer(deviceId), peer.authenticated else { return }
             self.send(peer, .cursorPosition, position.serialize())
         }
     }
@@ -1968,19 +2247,13 @@ final class StreamSender: ObservableObject {
         send(peer, .pong, payload, sequence: sequence)
     }
 
-    /// Consecutive per-packet counter on the UDP channel (network queue only)
-    private func nextUDPSequence() -> UInt32 {
-        udpPacketSequence &+= 1
-        return udpPacketSequence
-    }
-
     // ── Clipboard ───────────────────────────────────────────────────────────
 
-    /// Send clipboard text data to the Windows receiver that shows the display
+    /// Send clipboard text to the PC that controls the Mac (S2; D4: the one that shows the display)
     func sendClipboardData(_ data: Data) {
         // Called from the main thread; connection state lives on networkQueue
         networkQueue.async { [weak self] in
-            guard let self = self, let peer = self.active, peer.authenticated, self.udpConnection != nil,
+            guard let self = self, let peer = self.controller, peer.authenticated, peer.channel != nil,
                   peer.rights.clipboard else { return }   // D6
             self.send(peer, .clipboardData, data)
         }

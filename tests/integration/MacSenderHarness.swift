@@ -39,6 +39,12 @@
 // D9, attacks: EXDP_FAILURE_PAUSE shortens the time an address that failed five
 // times waits; the report adds logBytes (sender.log so far) and security (the
 // security record, its lines joined by " ¦ ")
+// SCREENS.md S2, a screen for each PC: EXDP_MAX_SCREENS (unset: 1, one PC at
+// a time as before S2: one shared 1280×720 screen streams to whichever PC
+// shows the display). Above 1 every PC gets a screen of its own at the size it
+// says (ScreenPlan), with its own encoder and bitrate governor, as the app's
+// engine does. Commands: screens <n>; the report adds inputBy (input taken,
+// per PC), screens (each PC's screen: size and frame rate) and showing
 //
 //   harness <seconds> <code-file> <pairing-dir>
 // =============================================================================
@@ -62,7 +68,6 @@ let width = 1280, height = 720
 let rejectPairings = ProcessInfo.processInfo.environment["EXDP_REJECT"] == "1"
 let sender = StreamSender()
 sender.advertise = false
-let governor = BitrateGovernor(preset: .balanced)
 if ProcessInfo.processInfo.environment["EXDP_FORGET_PCS"] == "1" {
     try? FileManager.default.removeItem(at: pairingDir.appendingPathComponent("pairings-v2.json"))
     print("[Harness] forgot every PC")
@@ -121,7 +126,8 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {   // the list is publish
     print("[Harness] paired: \(pairedListText())")
 }
 var inputDelivered = 0, clipboardDelivered = 0                  // main queue
-sender.onInputEvent = { _ in DispatchQueue.main.async { inputDelivered += 1 } }
+var inputBy: [String: Int] = [:]                                // S2: by device ID (main queue)
+sender.onInputEvent = { device, _ in DispatchQueue.main.async { inputDelivered += 1; inputBy[device, default: 0] += 1 } }
 sender.onClipboardData = { _ in DispatchQueue.main.async { clipboardDelivered += 1 } }
 func deviceId(named name: String) -> String? {
     pairing.pairedDevices.first(where: { $0.name == name || $0.pcName == name })?.id
@@ -162,6 +168,10 @@ func runCommand(_ line: String) {
     case "movedisplay", "keepdisplay":
         guard let question = sender.question, question.kind != .connect else { return print("[Harness]   no question") }
         sender.answerDisplay(peerId: question.peerId, allow: verb == "movedisplay")
+    case "screens":   // S2: one PC at a time, or a screen for each
+        let count = Int(fields.first ?? "") ?? Int(parts.count > 1 ? parts[1] : "") ?? 1
+        maxScreens = count
+        sender.setScreens(max: count, fallbackSize: (width, height), macScreenSize: (width, height))
     case "sleep":   // D8
         let seconds = Double(fields.first ?? "") ?? Double(parts.count > 1 ? parts[1] : "") ?? 3
         sender.simulateSleep(seconds: seconds)
@@ -174,6 +184,8 @@ func runCommand(_ line: String) {
             + "labels=\(pairing.pairedDevices.map(\.label).sorted().joined(separator: ";"))\n"   // D8
             + "otherMacLookups=\(ns.otherMacLookups)\nrequests=\(requestsSeen)\nunknownAttempts=\(unknownAttempts)\n"
             + "kept=\(sender.displayKeptFor ?? "")\n"
+            + "inputBy=\(inputBy.map { "\(nameOf($0.key)):\($0.value)" }.sorted().joined(separator: ";"))\n"   // S2
+            + "screens=\(screensText())\nshowing=\(sender.connectedDevices.filter { $0.value.showsDisplay }.map { nameOf($0.key) }.sorted().joined(separator: ";"))\n"
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
@@ -236,7 +248,6 @@ sender.$state.receive(on: DispatchQueue.main).sink { st in
     if case .listening(let port) = st, let file = environment["EXDP_PORT_FILE"] {   // D8
         try? "\(port)".write(toFile: file, atomically: true, encoding: .utf8)
     }
-    if case .connected = st { governor.reset(); sender.startStreaming() }
 }.store(in: &cancellables)
 // D8: the line the Mac window shows when a program holds the usual port
 sender.$portNote.compactMap { $0 }.removeDuplicates().receive(on: DispatchQueue.main).sink { note in
@@ -283,50 +294,165 @@ sender.$handoff.receive(on: DispatchQueue.main).sink { notice in
     }
 }.store(in: &cancellables)
 
-var config = EncoderConfig()
-config.width = Int32(width)
-config.height = Int32(height)
-let encoder = try! VideoEncoder(config: config)
-encoder.onEncodedFrame = { sb, key, timing in
-    guard sender.state.isStreaming else { return }
-    if let frame = H264Converter.annexBData(from: sb, isKeyframe: key, reservedPrefix: FrameTimingPrefix.size) {
-        sender.sendVideoFrame(frameData: frame, isKeyframe: key, timing: timing)
+// ── Screens (SCREENS.md S2) ─────────────────────────────────────────────────
+
+var maxScreens = Int(environment["EXDP_MAX_SCREENS"] ?? "") ?? 1
+sender.setScreens(max: maxScreens, fallbackSize: (width, height), macScreenSize: (width, height))
+// EXDP_CONTENT=still: a nearly idle desktop. ScreenCaptureKit delivers a frame
+// only when something changes: here 20 a second, small changes as when typing.
+// The encoder then sends far less than its target, as in the app most of the time.
+let stillContent = environment["EXDP_CONTENT"] == "still"
+
+/// The name this Mac shows for a device ID
+func nameOf(_ deviceId: String) -> String {
+    pairing.pairedDevices.first(where: { $0.id == deviceId })?.name ?? String(deviceId.prefix(8))
+}
+
+/// One screen: synthetic frames (full-range NV12, as the app captures since
+/// docs/SMOOTHNESS.md step 4), the real encoder and bitrate governor
+final class SyntheticScreen {
+    let width: Int, height: Int
+    let encoder: VideoEncoder
+    let governor = BitrateGovernor(preset: .balanced)
+    private let queue = DispatchQueue(label: "harness.screen", qos: .userInteractive)
+    private let timer: DispatchSourceTimer
+    private let lock = NSLock()
+    private var _target: String        // the PC its video goes to
+    private var _fps = 60
+    var wantedFps = 60                 // screensQueue: what its PC's screen asks for (step 7)
+    private var frameIndex: Int64 = 0  // queue
+    private var pool: CVPixelBufferPool?
+    private var rng = SystemRandomNumberGenerator()
+
+    var target: String {
+        get { lock.lock(); defer { lock.unlock() }; return _target }
+        set { lock.lock(); _target = newValue; lock.unlock() }
+    }
+    var fps: Int { lock.lock(); defer { lock.unlock() }; return _fps }
+
+    init(target: String, width: Int, height: Int) {
+        self.width = width
+        self.height = height
+        _target = target
+        var config = EncoderConfig()
+        config.width = Int32(width)
+        config.height = Int32(height)
+        encoder = try! VideoEncoder(config: config)
+        timer = DispatchSource.makeTimerSource(queue: queue)
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]]
+        CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
+        encoder.onEncodedFrame = { [weak self] sb, key, timing in
+            guard let self else { return }
+            if let frame = H264Converter.annexBData(from: sb, isKeyframe: key, reservedPrefix: FrameTimingPrefix.size) {
+                sender.sendVideoFrame(deviceId: self.target, frameData: frame, isKeyframe: key, timing: timing)
+            }
+        }
+        // Adaptive bitrate exactly as in the app (docs/SMOOTHNESS.md, step 6), from its own channel
+        governor.onBitrateChange = { [weak self] in self?.encoder.updateBitrate($0) }
+        governor.encoderOutputBps = { [weak self] in Int((self?.encoder.currentStats().outputBitrateMbps ?? 0) * 1_000_000) }
+        governor.sentBps = { [weak self] in Int(sender.sendMbps(deviceId: self?.target ?? "") * 1_000_000) }
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / 60), leeway: .microseconds(500))
+        timer.setEventHandler { [weak self] in self?.frame() }
+        timer.resume()
+    }
+
+    /// Step 7: synthetic frames at the frame rate the app would stream at
+    func setFrameRate(_ fps: Int) {
+        queue.async { [weak self] in
+            guard let self, fps != self.fps else { return }
+            print("[Harness] frame rate \(self.fps) -> \(fps) FPS (\(self.width)×\(self.height))")
+            self.lock.lock(); self._fps = fps; self.lock.unlock()
+            self.encoder.updateFrameRate(fps)
+            self.timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / fps), leeway: .microseconds(500))
+        }
+    }
+
+    func stop() {
+        timer.cancel()
+        queue.sync {}
+        encoder.stop()
+    }
+
+    private func frame() {
+        let fps = self.fps
+        if stillContent && frameIndex % Int64(max(1, fps / 20)) != 0 { frameIndex += 1; return }
+        var pbOut: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool!, &pbOut)
+        guard let pb = pbOut else { return }
+        CVPixelBufferLockBaseAddress(pb, [])
+        let luma = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
+        let lumaBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        let chroma = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt8.self)
+        let chromaBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+        let barX = Int(frameIndex * 8) % (width - 64)
+        for y in 0..<height {
+            let row = luma + y * lumaBpr
+            if stillContent {
+                memset(row, Int32(y & 0xFF), width)
+                if y >= 100 && y < 116 { memset(row + 100 + Int(frameIndex % 600), 0xFF, 8) }   // "typing"
+                continue
+            }
+            memset(row, Int32(truncatingIfNeeded: (y + Int(frameIndex)) & 0xFF), width)
+            memset(row + barX, 0xFF, 64)
+            if y >= 300 && y < 420 {
+                for x in stride(from: 400, to: min(880, width), by: 4) { row[x] = UInt8.random(in: 0...255, using: &rng) }
+            }
+        }
+        for y in 0..<height / 2 { memset(chroma + y * chromaBpr, 128, width) }   // grey: no colour
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        // Host-clock timestamps, as ScreenCaptureKit's: they keep rising when the rate changes
+        let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        frameIndex += 1
+        encoder.encode(pixelBuffer: pb, presentationTime: pts,
+                       duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
+                       captureUs: HostClock.nowUs(), captureIsReal: true)
     }
 }
-sender.onKeyframeRequest = { encoder.forceKeyframe() }
 
-// Adaptive bitrate exactly as in the app (docs/SMOOTHNESS.md, step 6)
-governor.onBitrateChange = { encoder.updateBitrate($0) }
-governor.encoderOutputBps = { Int(encoder.currentStats().outputBitrateMbps * 1_000_000) }
-governor.sentBps = { Int(sender.statsSnapshot().sendMbps * 1_000_000) }
-sender.onQualityReport = { governor.onQualityReport($0) }
-sender.onRateFeedback = { governor.onRateFeedback($0) }
+/// The screens, by device ID; one PC at a time: one, "shared"
+let screensQueue = DispatchQueue(label: "harness.screens")
+var screens: [String: SyntheticScreen] = [:]   // screensQueue
 
-let captureQueue = DispatchQueue(label: "capture", qos: .userInteractive)
-var harnessFps = 60                      // captureQueue
-let frameTimer = DispatchSource.makeTimerSource(queue: captureQueue)
-/// Step 7: synthetic frames at the frame rate the app would stream at
-func setFrameRate(_ fps: Int) {
-    captureQueue.async {
-        guard fps != harnessFps else { return }
-        print("[Harness] frame rate \(harnessFps) -> \(fps) FPS")
-        harnessFps = fps
-        encoder.updateFrameRate(fps)
-        frameTimer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / fps), leeway: .microseconds(500))
+/// The screen a device's video comes from (screensQueue)
+func screen(for deviceId: String) -> SyntheticScreen? {
+    if let own = screens[deviceId] { return own }
+    if let shared = screens["shared"], shared.target == deviceId { return shared }
+    return nil
+}
+
+func screensText() -> String {
+    screensQueue.sync {
+        screens.map { key, s in "\(nameOf(s.target))@\(s.width)x\(s.height):\(s.fps)" }.sorted().joined(separator: ";")
     }
+}
+
+/// S2: all screens share the encoder: the frame rate ScreenPlan allows, at most
+/// what each one's PC asks for (screensQueue)
+func recomputeFrameRates() {
+    let budget = ScreenPlan.framesPerSecond(screens: screens.values.map { ($0.width, $0.height) }, maxFps: 120)
+        ?? ScreenPlan.lowestFps
+    for s in screens.values { s.setFrameRate(min(s.wantedFps, budget)) }
 }
 
 // Pointer drawn by the receiver (docs/SMOOTHNESS.md, step 1)
 var pointerMonitor: PointerMonitor?
 var pointerScript: DispatchSourceTimer?
-sender.onReceiverCaps = { caps in
+
+/// RECEIVER_CAPS of a PC that shows a screen: its frame rate (step 7) and the pointer
+func apply(_ caps: ReceiverCapsPayload, deviceId: String) {
     let flags = caps.flags
-    // 120 Hz (docs/SMOOTHNESS.md, step 7): the frame rate the app would choose
-    // on High, with a 120 Hz display and an encoder that keeps up
-    setFrameRate(FrameRate.choose(preset: .high, receiverRefreshHz: caps.refreshHz,
-                                  displayRefreshHz: 120, encoderKeepsUp: true))
+    if let s = screen(for: deviceId) {
+        // Step 7: the frame rate the app would choose on High, with a 120 Hz
+        // display and an encoder that keeps up
+        s.wantedFps = FrameRate.choose(preset: .high, receiverRefreshHz: caps.refreshHz,
+                                       displayRefreshHz: 120, encoderKeepsUp: true)
+        recomputeFrameRates()
+    }
     DispatchQueue.main.async {
-        print("[Harness] RECEIVER_CAPS 0x\(String(flags, radix: 16)), screen \(caps.refreshHz) Hz")
+        print("[Harness] RECEIVER_CAPS 0x\(String(flags, radix: 16)), screen \(caps.refreshHz) Hz ('\(nameOf(deviceId))')")
         pointerMonitor?.stop()
         pointerMonitor = nil
         pointerScript?.cancel()
@@ -335,8 +461,8 @@ sender.onReceiverCaps = { caps in
 
         // The real monitor: this Mac's pointer image and position
         let monitor = PointerMonitor(displayID: CGMainDisplayID(), streamWidth: width, echo: PointerEcho())
-        monitor.onShape = { sender.sendCursorShape($0) }
-        monitor.onPosition = { sender.sendCursorPosition($0) }
+        monitor.onShape = { sender.sendCursorShape(deviceId: deviceId, $0) }
+        monitor.onPosition = { sender.sendCursorPosition(deviceId: deviceId, $0) }
         monitor.start()
         pointerMonitor = monitor
 
@@ -346,16 +472,16 @@ sender.onReceiverCaps = { caps in
             guard pointerMonitor === monitor else { return }
             monitor.stop()
             pointerMonitor = nil
-            if let arrow = PointerImage.render(.arrow, streamPixelsPerPoint: 1) { sender.sendCursorShape(arrow) }
+            if let arrow = PointerImage.render(.arrow, streamPixelsPerPoint: 1) { sender.sendCursorShape(deviceId: deviceId, arrow) }
             var step = 0
             let script = DispatchSource.makeTimerSource(queue: .main)
             script.schedule(deadline: .now(), repeating: .microseconds(8333))
             script.setEventHandler {
                 if step < 100 {
                     let t = Float(step) / 99
-                    sender.sendCursorPosition(CursorPositionPayload(x: t, y: t, flags: CursorPositionPayload.visible))
+                    sender.sendCursorPosition(deviceId: deviceId, CursorPositionPayload(x: t, y: t, flags: CursorPositionPayload.visible))
                 } else {
-                    sender.sendCursorPosition(CursorPositionPayload(x: 0, y: 0, flags: 0))
+                    sender.sendCursorPosition(deviceId: deviceId, CursorPositionPayload(x: 0, y: 0, flags: 0))
                     script.cancel()
                     print("[Harness] pointer: scripted path sent")
                 }
@@ -366,79 +492,79 @@ sender.onReceiverCaps = { caps in
         }
     }
 }
-sender.streamWidth = UInt32(width)
-sender.streamHeight = UInt32(height)
-sender.startListening()
 
-// Full-range NV12, as the app captures since docs/SMOOTHNESS.md step 4
-let attrs: [CFString: Any] = [
-    kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-    kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
-    kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]]
-var pool: CVPixelBufferPool?
-CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
-
-var frameIndex: Int64 = 0
-var rng = SystemRandomNumberGenerator()
-// EXDP_CONTENT=still: a nearly idle desktop. ScreenCaptureKit delivers a frame
-// only when something changes: here 20 a second, small changes as when typing.
-// The encoder then sends far less than its target, as in the app most of the time.
-let stillContent = ProcessInfo.processInfo.environment["EXDP_CONTENT"] == "still"
-frameTimer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / harnessFps), leeway: .microseconds(500))
-frameTimer.setEventHandler {
-    if stillContent && frameIndex % Int64(max(1, harnessFps / 20)) != 0 { frameIndex += 1; return }
-    var pbOut: CVPixelBuffer?
-    CVPixelBufferPoolCreatePixelBuffer(nil, pool!, &pbOut)
-    guard let pb = pbOut else { return }
-    CVPixelBufferLockBaseAddress(pb, [])
-    let luma = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
-    let lumaBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-    let chroma = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt8.self)
-    let chromaBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
-    let barX = Int(frameIndex * 8) % (width - 64)
-    for y in 0..<height {
-        let row = luma + y * lumaBpr
-        if stillContent {
-            memset(row, Int32(y & 0xFF), width)
-            if y >= 100 && y < 116 { memset(row + 100 + Int(frameIndex % 600), 0xFF, 8) }   // "typing"
-            continue
+// What the engine does (ScreenCaptureEngine): a screen when a PC gets one,
+// its video to it, its keyframes and bitrate
+sender.onScreenShow = { request in
+    screensQueue.async {
+        let multi = maxScreens > 1
+        let key = multi ? request.deviceId : "shared"
+        let size = multi ? ScreenPlan.size(pixelsWide: Int(request.caps?.pixelsWide ?? 0),
+                                           pixelsHigh: Int(request.caps?.pixelsHigh ?? 0),
+                                           scalePercent: Int(request.caps?.scalePercent ?? 0),
+                                           fallback: (width, height))
+                         : (width: width, height: height)
+        let s: SyntheticScreen
+        if let existing = screens[key], existing.width == size.width, existing.height == size.height {
+            existing.target = request.deviceId
+            s = existing
+        } else {
+            screens[key]?.stop()
+            s = SyntheticScreen(target: request.deviceId, width: size.width, height: size.height)
+            screens[key] = s
         }
-        memset(row, Int32(truncatingIfNeeded: (y + Int(frameIndex)) & 0xFF), width)
-        memset(row + barX, 0xFF, 64)
-        if y >= 300 && y < 420 {
-            for x in stride(from: 400, to: 880, by: 4) { row[x] = UInt8.random(in: 0...255, using: &rng) }
-        }
+        print("[Harness] screen for '\(request.name)': \(size.width)×\(size.height)"
+              + (request.ownScreenAware ? " (it said its size)" : ""))
+        s.governor.reset()   // from the preset's start bitrate
+        apply(request.caps ?? ReceiverCapsPayload(), deviceId: request.deviceId)
+        sender.startStreaming(deviceId: request.deviceId, width: size.width, height: size.height,
+                              fps: 60, bitrate: 15_000_000)
+        s.encoder.forceKeyframe()
     }
-    for y in 0..<height / 2 { memset(chroma + y * chromaBpr, 128, width) }   // grey: no colour
-    CVPixelBufferUnlockBaseAddress(pb, [])
-    // Host-clock timestamps, as ScreenCaptureKit's: they keep rising when the rate changes
-    let pts = CMClockGetTime(CMClockGetHostTimeClock())
-    frameIndex += 1
-    encoder.encode(pixelBuffer: pb, presentationTime: pts,
-                   duration: CMTime(value: 1, timescale: CMTimeScale(harnessFps)),
-                   captureUs: HostClock.nowUs(), captureIsReal: true)
 }
-frameTimer.resume()
+sender.onScreenCaps = { deviceId, caps in screensQueue.async { apply(caps, deviceId: deviceId) } }
+sender.onScreenPause = { deviceId in print("[Harness] '\(nameOf(deviceId))' lost its connection: its screen is kept") }
+sender.onScreenRemove = { deviceId in
+    screensQueue.async {
+        guard let s = screens.removeValue(forKey: deviceId) else { return }
+        print("[Harness] screen of '\(nameOf(deviceId))' removed")
+        s.stop()
+        recomputeFrameRates()
+    }
+}
+sender.onKeyframeRequest = { deviceId in screensQueue.async { screen(for: deviceId)?.encoder.forceKeyframe() } }
+sender.onQualityReport = { deviceId, report in screensQueue.async { screen(for: deviceId)?.governor.onQualityReport(report) } }
+sender.onRateFeedback = { deviceId, feedback in screensQueue.async { screen(for: deviceId)?.governor.onRateFeedback(feedback) } }
+
+sender.startListening()
 
 let metrics = ProcessMetrics()
 _ = metrics.sample()
 let statTimer = DispatchSource.makeTimerSource(queue: .main)
 statTimer.schedule(deadline: .now() + 1, repeating: 1)
 statTimer.setEventHandler {
-    let es = encoder.currentStats(), u = metrics.sample()
-    guard sender.state.isStreaming else { return }
-    var p = SenderStatsPayload()
-    p.captureFps100 = UInt32(captureQueue.sync { harnessFps } * 100)
-    p.encodeFps100 = UInt32(es.encodedFps * 100)
-    p.cpuPercent100 = UInt32(u.cpuPercent * 100)
-    p.memoryMB = UInt32(u.memoryMB)
-    p.encoderKbps = UInt32(es.outputBitrateMbps * 1000)
-    p.targetKbps = UInt32(es.targetBitrateMbps * 1000)
-    p.flags = es.isHardwareAccelerated ? SenderStatsPayload.flagHardwareEncoder : 0
-    p.pacingSpreadUs = UInt32(sender.statsSnapshot().pacingSpreadUs)
-    sender.sendSenderStats(p)
+    let u = metrics.sample()
+    screensQueue.async {
+        for s in screens.values {
+            let es = s.encoder.currentStats()
+            var p = SenderStatsPayload()
+            p.captureFps100 = UInt32(s.fps * 100)
+            p.encodeFps100 = UInt32(es.encodedFps * 100)
+            p.cpuPercent100 = UInt32(u.cpuPercent * 100)
+            p.memoryMB = UInt32(u.memoryMB)
+            p.encoderKbps = UInt32(es.outputBitrateMbps * 1000)
+            p.targetKbps = UInt32(es.targetBitrateMbps * 1000)
+            p.flags = es.isHardwareAccelerated ? SenderStatsPayload.flagHardwareEncoder : 0
+            p.pacingSpreadUs = UInt32(sender.pacingSpreadUs(deviceId: s.target))
+            sender.sendSenderStats(deviceId: s.target, p)
+        }
+    }
 }
 statTimer.resume()
+
+func encodedFrames() -> UInt64 {
+    screensQueue.sync { screens.values.reduce(0) { $0 + $1.encoder.currentStats().encodedFrames } }
+}
 
 // Every 2 s: frames encoded and sent, state, and whether the network queue answers
 let startedAt = CACurrentMediaTime()
@@ -449,14 +575,14 @@ heartbeat.setEventHandler {
     sender.probeNetworkQueue { answered.signal() }
     let alive = answered.wait(timeout: .now() + 0.5) == .success
     print(String(format: "[Harness] t=%.0fs encoded %llu sent %llu, %@, network queue %@",
-                 CACurrentMediaTime() - startedAt, encoder.currentStats().encodedFrames,
+                 CACurrentMediaTime() - startedAt, encodedFrames(),
                  sender.statsSnapshot().framesSent, sender.state.displayText, alive ? "ok" : "NOT ANSWERING"))
 }
 heartbeat.resume()
 
 DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
     let ns = sender.statsSnapshot()
-    print("[Harness] done: encoded \(encoder.currentStats().encodedFrames), sent \(ns.framesSent) frames, "
+    print("[Harness] done: encoded \(encodedFrames()), sent \(ns.framesSent) frames, "
           + "receiver RTT \(ns.receiverRttMs.map { String(format: "%.1f", $0) } ?? "-") ms")
     sender.shutdown()
     exit(0)

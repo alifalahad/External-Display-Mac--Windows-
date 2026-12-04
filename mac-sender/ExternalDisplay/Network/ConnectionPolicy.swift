@@ -31,6 +31,12 @@
 // meanwhile waits as above ("kept for PC A"); PC A shows it again when it is
 // back. So when both PCs come back at once, the one that showed it shows it,
 // whichever is faster. Enter on the other PC still takes it at once.
+//
+// SCREENS.md S2: a Mac may show a screen for each PC, up to maxScreens at
+// once (1 = one PC at a time, exactly as above). Screens kept for PCs that
+// lost their connection count as taken; a newcomer gets a screen while one is
+// free and the encoder can carry it (`fits`, from ScreenPlan), else it waits
+// as above, or hears "busy".
 // =============================================================================
 
 import Foundation
@@ -144,11 +150,21 @@ struct ConnectionPolicy {
     /// keptFor: the PC the display is kept for after it lost its connection (D8)
     static func afterProof(newcomerDevice: String, newcomerCanWait: Bool, activeDevice: String?,
                            keptFor: String? = nil) -> AfterProof {
-        if let activeDevice {
-            if activeDevice == newcomerDevice { return .replaceActive }
-            return newcomerCanWait ? .standby : .busy
-        }
-        guard let keptFor, keptFor != newcomerDevice else { return .show }
+        afterProof(newcomerDevice: newcomerDevice, newcomerCanWait: newcomerCanWait,
+                   showing: activeDevice.map { [$0] } ?? [], kept: keptFor.map { [$0] } ?? [],
+                   maxScreens: 1, fits: true)
+    }
+
+    /// SCREENS.md S2. showing: the PCs that show a screen; kept: the PCs whose
+    /// screen is kept after they lost their connection (D8); fits: the encoder
+    /// can carry one more screen (ScreenPlan.fits).
+    static func afterProof(newcomerDevice: String, newcomerCanWait: Bool, showing: [String], kept: [String],
+                           maxScreens: Int, fits: Bool) -> AfterProof {
+        if showing.contains(newcomerDevice) { return .replaceActive }   // the same PC again
+        // Its screen waited for it, if that still fits (one at a time: not when
+        // another PC took the display meanwhile; it is then a PC like any other)
+        if kept.contains(newcomerDevice) && showing.count + kept.count <= maxScreens { return .show }
+        if showing.count + kept.count < maxScreens && fits { return .show }
         return newcomerCanWait ? .standby : .busy
     }
 }

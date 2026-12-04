@@ -78,3 +78,25 @@ UINT RefreshHzForWindow(HWND hwnd) {
     // 0 and 1 mean "the hardware's default": unknown
     return mode.dmDisplayFrequency > 1 ? mode.dmDisplayFrequency : 0;
 }
+
+ScreenSize ScreenSizeForWindow(HWND hwnd) {
+    ScreenSize size;
+    HMONITOR monitor = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+                            : MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return size;
+    // The display mode: the panel's real pixels, also for a process that is
+    // not DPI-aware (rcMonitor would be scaled then)
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmPelsWidth && mode.dmPelsHeight) {
+        size.pixelsWide = mode.dmPelsWidth;
+        size.pixelsHigh = mode.dmPelsHeight;
+    } else {
+        size.pixelsWide = static_cast<UINT>(info.rcMonitor.right - info.rcMonitor.left);
+        size.pixelsHigh = static_cast<UINT>(info.rcMonitor.bottom - info.rcMonitor.top);
+    }
+    size.scalePercent = MulDiv(static_cast<int>(DpiForWindow(hwnd)), 100, 96);
+    return size;
+}

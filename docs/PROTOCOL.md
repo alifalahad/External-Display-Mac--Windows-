@@ -47,10 +47,10 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x52 | RATE_FEEDBACK | PC → Mac | 16 bytes every 100 ms while streaming: how long packets wait on the way (below) | yes |
 | 0x60 | INPUT_EVENT | PC → Mac | 24 bytes: type, button, key code, modifiers, x, y, scroll x, scroll y (x, y are 0…1 across the video) | yes |
 | 0x70 | CLIPBOARD | both | UTF-8 text (≤ 1 MB) | yes |
-| 0x90 | RECEIVER_CAPS | PC → Mac | 8 bytes: flags u32 (bit 0: the PC draws the pointer; bit 1: send VIDEO_PARITY; bit 2: pace datagrams), refresh rate u32 (Hz of the screen showing the picture, 0 = unknown: the Mac streams at most that many frames per second, step 7). Sent after PAIR_ACCEPT and whenever it changes (F4, another monitor, a new display mode) | yes |
+| 0x90 | RECEIVER_CAPS | PC → Mac | 20 bytes (8 before SCREENS.md S2): flags u32 (bit 0: the PC draws the pointer; bit 1: send VIDEO_PARITY; bit 2: pace datagrams), refresh rate u32 (Hz of the screen showing the picture, 0 = unknown: the Mac streams at most that many frames per second, step 7), then from S2 that screen's width and height in pixels and its scale in percent (u32 each, 0 = unknown; [below](#a-screen-for-each-pc-screensmd-s2)). A Mac before S2 reads the first 8 bytes. Sent after PAIR_ACCEPT and whenever it changes (F4, another monitor, a new display mode or scale) | yes |
 | 0x91 | CURSOR_SHAPE | Mac → PC | pointer image, when it changes (below) | yes |
 | 0x92 | CURSOR_POSITION | Mac → PC | 12 bytes: x, y (f32, 0…1 across the video), flags u32 (bit 0: visible) | yes |
-| 0x93 | DISPLAY_STATE | Mac → PC | 68 bytes: where the display is while this PC waits ([below](#more-than-one-pc-devicesmd-d4)). From D4 on | yes |
+| 0x93 | DISPLAY_STATE | Mac → PC | 68 bytes: where the display is while this PC waits ([below](#more-than-one-pc-devicesmd-d4)); from S2 on also who uses the mouse and keyboard while this PC shows a screen of its own, and that the Mac is full ([below](#a-screen-for-each-pc-screensmd-s2)). From D4 on | yes |
 | 0x94 | TAKE_DISPLAY | PC → Mac | — : move the display here (the user pressed Enter). From D4 on | yes |
 | 0x95 | PERMISSIONS | Mac → PC | 8 bytes: flags u32 (bit 0 mouse and keyboard, bit 1 clipboard), reserved u32 ([below](#what-each-pc-may-do-devicesmd-d6)). From D6 on | yes |
 | 0x96 | ACCESS | Mac → PC | 4 bytes: state u8 (1 = the Mac's user is asked whether this PC may connect, 2 = not allowed: the connection closes), 3 reserved. From D6 on | yes |
@@ -119,7 +119,7 @@ length, or text that is not UTF-8 make the extension invalid, and the handshake 
 | Type | Name | In | Value |
 |---|---|---|---|
 | 0x01 | app version | HELLO, KEY_EXCHANGE | UTF-8, 1–32 bytes, e.g. "0.2.0" |
-| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8) |
+| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8); bit 5 = it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7 and 8 (SCREENS.md S2) |
 | 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
 | 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
 | 0x05 | wanted Mac | HELLO | 16 bytes: the ID of the Mac this PC is looking for (from its list or its records; none for a typed address). From D8 on ([below](#several-devices-devicesmd-d8)) |
@@ -350,9 +350,9 @@ display back if it returns first.
 
 | Offset | Size | Field |
 |---:|---:|---|
-| 0 | 1 | state: 1 = in use by another PC, 2 = moved from here to another PC, 3 = free (shown nowhere), 4 = the Mac's user is asked whether it may move here, 5 = the Mac's user kept it on the other PC (4 and 5 from D6 on), 6 = kept for the PC that showed it, which lost its connection (D8; only to a PC with feature bit 4) |
+| 0 | 1 | state: 1 = in use by another PC, 2 = moved from here to another PC, 3 = free (shown nowhere), 4 = the Mac's user is asked whether it may move here, 5 = the Mac's user kept it on the other PC (4 and 5 from D6 on), 6 = kept for the PC that showed it, which lost its connection (D8; only to a PC with feature bit 4), 7 = this PC shows a screen of its own, 8 = the Mac shows all the screens it can (7 and 8 from S2 on, only to a PC with feature bit 5) |
 | 1 | 3 | reserved, 0 |
-| 4 | 64 | the other PC's name, UTF-8, NUL-padded, at most 63 bytes, whole characters ("" with 3) |
+| 4 | 64 | the other PC's name, UTF-8, NUL-padded, at most 63 bytes, whole characters ("" with 3). With 7: the PC whose mouse and keyboard reach the Mac ("" = this one); with 8 (and 1 from a Mac with a screen for each PC): the PCs that have the screens, "PC A, PC B" |
 
 | PC | Mac | When another PC connects |
 |---|---|---|
@@ -457,6 +457,43 @@ service announces it, and the window shows it for a typed address. The PC binds 
 exclusively (no other program can share it, as SO_REUSEADDR allowed before D8), the first free
 one of ten from 9877, then any; HELLO's UDP port field tells the Mac, as it always has. Each
 side logs which program holds its usual port.
+
+### A screen for each PC (SCREENS.md S2)
+
+A Mac from S2 on shows up to four PCs at once, each on a screen of its own (or, as the Mac's
+user chooses, one PC at a time as above). Its rules:
+
+- **Who gets a screen.** Every PC that proves itself and is allowed (D6) gets one while fewer than
+  the most screens show and the shared encoder can carry one more at 30 FPS each (ScreenPlan;
+  screens kept for PCs that lost their connection count, D8). Otherwise it waits: a PC with
+  feature bit 5 gets DISPLAY_STATE 8 with the names of the PCs that have the screens, one before
+  S2 that can wait gets 1, "in use by PC A, PC B", one before D4 hears "busy". TAKE_DISPLAY moves
+  nobody's screen; a waiting PC gets a screen by itself, in order of arrival, when one is free.
+- **Its size.** A PC with feature bit 5 says its screen in RECEIVER_CAPS: pixels and scale. The
+  Mac makes its screen the logical size (pixels ÷ scale, within 640×480 and 3840×2160, even
+  numbers): 2880×1800 at 200 % gets 1440×900. A PC that says no size gets the size chosen on the
+  Mac. A new size during a session (the window moved to another monitor) makes the screen again;
+  START_STREAM says the new size.
+- **Its stream.** Each PC that shows a screen has its own video channel: its UDP port, its own
+  packet and frame numbers, parity and pacing as it asked, its keyframes and bitrate. One PC's
+  losses or keyframe requests touch only its own stream.
+- **Who controls the Mac.** One PC at a time (the macOS licence, and the Mac has one pointer): the
+  first one that shows a screen. Input and clipboard from the others are dropped and counted.
+  The Mac tells every PC with feature bit 5 that shows a screen DISPLAY_STATE 7 with the name of
+  the PC that controls ("" for that PC itself), again whenever that changes. A PC before S2 that
+  reads PERMISSIONS (D6) is told "view only" while another PC controls, and its own permissions
+  again once it does. When the PC that controls leaves (or drops), the next one that has shown a
+  screen longest controls; a PC that comes back is last.
+- **When a PC leaves.** It said DISCONNECT, or was forgotten: its screen goes at once (the windows
+  on it move to the Mac's main screen). It dropped: its screen is kept for 30 s (D8) and it shows
+  it again when it is back, watching.
+
+| PC | Mac | What happens |
+|---|---|---|
+| S2 | S2, a screen for each PC | as above |
+| before S2 | S2, a screen for each PC | its own screen at the Mac's size; "view only" (D6 and newer) while another PC controls; waits as in D4 when the Mac is full |
+| any | S2, one PC at a time | as in D4–D8 |
+| S2 | before S2 | as in D4–D8: the Mac ignores feature bit 5 and reads only the first 8 bytes of RECEIVER_CAPS |
 
 ## Encryption (AES-256-GCM)
 

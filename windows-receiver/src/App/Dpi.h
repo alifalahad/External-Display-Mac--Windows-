@@ -30,3 +30,13 @@ void AdjustWindowRectForDpi(RECT& rect, DWORD style, DWORD exStyle, UINT dpi);
 /// Refresh rate of the monitor the window is on, in Hz (0: unknown). Step 7:
 /// the Mac streams at most that many frames per second.
 UINT RefreshHzForWindow(HWND hwnd);
+
+/// The monitor the window is on: its size in real pixels and its scale in
+/// percent (SCREENS.md S2: the Mac makes this PC's screen the same logical
+/// size). Zeros when unknown.
+struct ScreenSize {
+    UINT pixelsWide = 0;
+    UINT pixelsHigh = 0;
+    UINT scalePercent = 0;
+};
+ScreenSize ScreenSizeForWindow(HWND hwnd);

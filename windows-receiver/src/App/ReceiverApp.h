@@ -130,6 +130,8 @@ private:
     uint32_t wantedCaps() const;
     /// RECEIVER_CAPS: this screen's refresh rate, at most --max-fps (step 7)
     uint32_t reportedRefreshHz() const { return ReportedRefreshHz(screenHz_, options_.maxFps); }
+    /// SCREENS.md S2: this window's monitor (pixels, scale) to the Mac
+    void reportScreenSize();
     void renderIfNeeded(int64_t& nowUs);
     void trackScanout(int64_t nowUs);
     void tickOncePerSecond(int64_t nowUs);
@@ -244,6 +246,8 @@ private:
     FoundMac goodbyeMac_;
     int64_t goodbyeDeadlineUs_ = 0;
     std::atomic<bool> controlAllowed_{true};
+    std::string watchingPc_;   // S2: the PC that uses the Mac's mouse and keyboard while this one watches
+    bool resumeInput_ = false; // S2: input was on when watching began: back on once this PC controls
     std::atomic<bool> clipboardAllowed_{true};
     std::wstring notice_;                       // over the picture, top left, a few seconds
     int64_t noticeUntilUs_ = 0;

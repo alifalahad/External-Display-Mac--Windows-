@@ -105,6 +105,19 @@
 #                             are rejected; A is never interrupted; both
 #                             security records name it all. Then no log holds
 #                             the clipboard text, a code or a key
+# A screen for each PC (SCREENS.md S2; every run above has one PC at a time,
+# EXDP_MAX_SCREENS=1, and checks that it is exactly as before):
+#   s2-screens                up to 4 screens: three PCs pair; each gets a screen
+#                             of its own at its size (B's logical size, C before
+#                             S2 the Mac's size); only A's input reaches the Mac;
+#                             C behind a link that loses a fifth of its packets
+#                             causes no gap over 100 ms for A or B; A drops: its
+#                             screen is kept, B gets the mouse and keyboard; A is
+#                             back on its screen, watching; A leaves: its screen
+#                             goes at once, B's input counts
+#   s2-full                   up to 2 screens: A and B show; C waits ("full"), D
+#                             before S2 waits ("in use by PC A, PC B") and its
+#                             Enter moves nobody; A leaves: C gets a screen
 # With EXDP_OLD_PC_REF=<commit> (e.g. 67fa29b, version 0.1.0) also:
 #   d4-old-pair               that old receiver pairs with the same Mac
 #   d4-old-busy               while A shows the display, the old receiver is
@@ -166,7 +179,7 @@ for f in Network/Protocol.swift Network/FrameParity.swift Security/PairingManage
          Encoder/H264Converter.swift Encoder/DelayRateController.swift Encoder/AdaptiveQuality.swift \
          Encoder/QualityPreset.swift Encoder/FrameRate.swift Performance/HostClock.swift Performance/RollingWindow.swift \
          Performance/ProcessMetrics.swift App/Log.swift App/AppInstance.swift Network/ConnectionPolicy.swift \
-         Security/PairingWindow.swift Network/ListeningPort.swift App/SecurityLog.swift; do
+         Security/PairingWindow.swift Network/ListeningPort.swift App/SecurityLog.swift Display/ScreenPlan.swift; do
     if [ -f "$MAC/$f" ]; then cp "$MAC/$f" "$WORK/mac/"; fi   # an old version has fewer files
 done
 sed -i '' -e 's/tcpPort: UInt16 = 9876/tcpPort: UInt16 = 19876/' -e 's/udpPort: UInt16 = 9877/udpPort: UInt16 = 19877/' "$WORK/mac/Protocol.swift"
@@ -226,6 +239,7 @@ D6_RUNS="d6-rights d6-restart"
 D7_RUNS="d7-address"
 D8_RUNS="d8-ports d8-two-by-two"
 D9_RUNS="d9-attacks"
+S2_RUNS="s2-screens s2-full"
 # Not by default for the 32-bit receiver: under Wine (WoW64 on Rosetta) Wine
 # itself crashes in about half of these runs, inside its 32-bit layer (a page
 # fault at an address in no module, never in this code), during the relay steps.
@@ -234,7 +248,7 @@ D9_RUNS="d9-attacks"
 D5_RUNS="d5-pairing"
 [ -n "${EXDP_OLD_PC_REF:-}" ] && D5_RUNS="$D5_RUNS d5-old-closed"
 FRESH_PC=("$WORK/pairings.dat" "$WORK/pairing.dat" "$WORK/device_id.dat")   # D3 file, 0.1.0/D2 file, device ID
-for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS}; do
+for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS}; do
     run=$((run + 1))
     echo; echo "=== Run: $name ==="
     rm -f "$WORK/code.txt"
@@ -252,6 +266,7 @@ for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tie
     unset EXDP_PORT_FILE EXDP_KEEP_SECONDS EXDP_MAC2_PORT EXDP_CODE_FILE_2_WIN EXDP_OPEN_PAIRING_FILE_2_WIN \
           EXDP_MAC2_COMMAND_FILE_WIN EXDP_MAC2_REPORT_FILE_WIN EXDP_PC_E_DIR EXDP_PC_F_DIR EXDP_MAC_NAME_1
     unset EXDP_FAILURE_PAUSE EXDP_PC_SECURITY_LOG_WIN EXDP_SECRETS_FILE_WIN
+    export EXDP_MAX_SCREENS=1   # S2: one PC at a time, as before; the s2 runs say otherwise
     MAC2DIR=""; HARNESS2=""; SQUATTER=""
     export EXDP_PAIRING=open   # D5: as if "Pair a new PC…" was clicked; the D5 runs say otherwise
     [ "$mode" = wrongcode ] || [ "$mode" = rejected ] && rm -f "${FRESH_PC[@]}"
@@ -398,6 +413,19 @@ PY
                    EXDP_PC_D_DIR="$(win "$WORK/pc9-f")" EXDP_PC_E_DIR="$(win "$WORK/pc9-e")" \
                    EXDP_PC_SECURITY_LOG_WIN="$(win "$WORK/pc9-security.log")" \
                    EXDP_SECRETS_FILE_WIN="$(win "$WORK/secrets.txt")" ;;
+        s2-screens|s2-full)
+            rm -rf "$WORK/pairings-$name" "$WORK"/pc-s2-?
+            for pc in a b c d; do mkdir -p "$WORK/pc-s2-$pc"; done
+            rm -f "$WORK/open-pairing" "$WORK/mac-command" "$WORK/mac-command.done" "$WORK/mac-report"
+            macdir="$WORK/pairings-$name"; duration=70
+            unset EXDP_PAIRING   # a fresh Mac: open until the first PC pairs; then "Pair a new PC…"
+            export EXDP_MAX_SCREENS=$([ "$name" = s2-full ] && echo 2 || echo 4) EXDP_KEEP_SECONDS=20 \
+                   EXDP_PAIRING_SECONDS=30 EXDP_OPEN_PAIRING_FILE="$WORK/open-pairing" \
+                   EXDP_OPEN_PAIRING_FILE_WIN="$(win "$WORK/open-pairing")" \
+                   EXDP_MAC_COMMAND_FILE="$WORK/mac-command" EXDP_MAC_COMMAND_FILE_WIN="$(win "$WORK/mac-command")" \
+                   EXDP_MAC_REPORT_FILE="$WORK/mac-report" EXDP_MAC_REPORT_FILE_WIN="$(win "$WORK/mac-report")" \
+                   EXDP_PC_DIR="$(win "$WORK/pc-s2-a")" EXDP_PC_B_DIR="$(win "$WORK/pc-s2-b")" \
+                   EXDP_PC_C_DIR="$(win "$WORK/pc-s2-c")" EXDP_PC_D_DIR="$(win "$WORK/pc-s2-d")" ;;
         d5-old-closed)
             rm -rf "$WORK/pairings-d5old" "$WORK/old-pc-run5"; mkdir -p "$WORK/old-pc-run5"
             cp "$WORK/old-pc-run/client.exe" "$WORK/old-pc-run5/"

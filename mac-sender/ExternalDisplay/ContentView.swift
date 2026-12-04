@@ -1,8 +1,8 @@
 // =============================================================================
 // ContentView.swift — Main UI for the Mac sender
 // =============================================================================
-// Shows a display picker, virtual display controls, start/stop controls,
-// live preview of captured frames, and real-time capture statistics.
+// Start/stop sharing, the screens the PCs show (SCREENS.md S2: a screen for
+// each PC, or one PC at a time), a preview, and real-time statistics.
 // =============================================================================
 
 import SwiftUI
@@ -13,7 +13,8 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @AppStorage("diagnosticsLogging") private var diagnosticsLogging = false
 
-    // Virtual display resolution presets
+    // The size of a PC's screen when its app does not say one (and of the
+    // screen with one PC at a time)
     private let resolutionPresets: [(String, Int, Int)] = [
         ("1920×1080 (Full HD)", 1920, 1080),
         ("1536×864", 1536, 864),
@@ -22,7 +23,6 @@ struct ContentView: View {
         ("2560×1600", 2560, 1600),
         ("1920×1200", 1920, 1200),
     ]
-    @State private var selectedResolution = 0
     @State private var editingName = false     // "Name shown on PCs" (DEVICES.md D2)
     @State private var nameDraft = ""
 
@@ -36,8 +36,8 @@ struct ContentView: View {
 
             Divider()
 
-            // ── Virtual Display Controls ────────────────────────────────────
-            virtualDisplayBar
+            // ── The screens the PCs show (SCREENS.md S2) ────────────────────
+            screensBar
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .background(Color(nsColor: .controlBackgroundColor))
@@ -233,74 +233,91 @@ struct ContentView: View {
         }
     }
 
-    // ── Virtual Display Controls ────────────────────────────────────────────
+    // ── Screens (SCREENS.md S2) ─────────────────────────────────────────────
 
-    private var virtualDisplayBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: engine.virtualDisplayManager.isActive
-                  ? "display.2" : "rectangle.badge.plus")
-                .font(.title3)
-                .foregroundStyle(engine.virtualDisplayManager.isActive ? .green : .secondary)
-
-            if engine.virtualDisplayManager.isActive {
-                // Active state
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Virtual Display Active")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                    Text("ID: \(engine.virtualDisplayManager.virtualDisplayID)  •  \(engine.virtualDisplayManager.width)×\(engine.virtualDisplayManager.height)")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
+    private var screensBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Image(systemName: engine.screens.isEmpty ? "rectangle.on.rectangle" : "display.2")
+                    .font(.title3)
+                    .foregroundStyle(engine.screens.isEmpty ? .secondary : Color.green)
+                Picker("Screens", selection: $engine.screenForEachPC) {
+                    Text("A screen for each PC").tag(true)
+                    Text("One PC at a time").tag(false)
                 }
-
-                Spacer()
-
-                Text("Arrange in System Settings → Displays")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    engine.stopCapture()
-                    engine.virtualDisplayManager.destroyDisplay()
-                    Task { await engine.refreshDisplays() }
-                } label: {
-                    Label("Remove", systemImage: "xmark.circle")
-                }
-                .buttonStyle(.bordered)
-                .tint(.red)
-                .disabled(engine.isCapturing)
-
-            } else {
-                // Inactive state — show creation controls
-                Text("Virtual Display")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Picker("Resolution:", selection: $selectedResolution) {
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 330)
+                .help("A screen for each PC: every PC that connects gets a screen of its own, up to "
+                      + "\(ScreenPlan.maxScreens). One PC at a time: the others wait (Enter on a PC moves the "
+                      + "display there). Changing it reconnects the PCs.")
+                Spacer(minLength: 8)
+                Picker("Size:", selection: sizeSelection) {
                     ForEach(0..<resolutionPresets.count, id: \.self) { i in
                         Text(resolutionPresets[i].0).tag(i)
                     }
                 }
-                .frame(maxWidth: 200)
-
-                Spacer()
-
-                Button {
-                    let preset = resolutionPresets[selectedResolution]
-                    if engine.createVirtualDisplay(width: preset.1, height: preset.2) {
-                        // Wait a bit for macOS to register the display, then refresh
-                        Task {
-                            try? await Task.sleep(nanoseconds: 1_000_000_000)
-                            await engine.refreshDisplays()
-                        }
-                    }
-                } label: {
-                    Label("Create Virtual Display", systemImage: "rectangle.badge.plus")
+                .frame(maxWidth: 260)
+                .help(engine.screenForEachPC
+                      ? "For a PC whose app does not say its screen's size. A PC that says it gets its own size."
+                      : "The size of the screen the PCs show")
+            }
+            if engine.screens.isEmpty {
+                Text(verbatim: engine.isCapturing
+                     ? "No PC shows a screen yet. On a PC, start the receiver and choose ‘\(engine.identity.name)’."
+                     : "Press Start: then every PC that connects gets "
+                       + (engine.screenForEachPC ? "a screen of its own." : "the screen, one PC at a time."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(engine.screens) { screen in
+                    screenRow(screen)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(engine.isCapturing)
+                Text("Arrange the screens in System Settings → Displays. One PC uses the mouse and keyboard; the others watch.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func screenRow(_ screen: ScreenInfo) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: screen.controls ? "cursorarrow.rays" : "eye")
+                .foregroundStyle(screen.controls ? Color.blue : .secondary)
+                .frame(width: 18)
+            Text(verbatim: "‘\(screen.name)’")
+                .font(.caption)
+                .lineLimit(1)
+            Text(verbatim: "\(screen.width)×\(screen.height)" + (screen.showsMac ? " · this Mac's screen" : "")
+                           + " · \(screen.fps) FPS")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+            if screen.running {
+                Text(String(format: "%.0f FPS out · %.1f Mbps", screen.encodedFps, screen.mbps))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("starting…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(screen.controls ? "mouse and keyboard" : "watching")
+                .font(.caption2)
+                .foregroundStyle(screen.controls ? Color.blue : .secondary)
+        }
+    }
+
+    /// The size picker shows the engine's default size
+    private var sizeSelection: Binding<Int> {
+        Binding(
+            get: {
+                resolutionPresets.firstIndex { $0.1 == engine.defaultScreenWidth && $0.2 == engine.defaultScreenHeight } ?? 0
+            },
+            set: { index in
+                engine.defaultScreenWidth = resolutionPresets[index].1
+                engine.defaultScreenHeight = resolutionPresets[index].2
+            })
     }
 
     // ── Toolbar ─────────────────────────────────────────────────────────────
@@ -317,35 +334,26 @@ struct ContentView: View {
 
             Spacer()
 
-            // Display picker — show when NOT using virtual display
-            if !engine.virtualDisplayManager.isActive {
-                if engine.availableDisplays.isEmpty {
-                    Text(engine.errorMessage != nil ? "No permission" : "Loading displays…")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                } else {
-                    Picker("Display:", selection: $engine.selectedDisplayIndex) {
-                        ForEach(
-                            Array(engine.availableDisplays.enumerated()),
-                            id: \.offset
-                        ) { index, display in
-                            Text("Display \(display.displayID) — \(display.width)×\(display.height)")
-                                .tag(index)
-                        }
-                    }
-                    .frame(maxWidth: 280)
-                    .disabled(engine.isCapturing)
-                }
-            } else {
-                Text("Capturing: Virtual Display \(engine.virtualDisplayManager.virtualDisplayID)")
+            // This Mac's own display, for a PC set to show it (Paired PCs)
+            if engine.availableDisplays.isEmpty {
+                Text(engine.errorMessage != nil ? "No permission" : "Loading displays…")
+                    .foregroundStyle(.secondary)
                     .font(.caption)
-                    .foregroundStyle(.green)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                Picker("This Mac's screen:", selection: $engine.selectedDisplayIndex) {
+                    ForEach(
+                        Array(engine.availableDisplays.enumerated()),
+                        id: \.offset
+                    ) { index, display in
+                        Text("Display \(display.displayID) — \(display.width)×\(display.height)")
+                            .tag(index)
+                    }
+                }
+                .frame(maxWidth: 320)
+                .help("What a PC set to show this Mac's screen shows (Paired PCs)")
             }
 
             // Refresh displays
@@ -371,14 +379,15 @@ struct ContentView: View {
                 }
             } label: {
                 Label(
-                    engine.isCapturing ? "Stop Capture" : "Start Capture",
+                    engine.isCapturing ? "Stop" : "Start",
                     systemImage: engine.isCapturing ? "stop.circle.fill" : "play.circle.fill"
                 )
             }
             .buttonStyle(.borderedProminent)
             .tint(engine.isCapturing ? .red : .accentColor)
-            .disabled(!engine.isCapturing && engine.availableDisplays.isEmpty
-                       && !engine.virtualDisplayManager.isActive)
+            .disabled(!engine.isCapturing && engine.availableDisplays.isEmpty)
+            .help(engine.isCapturing ? "Stop sharing: the PCs disconnect and their screens go"
+                                     : "Share this Mac: PCs connect, pair, and get screens")
         }
     }
 
@@ -437,26 +446,26 @@ struct ContentView: View {
                                     .font(.caption)
                                     .foregroundStyle(.tertiary)
 
-                            } else if engine.isCapturing {
+                            } else if engine.isCapturing && !engine.screens.isEmpty {
                                 ProgressView()
                                 Text("Waiting for frames…")
                                     .foregroundStyle(.secondary)
 
-                            } else if engine.virtualDisplayManager.isActive {
+                            } else if engine.isCapturing {
                                 Image(systemName: "display.2")
                                     .font(.system(size: 48))
                                     .foregroundStyle(.green.opacity(0.6))
-                                Text("Virtual display ready — press Start Capture")
+                                Text(verbatim: "Waiting for PCs — on a PC, start the receiver and choose ‘\(engine.identity.name)’")
                                     .foregroundStyle(.secondary)
-                                Text("Tip: Arrange it in System Settings → Displays first")
+                                Text("Each PC that connects gets a screen; arrange them in System Settings → Displays")
                                     .font(.caption)
                                     .foregroundStyle(.tertiary)
 
                             } else {
-                                Image(systemName: "display.trianglebadge.exclamationmark")
+                                Image(systemName: "display.2")
                                     .font(.system(size: 48))
                                     .foregroundStyle(.tertiary)
-                                Text("Create a virtual display or select a display, then press Start Capture")
+                                Text("Press Start to share this Mac with your PCs")
                                     .foregroundStyle(.secondary)
                             }
                         }

@@ -281,14 +281,18 @@ struct PairRejectPayload {
 
 // ── Pointer (docs/SMOOTHNESS.md, step 1) ────────────────────────────────────
 
-/// RECEIVER_CAPS payload (Windows → Mac, 8 bytes). Sent once the session is
-/// encrypted, and again whenever it changes.
+/// RECEIVER_CAPS payload (Windows → Mac, 20 bytes; 8 before SCREENS.md S2,
+/// and a Mac before S2 reads only those). Sent once the session is encrypted,
+/// and again whenever it changes.
 struct ReceiverCapsPayload {
     uint32_t flags = 0;
     uint32_t refreshHz = 0;          // the screen showing the picture (step 7): the Mac streams
                                      // at most this many frames per second; 0 = unknown
+    uint32_t pixelsWide = 0;         // S2: that screen in pixels, and its scale in percent
+    uint32_t pixelsHigh = 0;         // (150 = 150 %): the Mac makes this PC's screen the
+    uint32_t scalePercent = 0;       // same logical size. 0 = unknown
 };
-static_assert(sizeof(ReceiverCapsPayload) == 8, "ReceiverCapsPayload must be 8 bytes");
+static_assert(sizeof(ReceiverCapsPayload) == 20, "ReceiverCapsPayload must be 20 bytes");
 constexpr uint32_t CAP_LOCAL_CURSOR = 1 << 0;   // we draw the pointer: capture without it
 constexpr uint32_t CAP_PARITY       = 1 << 1;   // send VIDEO_PARITY: we rebuild lost fragments (step 5)
 constexpr uint32_t CAP_PACING       = 1 << 2;   // spread each frame's datagrams over ~1 ms (step 5)
@@ -326,6 +330,10 @@ enum DisplayStateKind : uint8_t {
     DISPLAY_KEPT     = 5,   // the Mac's user kept it on the other PC (D6): Enter asks again
     DISPLAY_RECONNECTING = 6,   // kept for the PC that showed it, which lost its connection (D8):
                                 // Enter shows it here instead
+    // SCREENS.md S2, to a PC with HELLO feature bit 5:
+    DISPLAY_OWN_SCREEN = 7,     // this PC shows a screen of its own; the name: the PC whose mouse
+                                // and keyboard reach the Mac ("" = this one)
+    DISPLAY_FULL = 8,           // the Mac shows all the screens it can; the name: the PCs that show them
 };
 
 /// DISPLAY_STATE payload (Mac → Windows, 68 bytes, only after authentication).
