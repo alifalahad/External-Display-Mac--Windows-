@@ -158,8 +158,7 @@ void ReceiverApp::handleListInput() {
                 if (receiver_->takeDisplay()) setNote("");
             } else if (input.kind == Kind::Key && input.key == VK_F3 && receiver_ && !controlAllowed_.load()) {
                 // D6: F3 has nothing to switch on (S2: nor while another PC has the mouse and keyboard)
-                showNotice(watchingPc_.empty() ? ViewOnlyNotice(macName_) : WatchingNotice(watchingPc_, macName_),
-                           PipelineClock::NowUs());
+                showNotice(watchingNotice(), PipelineClock::NowUs());
             }
             continue;   // otherwise a session: those were for the Mac
         }
@@ -535,31 +534,70 @@ void ReceiverApp::updateGoodbye(int64_t nowUs) {
 
 void ReceiverApp::updateRights(int64_t nowUs) {
     if (!receiver_) return;
+    using Control = StreamReceiver::Control;
     const StreamReceiver::Rights rights = receiver_->rights();
-    // SCREENS.md S2: another PC uses the Mac's mouse and keyboard while this one
-    // shows its own screen: it watches, as a view-only PC does
-    const std::string watching = receiver_->controllingPc();
-    const bool control = (!rights.known || rights.control) && watching.empty();   // a Mac before D6 allows everything
+    const bool mayControl = !rights.known || rights.control;   // a Mac before D6 allows everything
     const bool clipboard = !rights.known || rights.clipboard;
-    if (control != controlAllowed_.load() || watching != watchingPc_) {
+    // Who has the Mac's mouse and keyboard. S3: the Mac says it (CONTROL_STATE),
+    // and what it said last holds while the connection is made again. S2:
+    // DISPLAY_STATE 7 names the PC that has them while this one shows its own screen.
+    const StreamReceiver::ControlInfo info = receiver_->control();
+    const Control previous = controlState_;
+    bool controlNews = false;
+    if (info.state != Control::Unknown && info.serial != controlSerial_) {
+        controlNews = true;
+        controlSerial_ = info.serial;
+        controlState_ = info.state;
+        controlOther_ = info.otherPc;
+        controlSinceUs_ = nowUs;
+    }
+    const bool s3 = controlState_ != Control::Unknown;
+    const bool here = s3 ? controlState_ == Control::Here : receiver_->controllingPc().empty();
+    const std::string watching = here ? std::string() : s3 ? controlOther_ : receiver_->controllingPc();
+    const bool control = mayControl && here;
+    if (control != controlAllowed_.load() || watching != watchingPc_ || controlNews) {
         const bool changed = control != controlAllowed_.load();
         controlAllowed_.store(control);
         watchingPc_ = watching;
-        // View only, or watching: F3 has nothing to switch on, and nothing is captured
+        // View only, or another PC has the mouse and keyboard: F3 has nothing to switch on, and nothing is captured
         if (!control && input_) {
-            if (!watching.empty() && input_->isEnabled()) resumeInput_ = true;
+            if (mayControl && input_->isEnabled()) resumeInput_ = true;   // watching: back on once this PC has control
             input_->setEnabled(false);
         }
         window_.SetInputCapture(control ? input_.get() : nullptr);
-        if (!watching.empty()) {
-            LOG_INFO("Input") << "Watching: '" << watching << "' uses the Mac's mouse and keyboard";
-            showNotice(WatchingNotice(watching, macName_), nowUs);
-        } else if (changed && control && resumeInput_ && input_) {
-            // S2: the PC that controlled the Mac left: this one has the mouse and keyboard now
+        if (changed && control && (resumeInput_ || askedForControl_) && input_) {
+            // S2: the PC that controlled the Mac left; S3: also this PC's F9
             resumeInput_ = false;
+            askedForControl_ = false;
             input_->setEnabled(true);
             LOG_INFO("Input") << "This PC uses the Mac's mouse and keyboard now";
             showNotice(ControlNotice(macName_), nowUs);
+        } else if (!mayControl) {
+            if (changed) {
+                LOG_INFO("Input") << "View only: the Mac does not take this PC's mouse and keyboard";
+                showNotice(ViewOnlyNotice(macName_), nowUs);
+            }
+        } else if (s3 && controlNews) {
+            ControlNoticeKind kind = ControlNoticeKind::Watching;
+            switch (controlState_) {
+                case Control::Here:    kind = ControlNoticeKind::Here; break;
+                case Control::Other:   kind = previous == Control::Here ? ControlNoticeKind::Lost : ControlNoticeKind::Watching; break;
+                case Control::Asking:  kind = ControlNoticeKind::Asking; break;
+                case Control::Refused: kind = ControlNoticeKind::Refused; break;
+                case Control::Away:    kind = ControlNoticeKind::Away; break;
+                case Control::Nobody:  kind = ControlNoticeKind::Nobody; break;
+                default: break;
+            }
+            // Here again without a change (the connection was made again): nothing to say
+            if (kind != ControlNoticeKind::Here || changed) {
+                if (kind == ControlNoticeKind::Here) askedForControl_ = false;
+                if (kind == ControlNoticeKind::Refused || kind == ControlNoticeKind::Lost) askedForControl_ = false;
+                LOG_INFO("Input") << ControlStateNotice(kind, controlOther_, macName_);
+                showNotice(ControlStateNotice(kind, controlOther_, macName_), nowUs);
+            }
+        } else if (!s3 && !watching.empty()) {
+            LOG_INFO("Input") << "Watching: '" << watching << "' uses the Mac's mouse and keyboard";
+            showNotice(WatchingNotice(watching, macName_), nowUs);
         } else if (changed) {
             LOG_INFO("Input") << (control ? "The Mac takes this PC's mouse and keyboard again"
                                           : "View only: the Mac does not take this PC's mouse and keyboard");
@@ -574,6 +612,76 @@ void ReceiverApp::updateRights(int64_t nowUs) {
     if (noticeUntilUs_ && nowUs >= noticeUntilUs_) {   // the notice has been up long enough
         noticeUntilUs_ = 0;
         forceRender_ = true;
+    }
+}
+
+std::string ReceiverApp::watchingNotice() const {
+    const StreamReceiver::Rights rights = receiver_ ? receiver_->rights() : StreamReceiver::Rights{};
+    if (rights.known && !rights.control) return ViewOnlyNotice(macName_);
+    switch (controlState_) {   // S3: what the Mac said last
+        case StreamReceiver::Control::Unknown:
+            return watchingPc_.empty() ? ViewOnlyNotice(macName_) : WatchingNotice(watchingPc_, macName_);
+        case StreamReceiver::Control::Away:
+            return ControlStateNotice(ControlNoticeKind::Away, controlOther_, macName_);
+        case StreamReceiver::Control::Nobody:
+            return ControlStateNotice(ControlNoticeKind::Nobody, controlOther_, macName_);
+        case StreamReceiver::Control::Asking:
+            return ControlStateNotice(ControlNoticeKind::Asking, controlOther_, macName_);
+        default:
+            return ControlStateNotice(ControlNoticeKind::Watching, controlOther_, macName_);
+    }
+}
+
+std::string ReceiverApp::controlOverlayText() const {
+    const StreamReceiver::Rights rights = receiver_ ? receiver_->rights() : StreamReceiver::Rights{};
+    if (rights.known && !rights.control) return "view only";
+    const std::string other = "‘" + controlOther_ + "’";
+    switch (controlState_) {
+        case StreamReceiver::Control::Here:    return "this PC";
+        case StreamReceiver::Control::Other:   return other + " (F9 asks)";
+        case StreamReceiver::Control::Asking:  return other + ", the Mac's user is asked";
+        case StreamReceiver::Control::Refused: return other + " (kept; F9 asks again)";
+        case StreamReceiver::Control::Away:    return other + ", lost its connection (F9 takes)";
+        case StreamReceiver::Control::Nobody:  return "nobody (F9 takes)";
+        default:   // a Mac before S3
+            return watchingPc_.empty() ? std::string("this PC") : "‘" + watchingPc_ + "’";
+    }
+}
+
+void ReceiverApp::handleControlKey(int64_t nowUs) {
+    if (!window_.TakeControlRequest()) return;
+    // Only over a Mac's picture: on the list and the cards F9 means nothing
+    if (!receiver_ || currentPhase() != AppPhase::Streaming) return;
+    using Control = StreamReceiver::Control;
+    const StreamReceiver::Rights rights = receiver_->rights();
+    if (rights.known && !rights.control) {
+        showNotice(ViewOnlyNotice(macName_), nowUs);
+        return;
+    }
+    switch (controlState_) {
+        case Control::Unknown:   // a Mac before S3 says nothing about it
+            showNotice(ControlStateNotice(receiver_->controllingPc().empty() ? ControlNoticeKind::Already
+                                                                              : ControlNoticeKind::OlderMac,
+                                          {}, macName_), nowUs);
+            return;
+        case Control::Here:
+            showNotice(ControlStateNotice(ControlNoticeKind::Already, {}, macName_), nowUs);
+            return;
+        case Control::Asking:
+            showNotice(ControlStateNotice(ControlNoticeKind::Asking, controlOther_, macName_), nowUs);
+            return;
+        default:
+            break;
+    }
+    // As D4's Enter: a key pressed just as control moved is not an answer to it
+    if (nowUs - controlSinceUs_ < kTakeArmUs) {
+        LOG_DEBUG("Input") << "F9 just as control moved: not counted";
+        return;
+    }
+    if (receiver_->requestControl()) {
+        askedForControl_ = true;
+        LOG_INFO("Input") << "F9: asking " << (macName_.empty() ? std::string("the Mac") : macName_)
+                          << " for its mouse and keyboard";
     }
 }
 
@@ -640,6 +748,11 @@ std::string ReceiverApp::endSession() {
     controlAllowed_.store(true);   // D6: the next Mac says for itself
     watchingPc_.clear();           // S2: so does who controls it
     resumeInput_ = false;
+    controlState_ = StreamReceiver::Control::Unknown;   // S3
+    controlSerial_ = 0;                                  // the next receiver counts from the start
+    controlOther_.clear();
+    controlSinceUs_ = 0;
+    askedForControl_ = false;
     clipboardAllowed_.store(true);
     elsewhereSinceUs_ = 0;
     macName_.clear();
@@ -1005,6 +1118,7 @@ void ReceiverApp::run() {
         checkFirstContact(PipelineClock::NowUs());   // D8
         updateGoodbye(PipelineClock::NowUs());   // D6
         updateRights(PipelineClock::NowUs());
+        handleControlKey(PipelineClock::NowUs());   // S3: F9
         if (clipboard_) clipboard_->poll();
         if (input_) input_->flushPendingMove();
         decodePending();
@@ -1194,7 +1308,7 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         if (phase != AppPhase::WaitingForApproval) codeSent_ = false;   // approved, or the connection dropped
         // D6: the picture appears on a view-only PC: say so once
         if (phase == AppPhase::Streaming && !controlAllowed_.load()) {
-            showNotice(watchingPc_.empty() ? ViewOnlyNotice(macName_) : WatchingNotice(watchingPc_, macName_), nowUs);
+            showNotice(watchingNotice(), nowUs);
         }
         lastPhase_ = phase;
         phaseSinceUs_ = nowUs;
@@ -1456,7 +1570,7 @@ void ReceiverApp::updateOverlay(int64_t nowUs) {
                  MulDiv(100, static_cast<int>(window_.GetDpi()), 96),
                  localPointerWanted_ && renderer_->CanDrawPointer() ? L"drawn here" : L"in the video",
                  renderer_->PresentsImmediately() ? L"at once" : L"on refresh");
-        in.connection = line;
+        in.connection = std::wstring(line) + L"\nMouse and keyboard: " + WidenUtf8(controlOverlayText());   // S3
     } else {
         in.connection = options_.testPattern ? L"Test pattern (no Mac connection)" : L"Looking for a Mac";
     }

@@ -73,7 +73,7 @@ Checked in the code after DEVICES.md D9 (commit 32e1e00).
 | 3 | The size of the screen | Chosen by hand on the Mac (the *Resolution* picker), the same for every PC | S2 (done) |
 | 4 | The screen's identity | Every PC gets the same name ("External Display (Windows)") and serial number 0. macOS cannot tell the PCs apart, so it cannot remember where each PC's screen goes | S2 (done) |
 | 5 | Mirror or extend | One choice on the Mac (the *Display* picker), for the one PC that shows | S2 (done) |
-| 6 | Mouse and keyboard with several PCs | Only the PC that shows the display controls. Control cannot move while the other PCs keep their picture | S3 |
+| 6 | Mouse and keyboard with several PCs | Only the PC that shows the display controls. Control cannot move while the other PCs keep their picture | S3 (done) |
 | 7 | Two PCs see the same screen | Not possible | S4 |
 | 8 | The Mac's window | Statistics for one stream. No list of screens | S5 |
 | 9 | PCs that only watch | The Mac may go to sleep: the app allows idle system sleep, and only forwarded input counts as activity | S5 |
@@ -127,7 +127,7 @@ top of those:
 |---|---|---|---|---|---|
 | S1 | Research: how many screens this Mac carries | **measured here: encoders and displays; capture, sleep and Wi-Fi to measure on your Mac and PCs** | the limits, measured | S–M | the Mac on mains power; both PCs for 20 min |
 | S2 | A screen for each PC | **done here, to test on the Mac and 2 PCs** | every PC its own screen, at its own size | L | 1 Mac, 2 PCs |
-| S3 | One PC controls, the others watch | to do | control moves with F9; no fights over the pointer | M | 1 Mac, 2 PCs |
+| S3 | One PC controls, the others watch | **done here, to test on the Mac and 2 PCs** | control moves with F9; no fights over the pointer | M | 1 Mac, 2 PCs |
 | S4 | Watch another screen | to do | presentations, help, the Mac's own screen on a PC | M | 1 Mac, 2 PCs |
 | S5 | The Mac as a hub | to do | the list of screens, sending windows, staying awake | M | 1 Mac, 1–2 PCs |
 | S6 | Two monitors on one PC *(optional)* | to do | two screens for one PC | M | a PC with two monitors |
@@ -308,6 +308,52 @@ myself. From the PCs, send the two `bench-*-summary.txt` files.
 ## S3 — One PC controls, the others watch
 
 **Prompt:** `Start S3`
+
+**Status: done here, to test on the Mac and two PCs** (the checklist in
+[docs/TESTING.md](docs/TESTING.md#one-pc-controls-the-others-watch-screensmd-s3)). What was built:
+- **Control is its own state** on the Mac (`StreamSender`, rules in `ControlPolicy`), by device,
+  no longer "the first screen". It stays with its PC while that PC shows its screen, and while its
+  screen is kept after it dropped (D8: "away"; before, it went to the next PC at once). When the
+  PC leaves for good or is made view only, the PC that has shown its screen longest and may
+  control gets it.
+- **F9** on a PC sends CONTROL_REQUEST (feature bit 6). Per PC on the Mac (Paired PCs, *Mouse
+  and keyboard*): *F9 takes them*, *F9 asks me first* (the question "‘C’ wants the mouse and
+  keyboard", *Keep them* / *Give them*, 60 s), or *never* (view only). F9 is never sent to the Mac
+  as a key, and counts only 0.75 s after control last moved.
+- **Free after a pause:** with nobody in control, its PC away, or 2 minutes without its input (a
+  setting: 1, 2, 5, 10 minutes or never), F9 takes control without asking.
+- **What every PC hears:** CONTROL_STATE (here, another PC, asking, kept, away, nobody), and
+  DISPLAY_STATE 7 / PERMISSIONS for PCs before S3 as in S2. Its notices: "Watching: ‘A’ … F9 = ask
+  for them", "‘B’ has the mouse and keyboard on … now. F9 = ask for them back", "Asking …'s user
+  …", "…'s user kept …", "‘A’ lost its connection … F9 = take …", "Nobody uses …", "…'s app is
+  older" (a Mac before S3).
+- **On the Mac:** the pointer moves to the middle of the screen of the PC that gets control and
+  the keyboard focus to the front window there (`ControlHandover`, Accessibility); the keys and
+  buttons the other PC still held are let go first (`InputInjector.releaseAll`). The notice
+  "‘B’ has the mouse and keyboard now (from ‘A’; F9 on that PC)" with *Give back*; the screens
+  list says who has control (and "kept while it reconnects"); every move between two PCs and every
+  refusal is in the security record.
+- **Tests:** Mac 141 (`ControlTests`, 8); Windows AppLogic 321, Network 135, Identity 68; the loopback
+  `s3-control` (three PCs: F9 at once in about 11 ms, Give back, asked and kept, asked and given,
+  free after a pause, away and back, taken at once while away, passed on, view only refused; only
+  the controller's input and clipboard taken; longest frame gap while control moved 28 ms) and
+  `s2-screens` with control kept for a PC that dropped; the same with the 32-bit receiver (5 of 5,
+  gaps up to 66 ms). The whole loopback suite: 34 of 36 at first, the two others (`d9-attacks`,
+  `s3-control`) failing the 100 ms gap check while this 8 GB Mac swapped 3–4 GB: `s3-control`
+  passed alone, and `d9-attacks` failed the same way built from S2's commit, so it is this Mac's
+  memory, not S3. Older apps: the S2 Mac with this PC (pair, paired, D4 hand-off, `s2-full`), the
+  S2 PC with this Mac (the same; in `s2-screens` exactly the two expected differences: control is
+  kept for a PC that drops instead of passing to B at once), the 0.1.0 receiver with this Mac and
+  beside a new one: all pass. `tools/screens-bench.sh control` on this
+  Mac's real displays, with the app's code (Accessibility allowed): the pointer exactly in the
+  middle of each PC's screen; the keyboard focus moved to the other app's window there in 47–95 ms;
+  typing from the PC in control landed only in the focused window; a held button and key let go;
+  a PC's click focused the window on its own screen in 8 ms; a leaving PC's window back on the
+  built-in display (S2's `WindowRescuer`, checked here for the first time).
+- **Not checked yet:** the app's real engine against the receivers
+  (`EXDP_REAL_CAPTURE=1 tests/integration/run-loopback.sh 20`: real virtual displays captured with
+  ScreenCaptureKit, the S2 part never seen working here). It is built and waits for Screen
+  Recording and Accessibility for "Loopback Mac".
 
 **Why.** Row 6. The Mac has one pointer and one keyboard focus, and the licence allows one
 controlling device at a time. Without rules, two people fight over the pointer.

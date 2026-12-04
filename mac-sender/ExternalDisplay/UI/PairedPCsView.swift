@@ -6,6 +6,8 @@
 // (off: view only, the Mac ignores its input), the clipboard, connect on its
 // own (off: the Mac asks each time), take the display without asking. Forget
 // disconnects it at once. Changes apply at once, also to a connected PC.
+// SCREENS.md S3: its mouse and keyboard on F9: at once, ask first, or never
+// (view only); and for every PC, how long until control is free.
 // Names come from the network: shown verbatim, never as Markdown.
 // =============================================================================
 
@@ -40,13 +42,30 @@ struct PairedPCsView: View {
                 }
             }
             Divider()
-            HStack {
-                Button("Pair a new PC…") { engine.sender.openPairing() }
-                    .disabled(engine.sender.pairingStatus.open)
-                Spacer()
-                Text("Changes apply at once, also to a PC that is connected.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("The mouse and keyboard are free after")
+                    Picker("Free after", selection: $engine.controlFreeAfterMinutes) {
+                        Text("1 minute").tag(1)
+                        Text("2 minutes").tag(2)
+                        Text("5 minutes").tag(5)
+                        Text("10 minutes").tag(10)
+                        Text("never").tag(0)
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    Text("without input from the PC that has them: F9 on another PC then takes them without asking.")
+                        .lineLimit(2)
+                }
+                .font(.caption)
+                HStack {
+                    Button("Pair a new PC…") { engine.sender.openPairing() }
+                        .disabled(engine.sender.pairingStatus.open)
+                    Spacer()
+                    Text("Changes apply at once, also to a PC that is connected.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(12)
         }
@@ -92,8 +111,14 @@ struct PairedPCsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 16) {
-                Toggle("Mouse and keyboard", isOn: permission(device, \.control))
-                    .help("Off: view only. The Mac ignores this PC's mouse and keyboard, and the PC shows “view only”.")
+                Picker("Mouse and keyboard:", selection: controlChoice(device)) {
+                    Text("F9 takes them").tag(ControlChoice.atOnce)
+                    Text("F9 asks me first").tag(ControlChoice.askFirst)
+                    Text("never (view only)").tag(ControlChoice.never)
+                }
+                .fixedSize()
+                .help("When another PC has the mouse and keyboard, F9 on this PC asks for them. View only: the Mac "
+                      + "ignores this PC's mouse and keyboard, and the PC shows “view only”.")
                 Toggle("Clipboard", isOn: permission(device, \.clipboard))
                     .help("Copy and paste between this PC and the Mac")
                 Toggle("Connects on its own", isOn: permission(device, \.connectsOnItsOwn))
@@ -144,6 +169,22 @@ struct PairedPCsView: View {
         }
         if device.pcName != device.name { parts.append("calls itself “\(device.pcName)”") }
         return parts.joined(separator: " · ")
+    }
+
+    /// Its mouse and keyboard on F9 (SCREENS.md S3)
+    enum ControlChoice: Hashable { case atOnce, askFirst, never }
+
+    /// The picker: view only, ask first, or at once (two settings), saved at once
+    private func controlChoice(_ device: PairingManager.PairedDeviceInfo) -> Binding<ControlChoice> {
+        Binding(get: {
+                    !device.permissions.control ? .never : device.permissions.askBeforeTakingControl ? .askFirst : .atOnce
+                },
+                set: { choice in
+                    var permissions = device.permissions
+                    permissions.control = choice != .never
+                    permissions.askBeforeTakingControl = choice == .askFirst
+                    engine.setPermissions(permissions, for: device.id)
+                })
     }
 
     /// A toggle that saves and applies at once

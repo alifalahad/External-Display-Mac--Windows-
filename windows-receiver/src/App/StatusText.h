@@ -142,6 +142,20 @@ std::string WatchingNotice(const std::string& otherPc, const std::string& macNam
 /// SCREENS.md S2: the PC that controlled the Mac left; this one has its mouse and keyboard now
 std::string ControlNotice(const std::string& macName);
 
+/// SCREENS.md S3: what this PC shows about the Mac's mouse and keyboard
+enum class ControlNoticeKind {
+    Here,       // control came to this PC
+    Lost,       // it went from this PC to otherPc: F9 asks for it back
+    Watching,   // otherPc has it: F9 asks for it
+    Asking,     // F9 sent: the Mac's user decides
+    Refused,    // the Mac's user kept it with otherPc
+    Away,       // otherPc has it but lost its connection: F9 takes it
+    Nobody,     // no PC has it: F9 takes it
+    Already,    // F9 on the PC that has it
+    OlderMac,   // F9 on a Mac whose app is from before S3
+};
+std::string ControlStateNotice(ControlNoticeKind kind, const std::string& otherPc, const std::string& macName);
+
 /// D8: "‘Office PC’", or "another PC named ‘Office PC’ (3f2a)" when the Mac
 /// names a PC as this one is named (it tags it when two share a name)
 std::string OtherPcText(const std::string& otherPc, const std::string& thisPcName);

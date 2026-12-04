@@ -11,10 +11,16 @@
 #   tools/screens-bench.sh encode [seconds]     1–4 encoders at once (about 2 minutes)
 #   tools/screens-bench.sh soak N WxH FPS MIN   N encoders for MIN minutes
 #   tools/screens-bench.sh capture N WxH SEC    N screens captured and encoded
+#   tools/screens-bench.sh control              S3: pointer, focus and typing follow control
 #
 # capture runs as an app of its own, so macOS asks for Screen Recording for
 # "Screens Bench" (System Settings → Privacy & Security → Screen & System Audio
-# Recording). Allow it, then run the same command again. A rebuild asks again.
+# Recording). Allow it, then run the same command again. control needs
+# Accessibility for "Screens Bench" (Privacy & Security → Accessibility) the
+# same way. The app is signed with this Mac's Apple Development certificate
+# when there is one, so an allowed bench stays allowed after a rebuild
+# (SCREENS_BENCH_ADHOC=1: an ad hoc signature, which macOS asks about again
+# after every rebuild).
 # Results: tools/screens-bench/.build/results/<mode>-<time>.txt (capture also
 # writes a .csv with one row a second).
 # =============================================================================
@@ -30,7 +36,9 @@ RESULTS="$BUILD/results"
 # The app's files the bench compiles (BenchLog.swift stands in for App/Log.swift)
 APP_FILES=(Encoder/VideoEncoder.swift Encoder/EncoderConfig.swift Encoder/FrameRate.swift
            Encoder/QualityPreset.swift Performance/HostClock.swift Performance/RollingWindow.swift
-           Performance/ProcessMetrics.swift Display/VirtualDisplayManager.swift Display/ScreenPlan.swift)
+           Performance/ProcessMetrics.swift Display/VirtualDisplayManager.swift Display/ScreenPlan.swift
+           Display/WindowRescuer.swift Input/ControlHandover.swift Input/InputInjector.swift Input/PointerMonitor.swift
+           Network/Protocol.swift)
 
 FORCE=0
 ARGS=()
@@ -38,7 +46,7 @@ for arg in "$@"; do
     if [ "$arg" = "--build" ]; then FORCE=1; else ARGS+=("$arg"); fi
 done
 if [ ${#ARGS[@]} -eq 0 ]; then
-    sed -n '10,13p' "$0" | sed 's/^# *//'
+    sed -n '10,14p' "$0" | sed 's/^# *//'
     exit 1
 fi
 MODE="${ARGS[0]}"
@@ -77,7 +85,16 @@ PLIST
         echo "Build failed (log: $BUILD/build.log)"
         exit 1
     fi
-    codesign --force --sign - "$APP" > /dev/null 2>&1
+    IDENTITY=""
+    if [ "${SCREENS_BENCH_ADHOC:-0}" != 1 ]; then
+        IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -o '"Apple Development[^"]*"' | head -1 | tr -d '"')
+    fi
+    if [ -n "$IDENTITY" ] && codesign --force --sign "$IDENTITY" "$APP" > "$BUILD/sign.log" 2>&1; then
+        echo "Signed with this Mac's Apple Development certificate"
+    else
+        codesign --force --sign - "$APP" > /dev/null 2>&1
+        echo "Signed ad hoc: macOS asks for its permissions again after every rebuild"
+    fi
 fi
 
 mkdir -p "$RESULTS"
@@ -91,6 +108,14 @@ case "$MODE" in
         echo
         echo "Results: $OUT"
         echo "Every second: $CSV"
+        ;;
+    control)
+        echo "Starting Screens Bench as an app (results: $OUT); do not use the Mac for about 15 s…"
+        open -W -n "$APP" --args control --out="$OUT"
+        cat "$OUT"
+        echo
+        echo "Results: $OUT"
+        grep -q '^PASSED' "$OUT"
         ;;
     displays)
         "$BIN" "${ARGS[@]}" --out="$OUT"

@@ -215,6 +215,11 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
         {
             std::lock_guard<std::mutex> lock(m_controlMutex);
             m_controllingPc.clear();                   // S2: so does who controls the Mac
+            if (m_control.state != Control::Unknown) {   // S3: the Mac says it again
+                m_control.state = Control::Unknown;
+                m_control.otherPc.clear();
+                m_control.serial++;
+            }
         }
         m_rightsKnown.store(false);                    // D6: so does what this PC may do
         m_rights.store(exdp::PERM_CONTROL | exdp::PERM_CLIPBOARD);
@@ -343,6 +348,9 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
                     break;
                 case exdp::MessageType::Permissions:    // D6, encrypted
                     handlePermissions(payload);
+                    break;
+                case exdp::MessageType::ControlState:   // S3, encrypted
+                    handleControlState(payload);
                     break;
                 case exdp::MessageType::Access:
                     handleAccess(payload);
@@ -1108,6 +1116,84 @@ std::string StreamReceiver::controllingPc() const {
     return m_controllingPc;
 }
 
+// ── One PC controls, the others watch (SCREENS.md S3) ──────────────────────
+
+void StreamReceiver::handleControlState(const std::vector<uint8_t>& payload) {
+    if (payload.size() < sizeof(exdp::ControlStatePayload)) {
+        LOG_WARN("Net") << "Ignoring a short CONTROL_STATE";
+        return;
+    }
+    exdp::ControlStatePayload p;
+    memcpy(&p, payload.data(), sizeof(p));
+    const std::string other = exdp::SanitizeName(std::string(p.otherName, strnlen(p.otherName, sizeof(p.otherName))));
+    Control state;
+    switch (p.state) {
+        case exdp::CONTROL_HERE:    state = Control::Here; break;
+        case exdp::CONTROL_OTHER:   state = Control::Other; break;
+        case exdp::CONTROL_ASKING:  state = Control::Asking; break;
+        case exdp::CONTROL_REFUSED: state = Control::Refused; break;
+        case exdp::CONTROL_AWAY:    state = Control::Away; break;
+        case exdp::CONTROL_NOBODY:  state = Control::Nobody; break;
+        default:
+            LOG_WARN("Net") << "Ignoring CONTROL_STATE " << int(p.state);
+            return;
+    }
+    Control before;
+    {
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        before = m_control.state;
+        const bool changed = before != state || m_control.otherPc != other;
+        m_control.state = state;
+        m_control.otherPc = other;
+        m_control.serial++;
+        if (!changed && state != Control::Refused) return;
+    }
+    switch (state) {
+        case Control::Here:
+            LOG_INFO("Net") << "This PC has the Mac's mouse and keyboard";
+            break;
+        case Control::Other:
+            LOG_INFO("Net") << "'" << other << "' has the Mac's mouse and keyboard: F9 asks for them";
+            break;
+        case Control::Asking:
+            LOG_INFO("Net") << "The Mac's user is asked whether this PC may have the mouse and keyboard";
+            break;
+        case Control::Refused:
+            LOG_INFO("Net") << "The Mac's user kept the mouse and keyboard with '" << other << "'";
+            break;
+        case Control::Away:
+            LOG_INFO("Net") << "'" << other << "' has the Mac's mouse and keyboard but lost its connection: F9 takes them";
+            break;
+        case Control::Nobody:
+            LOG_INFO("Net") << "No PC has the Mac's mouse and keyboard: F9 takes them";
+            break;
+        default:
+            break;
+    }
+    // The security record: control moved here, or away from here
+    if (state == Control::Here && before != Control::Here && before != Control::Unknown) {
+        SecurityLog::Record("Mouse and keyboard of the Mac at " + m_currentHost + " moved here");
+    } else if (before == Control::Here && state == Control::Other) {
+        SecurityLog::Record("Mouse and keyboard of the Mac at " + m_currentHost + " moved to ‘" + other + "’");
+    }
+}
+
+StreamReceiver::ControlInfo StreamReceiver::control() const {
+    std::lock_guard<std::mutex> lock(m_controlMutex);
+    return m_control;
+}
+
+bool StreamReceiver::requestControl() {
+    if (!isSecure()) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        if (m_control.state == Control::Unknown) return false;   // a Mac before S3 would not answer
+    }
+    LOG_INFO("Net") << "Asking the Mac for its mouse and keyboard (F9)";
+    tcpSendMessage(exdp::MessageType::ControlRequest, nullptr, 0);
+    return true;
+}
+
 bool StreamReceiver::takeDisplay() {
     DisplayElsewhere now = displayElsewhere();
     // S2: a full Mac gives this PC a screen by itself when one is free
@@ -1521,7 +1607,8 @@ void StreamReceiver::sendHello() {
     // and it names the Mac it looks for: another one at this address says so
     extension.features = exdp::FEATURE_MAC_IDENTITY | exdp::FEATURE_DISPLAY_HANDOFF | exdp::FEATURE_DEVICE_RIGHTS |
                          exdp::FEATURE_KEPT_DISPLAY | (m_goodbyeOnly ? exdp::FEATURE_GOODBYE : 0u) |
-                         (m_ownScreen ? exdp::FEATURE_OWN_SCREEN : 0u);
+                         (m_ownScreen ? exdp::FEATURE_OWN_SCREEN : 0u) |
+                         (m_ownScreen && m_controlRequests ? exdp::FEATURE_CONTROL : 0u);
     extension.hasWantedMac = hasWanted;
     extension.wantedMac = wanted;
     const std::vector<uint8_t> records = exdp::EncodeHelloExtension(extension);

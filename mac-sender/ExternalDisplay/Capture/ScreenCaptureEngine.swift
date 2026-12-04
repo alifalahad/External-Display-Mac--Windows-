@@ -14,7 +14,9 @@
 //   - all screens share the encoder: they stream at the frame rate
 //     ScreenPlan allows together, at most what each PC's screen and the
 //     preset allow (FrameRate.choose, docs/SMOOTHNESS.md step 7);
-//   - input and clipboard: from and to the PC that controls the Mac.
+//   - input and clipboard: from and to the PC that controls the Mac; when
+//     control moves (SCREENS.md S3), what the old PC held is let go and the
+//     pointer and keyboard focus go to the new PC's screen (ControlHandover).
 // UI statistics are pulled once per second (diagnosticsTimer), never pushed per frame.
 // =============================================================================
 
@@ -33,6 +35,7 @@ struct ScreenInfo: Equatable, Identifiable {
     var fps: Int
     var showsMac: Bool          // this Mac's own screen
     var controls: Bool          // its PC's mouse and keyboard reach the Mac
+    var away = false            // its PC has control but lost its connection (S3: kept for it)
     var running: Bool
     var encodedFps: Double
     var mbps: Double
@@ -88,6 +91,20 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         }
     }
 
+    /// SCREENS.md S3: the mouse and keyboard are free after this many minutes
+    /// without input from the PC that has them (0: never): F9 on another PC
+    /// then takes them without asking
+    @Published var controlFreeAfterMinutes = UserDefaults.standard.object(forKey: "controlFreeAfterMinutes") as? Int ?? 2 {
+        didSet {
+            guard controlFreeAfterMinutes != oldValue else { return }
+            UserDefaults.standard.set(controlFreeAfterMinutes, forKey: "controlFreeAfterMinutes")
+            sender.setControlFreeAfter(Double(controlFreeAfterMinutes * 60))
+            Log.info(.app, controlFreeAfterMinutes > 0
+                     ? "The mouse and keyboard are free after \(controlFreeAfterMinutes) min without input"
+                     : "The mouse and keyboard are never free by time")
+        }
+    }
+
     /// The size of a PC's screen when the PC does not say its own (an app
     /// before S2), and of the shared screen with one PC at a time
     @Published var defaultScreenWidth = UserDefaults.standard.object(forKey: "defaultScreenWidth") as? Int ?? 1920 {
@@ -133,6 +150,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             self?.sender.resolvePairing(deviceId: deviceId, approved: approved)
         }
         wireScreens()
+        sender.setControlFreeAfter(Double(controlFreeAfterMinutes * 60))   // S3
 
         // ContentView only observes the engine; re-publish nested pairing
         // changes so a request appears the moment a receiver connects.
@@ -155,7 +173,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         stateCancellable = sender.$state
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in self?.updatePreview(streaming: state.isStreaming) }
-        controllerCancellable = sender.$controllerDeviceId
+        controllerCancellable = sender.$controllerDeviceId.combineLatest(sender.$controllerAway)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in DispatchQueue.main.async { self?.publishScreens() } }
     }
@@ -230,6 +248,28 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard self?.shareClipboard == true else { return }   // sharing off: ignore
                 self?.clipboardSync?.receiveRemoteClipboard(data)
+            }
+        }
+        // S3: control moved (network queue): what the old PC held is let go at
+        // once, before the new PC's input; then the pointer and the focus follow
+        sender.onControlMoved = { [weak self] to, from in
+            guard let self else { return }
+            if let from { self.stream(for: from)?.injector.releaseAll() }
+            guard let to else { return }
+            DispatchQueue.main.async { self.controlMoved(to: to) }
+        }
+    }
+
+    /// The pointer to the middle of the screen of the PC that has control now,
+    /// and the keyboard focus to the front window there (SCREENS.md S3). Main
+    /// thread. Nothing while that screen is still being made (the first PC).
+    private func controlMoved(to deviceId: String) {
+        guard let screen = stream(for: deviceId), screen.isRunning, screen.displayID != 0 else { return }
+        let display = screen.displayID
+        ControlHandover.movePointer(toMiddleOf: display)
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let app = ControlHandover.focusFrontWindow(on: display) {
+                Log.info(.input, "Keyboard focus to \(app), the front window on the screen of the PC that has control")
             }
         }
     }
@@ -622,8 +662,8 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             if case .mac = s.source { showsMac = true }
             return ScreenInfo(id: s.key, name: s.name, width: s.isRunning ? s.width : s.requestedSize.width,
                               height: s.isRunning ? s.height : s.requestedSize.height, fps: s.fps, showsMac: showsMac,
-                              controls: s.target == controlling, running: s.isRunning,
-                              encodedFps: es.encodedFps, mbps: es.outputBitrateMbps)
+                              controls: s.target == controlling, away: s.target == controlling && sender.controllerAway,
+                              running: s.isRunning, encodedFps: es.encodedFps, mbps: es.outputBitrateMbps)
         }.sorted { ($0.controls ? 0 : 1, $0.name) < ($1.controls ? 0 : 1, $1.name) }
         if screens != list { screens = list }
     }

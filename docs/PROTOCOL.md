@@ -55,6 +55,8 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x95 | PERMISSIONS | Mac → PC | 8 bytes: flags u32 (bit 0 mouse and keyboard, bit 1 clipboard), reserved u32 ([below](#what-each-pc-may-do-devicesmd-d6)). From D6 on | yes |
 | 0x96 | ACCESS | Mac → PC | 4 bytes: state u8 (1 = the Mac's user is asked whether this PC may connect, 2 = not allowed: the connection closes), 3 reserved. From D6 on | yes |
 | 0x97 | FORGOTTEN | Mac → PC | — : the Mac removed this PC (the connection closes). From D6 on | yes |
+| 0x98 | CONTROL_REQUEST | PC → Mac | — : this PC's user pressed F9: the Mac's mouse and keyboard, please ([below](#one-pc-controls-the-others-watch-screensmd-s3)). From SCREENS.md S3 on, only to a Mac that sent CONTROL_STATE | yes |
+| 0x99 | CONTROL_STATE | Mac → PC | 68 bytes: who has the Mac's mouse and keyboard, and what became of F9 ([below](#one-pc-controls-the-others-watch-screensmd-s3)). From S3 on, only to a PC with feature bit 6 that shows a screen | yes |
 | 0x40 | VIDEO_FRAME | Mac → PC (UDP) | one encrypted datagram: the whole frame | yes |
 | 0x41 | VIDEO_FRAGMENT | Mac → PC (UDP) | encrypted: fragment header (frame no. u32, index u16, total u16) + data | yes |
 | 0x42 | VIDEO_PARITY | Mac → PC (UDP) | encrypted: parity header (below) + XOR of a group of fragments. Only when asked for (RECEIVER_CAPS bit 1) | yes |
@@ -119,7 +121,7 @@ length, or text that is not UTF-8 make the extension invalid, and the handshake 
 | Type | Name | In | Value |
 |---|---|---|---|
 | 0x01 | app version | HELLO, KEY_EXCHANGE | UTF-8, 1–32 bytes, e.g. "0.2.0" |
-| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8); bit 5 = it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7 and 8 (SCREENS.md S2) |
+| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8); bit 5 = it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7 and 8 (SCREENS.md S2); bit 6 = it asks for the Mac's mouse and keyboard with F9 (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3) |
 | 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
 | 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
 | 0x05 | wanted Mac | HELLO | 16 bytes: the ID of the Mac this PC is looking for (from its list or its records; none for a typed address). From D8 on ([below](#several-devices-devicesmd-d8)) |
@@ -477,16 +479,18 @@ user chooses, one PC at a time as above). Its rules:
 - **Its stream.** Each PC that shows a screen has its own video channel: its UDP port, its own
   packet and frame numbers, parity and pacing as it asked, its keyframes and bitrate. One PC's
   losses or keyframe requests touch only its own stream.
-- **Who controls the Mac.** One PC at a time (the macOS licence, and the Mac has one pointer): the
-  first one that shows a screen. Input and clipboard from the others are dropped and counted.
-  The Mac tells every PC with feature bit 5 that shows a screen DISPLAY_STATE 7 with the name of
-  the PC that controls ("" for that PC itself), again whenever that changes. A PC before S2 that
+- **Who controls the Mac.** One PC at a time (the macOS licence, and the Mac has one pointer): at
+  first the first one that shows a screen; from S3 on F9 moves it ([below](#one-pc-controls-the-others-watch-screensmd-s3)).
+  Input and clipboard from the others are dropped and counted. The Mac tells every PC with
+  feature bit 5 that shows a screen DISPLAY_STATE 7 with the name of the PC that controls (""
+  for that PC itself, or when nobody does), again whenever that changes. A PC before S2 that
   reads PERMISSIONS (D6) is told "view only" while another PC controls, and its own permissions
-  again once it does. When the PC that controls leaves (or drops), the next one that has shown a
-  screen longest controls; a PC that comes back is last.
+  again once it does. When the PC that controls leaves for good, the one that has shown a screen
+  longest and may control gets control; a PC that comes back is last.
 - **When a PC leaves.** It said DISCONNECT, or was forgotten: its screen goes at once (the windows
   on it move to the Mac's main screen). It dropped: its screen is kept for 30 s (D8) and it shows
-  it again when it is back, watching.
+  it again when it is back. From S3 on control is kept for it too (above S3: control went to the
+  next PC at once).
 
 | PC | Mac | What happens |
 |---|---|---|
@@ -494,6 +498,56 @@ user chooses, one PC at a time as above). Its rules:
 | before S2 | S2, a screen for each PC | its own screen at the Mac's size; "view only" (D6 and newer) while another PC controls; waits as in D4 when the Mac is full |
 | any | S2, one PC at a time | as in D4–D8 |
 | S2 | before S2 | as in D4–D8: the Mac ignores feature bit 5 and reads only the first 8 bytes of RECEIVER_CAPS |
+
+### One PC controls, the others watch (SCREENS.md S3)
+
+Control is the Mac's mouse, keyboard and clipboard. One PC has it at a time; the other PCs that
+show a screen watch theirs, live.
+
+- **F9.** A PC with feature bit 6 sends CONTROL_REQUEST (no payload) when its user presses F9
+  over the picture, and only to a Mac that has sent it CONTROL_STATE in this connection (a Mac
+  before S3 never does). The PC counts F9 only 0.75 s after control last moved, as D4's Enter.
+  The Mac answers every CONTROL_REQUEST with CONTROL_STATE. What happens is the Mac's setting for
+  that PC (Paired PCs, *Mouse and keyboard*):
+  - *F9 takes them*: control moves at once;
+  - *F9 asks me first*: the Mac's user is asked ("‘C’ wants the mouse and keyboard (‘A’ has
+    them)", *Keep them* / *Give them*); the PC hears state 3, then 1 or 4. No answer in 60 s is
+    *Keep them*;
+  - *never* (view only, D6): nothing moves; the Mac answers with the state as it is and records
+    the refusal in its security record.
+- **Free.** Control is free when nobody has it, when the PC that has it lost its connection (its
+  screen is kept for it, D8: state 5 to the others), or after 2 minutes without its input (a
+  setting on the Mac: 1, 2, 5, 10 minutes or never). F9 then takes it without asking, whatever
+  the setting (view only still never).
+- **Who has it otherwise.** The PC that has control keeps it while it shows its screen, and while
+  its screen is kept for it: it has control again when it is back. When it leaves for good, or is
+  made view only, the PC that has shown a screen longest and may control gets it; with none,
+  nobody (state 6). One PC at a time (D4), control follows the display.
+- **The Mac** moves the pointer to the middle of the screen of the PC that gets control, gives
+  the keyboard focus to the front window on that screen (Accessibility API), and lets go of the
+  keys and buttons the PC that had control still held. It shows "‘B’ has the mouse and keyboard
+  now (from ‘A’)" with *Give back* (when F9 or the Mac's user moved it). Every move between two
+  PCs is in its security record.
+
+CONTROL_STATE (68 bytes, only to a PC with feature bit 6 that shows a screen, whenever control
+changes and as the answer to each CONTROL_REQUEST):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | state: 1 = this PC has control, 2 = the PC named has it (F9 asks), 3 = this PC asked: the Mac's user decides, 4 = the Mac's user kept it with the PC named (or did not answer), 5 = the PC named has it but lost its connection (F9 takes it), 6 = nobody has it (F9 takes it) |
+| 1 | 3 | reserved (0) |
+| 4 | 64 | the other PC's name as the Mac shows it, UTF-8, NUL-padded ("" with 1 and 6) |
+
+A PC with feature bit 5 also gets DISPLAY_STATE 7 with every change, as in S2; a PC that has had
+a CONTROL_STATE goes by that. A state the PC does not know is ignored.
+
+| PC | Mac | What happens |
+|---|---|---|
+| S3 | S3 | as above |
+| S2 (bit 5, no bit 6) | S3 | DISPLAY_STATE 7 only: control comes to it when the PC that has it leaves for good, or with *Give back*; no F9 |
+| before S2 | S3 | as with an S2 Mac: "view only" (D6 and newer) while another PC controls |
+| S3 | S2 | no CONTROL_STATE: F9 says "the Mac's app is older"; as with S2 otherwise |
+| S3 | any, one PC at a time | CONTROL_STATE from an S3 Mac (state 1, or 6 when view only); F9 changes nothing: Enter moves the display (D4) |
 
 ## Encryption (AES-256-GCM)
 

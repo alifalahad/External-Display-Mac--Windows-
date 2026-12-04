@@ -2252,7 +2252,8 @@ void Move(TestPc& pc, int count) {
 /// S2 (run-loopback.sh, s2-screens, a Mac with up to 4 screens): three PCs,
 /// each a screen of its own at its size; only A's input counts; C, a PC
 /// before S2 behind a bad link, disturbs nobody; A drops and comes back to its
-/// kept screen, the mouse and keyboard go to B; A leaves for good
+/// kept screen, the mouse and keyboard kept for it (S3); A leaves for good:
+/// they go to B
 int RunScreens(const std::string& host, uint16_t port, const std::string& codeFile) {
     int failures = 0;
     auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
@@ -2315,8 +2316,9 @@ int RunScreens(const std::string& host, uint16_t port, const std::string& codeFi
     Step("A drops");
     from = PipelineClock::NowUs();
     a.rx.disconnect(false);   // no goodbye: its PC slept, the network dropped
-    expect(WaitFor({ &b, &c }, 3000, [&] { return b.rx.controllingPc().empty(); }),
-           "B has the mouse and keyboard once A dropped");
+    expect(WaitFor({ &b, &c }, 3000, [&] {
+               return b.rx.control().state == StreamReceiver::Control::Away && b.rx.controllingPc() == "PC A"; }),
+           "S3: the mouse and keyboard are kept for A while it reconnects (B hears 'PC A' away)");
     Pause({ &b, &c }, 1000);
     report = mac.report({ &b, &c });
     expect(report["kept"] == "PC A", "A's screen is kept for it (kept '" + report["kept"] + "')");
@@ -2326,8 +2328,10 @@ int RunScreens(const std::string& host, uint16_t port, const std::string& codeFi
     const size_t framesBefore = a.frames();
     a.rx.connect(host, port);
     expect(WaitFor(all, 8000, [&] { return a.frames() > framesBefore + 30; }), "A shows its screen again, no code");
-    expect(WaitFor(all, 3000, [&] { return a.rx.controllingPc() == "PC B"; }),
-           "A watches now: 'PC B' has the mouse and keyboard (A hears '" + a.rx.controllingPc() + "')");
+    expect(WaitFor(all, 3000, [&] {
+               return a.rx.control().state == StreamReceiver::Control::Here && a.rx.controllingPc().empty() &&
+                      b.rx.controllingPc() == "PC A"; }),
+           "A has the mouse and keyboard again; B watches 'PC A' (B hears '" + b.rx.controllingPc() + "')");
     to = PipelineClock::NowUs();
     expect(b.longestGapUs(from, to) < 100'000, "no gap over 100 ms for B while A dropped and came back ("
            + std::to_string(int(Ms(b.longestGapUs(from, to)))) + " ms)");
@@ -2344,6 +2348,8 @@ int RunScreens(const std::string& host, uint16_t port, const std::string& codeFi
     expect(report["showing"] == "PC B;PC C" && !Contains(report["screens"], "PC A"),
            "A's screen is gone at once (showing '" + report["showing"] + "', screens '" + report["screens"] + "')");
     expect(b.longestGapUs(from, to) < 100'000, "no gap over 100 ms for B when A left");
+    expect(WaitFor({ &b, &c }, 3000, [&] { return b.rx.control().state == StreamReceiver::Control::Here; }),
+           "A left for good: B has the mouse and keyboard");
     Move(b, 3);
     Pause({ &b, &c }, 500);
     report = mac.report({ &b, &c });
@@ -2419,6 +2425,194 @@ int RunScreensFull(const std::string& host, uint16_t port, const std::string& co
     return failures == 0 ? 0 : 1;
 }
 
+// ── One PC controls, the others watch (SCREENS.md S3) ──────────────────────
+
+bool Controls(TestPc& pc, StreamReceiver::Control state, const std::string& other = {}) {
+    const StreamReceiver::ControlInfo info = pc.rx.control();
+    return info.state == state && info.otherPc == other;
+}
+
+std::string ControlText(TestPc& pc) {
+    static const char* names[] = { "unknown", "here", "other", "asking", "refused", "away", "nobody" };
+    const StreamReceiver::ControlInfo info = pc.rx.control();
+    return std::string(names[static_cast<int>(info.state)]) + (info.otherPc.empty() ? "" : " '" + info.otherPc + "'");
+}
+
+/// S3 (run-loopback.sh, s3-control, a Mac with up to 4 screens, control free
+/// after 3 s without input, screens kept 20 s): A and B take control at once
+/// with F9, C asks the Mac's user first. Only the PC in control has its input
+/// and clipboard taken; F9 moves control within 50 ms; Give back; the Mac's
+/// user keeps it, then gives it; free after a pause; kept for a PC that drops
+/// (away) and taken at once then; a PC that leaves passes it on; view only
+/// refused. No PC's frames show a gap over 100 ms while control moves.
+int RunControl(const std::string& host, uint16_t port, const std::string& codeFile) {
+    using Control = StreamReceiver::Control;
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    for (TestPc* pc : { &a, &b, &c }) pc->rx.setScreenSize(1280, 720, 100);
+    std::vector<TestPc*> all = { &a, &b, &c };
+
+    Step("pairing three PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, { &a, &b }), "PC B pairs");
+    expect(OpenPairing(openFile), "pairing opened for C");
+    c.rx.connect(host, port);
+    expect(PairWithCode(c, codeFile, all), "PC C pairs");
+    expect(WaitFor(all, 15000, [&] { return a.frames() > 60 && b.frames() > 60 && c.frames() > 60; }),
+           "all three show their screens");
+    expect(mac.command(all, "rights PC C|askControl=1"), "C set to 'F9 asks me first'");
+
+    Step("A controls, B and C watch");
+    expect(WaitFor(all, 3000, [&] {
+               return Controls(a, Control::Here) && Controls(b, Control::Other, "PC A") && Controls(c, Control::Other, "PC A"); }),
+           "A has the mouse and keyboard; B and C watch 'PC A' (A " + ControlText(a) + ", B " + ControlText(b) +
+           ", C " + ControlText(c) + ")");
+    Move(a, 5);
+    Move(b, 7);
+    Move(c, 3);
+    a.rx.sendClipboardData("from A");
+    b.rx.sendClipboardData("from B");
+    Pause(all, 1000);
+    auto report = mac.report(all);
+    expect(report["inputBy"] == "PC A:5", "only A's input is taken (inputBy '" + report["inputBy"] + "')");
+    expect(Count(report, "inputDropped") == 10, "B's 7 and C's 3 are dropped and counted (" + report["inputDropped"] + ")");
+    expect(Count(report, "clipboardDelivered") == 1 && Count(report, "clipboardDropped") == 1,
+           "only A's clipboard is taken, B's is dropped (" + report["clipboardDelivered"] + " / " + report["clipboardDropped"] + ")");
+    expect(report["controller"] == "PC A", "the Mac: 'PC A' has control ('" + report["controller"] + "')");
+
+    const int64_t sectionUs = PipelineClock::NowUs();
+    Step("F9 on B: at once");
+    int64_t t0 = PipelineClock::NowUs();
+    expect(b.rx.requestControl(), "B sends CONTROL_REQUEST");
+    expect(WaitFor(all, 2000, [&] {
+               return Controls(b, Control::Here) && Controls(a, Control::Other, "PC B") && Controls(c, Control::Other, "PC B"); }),
+           "B has them; A and C watch 'PC B' (A " + ControlText(a) + ", C " + ControlText(c) + ")");
+    const int64_t moveUs = PipelineClock::NowUs() - t0;
+    std::printf("[Client] F9 on B: control moved in %.0f ms\n", Ms(moveUs));
+    expect(moveUs < 50'000, "control moved within 50 ms (" + std::to_string(int(Ms(moveUs))) + " ms)");
+    Move(a, 2);
+    Move(b, 4);
+    Pause(all, 500);
+    report = mac.report(all);
+    expect(report["inputBy"] == "PC A:5;PC B:4", "B's input is taken now, A's dropped (inputBy '" + report["inputBy"] + "')");
+    expect(report["controlMoves"] == "PC A;PC B", "the engine was told: A, then B (" + report["controlMoves"] + ")");
+    expect(report["controlNotice"] == "PC A>PC B giveback", "the Mac's notice offers Give back to A ('" + report["controlNotice"] + "')");
+    expect(Contains(report["security"], "Mouse and keyboard moved to ‘PC B’ from ‘PC A’ (F9 on that PC)"),
+           "the Mac's security record has the move");
+
+    Step("Give back on the Mac");
+    expect(mac.command(all, "giveback"), "Give back clicked");
+    expect(WaitFor(all, 2000, [&] { return Controls(a, Control::Here) && Controls(b, Control::Other, "PC A"); }),
+           "A has them again (A " + ControlText(a) + ", B " + ControlText(b) + ")");
+
+    Step("F9 on C, which asks first: the Mac's user keeps them with A");
+    Move(a, 1);   // A uses them: control is not free
+    expect(c.rx.requestControl(), "C sends CONTROL_REQUEST");
+    expect(WaitFor(all, 2000, [&] { return Controls(c, Control::Asking, "PC A"); }),
+           "C is told the Mac's user decides (C " + ControlText(c) + ")");
+    report = mac.report(all);
+    expect(report["question"] == "PC C" && report["questionKind"] == "control",
+           "the Mac asks: may 'PC C' have the mouse and keyboard ('" + report["question"] + "', " + report["questionKind"] + ")");
+    expect(mac.command(all, "keepcontrol"), "Keep them clicked");
+    expect(WaitFor(all, 2000, [&] { return Controls(c, Control::Refused, "PC A"); }),
+           "C hears they stay with 'PC A' (C " + ControlText(c) + ")");
+    expect(Controls(a, Control::Here), "A still has them");
+
+    Step("F9 on C again: the Mac's user gives them");
+    Move(a, 1);
+    expect(c.rx.requestControl(), "C asks again");
+    expect(WaitFor(all, 2000, [&] { return Controls(c, Control::Asking, "PC A"); }), "C is asked about again");
+    expect(mac.command(all, "givecontrol"), "Give them clicked");
+    expect(WaitFor(all, 2000, [&] {
+               return Controls(c, Control::Here) && Controls(a, Control::Other, "PC C") && Controls(b, Control::Other, "PC C"); }),
+           "C has them; A and B watch 'PC C' (C " + ControlText(c) + ")");
+
+    Step("free after a pause: F9 on A, which asks first now, takes them without a question");
+    expect(mac.command(all, "rights PC A|askControl=1"), "A set to 'F9 asks me first'");
+    Pause(all, 3500);   // C sends nothing for 3.5 s: free after 3 s
+    expect(a.rx.requestControl(), "A sends CONTROL_REQUEST");
+    expect(WaitFor(all, 2000, [&] { return Controls(a, Control::Here); }),
+           "A takes them without a question: C had not used them for 3 s (A " + ControlText(a) + ")");
+    report = mac.report(all);
+    expect(report["question"].empty(), "no question on the Mac ('" + report["question"] + "')");
+
+    Step("A drops: control is kept for it");
+    const int64_t aDropUs = PipelineClock::NowUs();
+    a.rx.disconnect(false);   // no goodbye: its PC slept
+    expect(WaitFor({ &b, &c }, 3000, [&] { return Controls(b, Control::Away, "PC A") && Controls(c, Control::Away, "PC A"); }),
+           "B and C hear 'PC A' lost its connection (B " + ControlText(b) + ")");
+    Move(b, 2);
+    Pause({ &b, &c }, 300);
+    report = mac.report({ &b, &c });
+    expect(report["controller"] == "PC A (away)", "the Mac keeps them for A ('" + report["controller"] + "')");
+    expect(report["inputBy"] == "PC A:7;PC B:4", "nobody's input is taken while A is away (inputBy '" + report["inputBy"] + "')");
+
+    Step("A is back: it has them again");
+    size_t framesBefore = a.frames();
+    a.rx.connect(host, port);
+    expect(WaitFor(all, 8000, [&] { return a.frames() > framesBefore + 30 && Controls(a, Control::Here) &&
+                                           Controls(b, Control::Other, "PC A"); }),
+           "A shows its screen and has the mouse and keyboard again (A " + ControlText(a) + ")");
+
+    Step("A drops again: F9 on C, which asks first, takes them at once");
+    a.rx.disconnect(false);
+    expect(WaitFor({ &b, &c }, 3000, [&] { return Controls(c, Control::Away, "PC A"); }), "C hears A is away");
+    t0 = PipelineClock::NowUs();
+    expect(c.rx.requestControl(), "C sends CONTROL_REQUEST");
+    expect(WaitFor({ &b, &c }, 2000, [&] { return Controls(c, Control::Here) && Controls(b, Control::Other, "PC C"); }),
+           "C has them at once: A had lost its connection (C " + ControlText(c) + ")");
+    std::printf("[Client] F9 on C while A was away: control moved in %.0f ms\n", Ms(PipelineClock::NowUs() - t0));
+    report = mac.report({ &b, &c });
+    expect(report["question"].empty(), "no question on the Mac");
+
+    Step("A is back: it watches C");
+    framesBefore = a.frames();
+    a.rx.connect(host, port);
+    expect(WaitFor(all, 8000, [&] { return a.frames() > framesBefore + 30 && Controls(a, Control::Other, "PC C"); }),
+           "A shows its screen and watches 'PC C' (A " + ControlText(a) + ")");
+
+    Step("C leaves: the PC that has shown its screen longest, B, gets them");
+    const int64_t cLeaveUs = PipelineClock::NowUs();
+    c.rx.disconnect();   // goodbye
+    expect(WaitFor({ &a, &b }, 3000, [&] { return Controls(b, Control::Here) && Controls(a, Control::Other, "PC B"); }),
+           "B has them, A watches 'PC B' (A " + ControlText(a) + ", B " + ControlText(b) + ")");
+
+    Step("view only: B loses them to A, and its F9 changes nothing");
+    expect(mac.command({ &a, &b }, "rights PC B|control=0"), "B set to view only");
+    expect(WaitFor({ &a, &b }, 2000, [&] { const auto r = b.rx.rights(); return r.known && !r.control; }), "B hears 'view only'");
+    expect(WaitFor({ &a, &b }, 2000, [&] { return Controls(a, Control::Here); }),
+           "A has them: B may not (A " + ControlText(a) + ")");
+    b.rx.requestControl();
+    Pause({ &a, &b }, 500);
+    expect(Controls(a, Control::Here) && !Controls(b, Control::Here), "A keeps them");
+    report = mac.report({ &a, &b });
+    expect(Contains(report["security"], "Refused: ‘PC B’ asked for the mouse and keyboard (view only)"),
+           "the refusal is in the Mac's security record");
+
+    Step("no gaps while control moved");
+    const int64_t endUs = PipelineClock::NowUs();
+    const int64_t gapA = a.longestGapUs(sectionUs, aDropUs), gapB = b.longestGapUs(sectionUs, endUs),
+                  gapC = c.longestGapUs(sectionUs, cLeaveUs);
+    std::printf("[Client] longest gaps while control moved: A %.0f ms, B %.0f ms (also while A dropped twice), C %.0f ms\n",
+                Ms(gapA), Ms(gapB), Ms(gapC));
+    expect(gapA < 100'000 && gapB < 100'000 && gapC < 100'000, "no PC's frames show a gap over 100 ms");
+
+    a.rx.disconnect();
+    b.rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 int RunSteady(const std::string& host, uint16_t port, int seconds) {
     int failures = 0;
     auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
@@ -2483,6 +2677,7 @@ int main(int argc, char** argv) {
     if (mode == "d9-attacks") return RunAttacks(host, port, codeFile);   // DEVICES.md D9
     if (mode == "s2-screens") return RunScreens(host, port, codeFile);   // SCREENS.md S2
     if (mode == "s2-full") return RunScreensFull(host, port, codeFile);
+    if (mode == "s3-control") return RunControl(host, port, codeFile);   // SCREENS.md S3
 
     PairingManager pm(Env("EXDP_PC_DIR"));   // "": next to the .exe
     pm.initialize();

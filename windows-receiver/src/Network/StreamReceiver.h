@@ -159,8 +159,32 @@ public:
     /// This PC's screen: pixels and scale (percent), told to the Mac in
     /// RECEIVER_CAPS; a change during a session is sent at once. Any thread.
     void setScreenSize(uint32_t pixelsWide, uint32_t pixelsHigh, uint32_t scalePercent);
-    /// Off: HELLO without feature bit 5, as a PC before S2 (tests). Call before connect().
+    /// Off: HELLO without feature bits 5 and 6, as a PC before S2 (tests). Call before connect().
     void setOwnScreen(bool on) { m_ownScreen = on; }
+
+    // ── One PC controls, the others watch (SCREENS.md S3) ──
+    enum class Control {
+        Unknown,   // the Mac said nothing in this connection (a Mac before S3, or not yet)
+        Here,      // this PC has the Mac's mouse and keyboard
+        Other,     // otherPc has them: F9 asks for them
+        Asking,    // this PC asked: the Mac's user decides (otherPc has them)
+        Refused,   // the Mac's user kept them with otherPc, or did not answer
+        Away,      // otherPc has them but lost its connection: F9 takes them at once
+        Nobody,    // no PC has them: F9 takes them
+    };
+    struct ControlInfo {
+        Control state = Control::Unknown;
+        std::string otherPc;       // as the Mac names it
+        uint32_t serial = 0;       // changes with every CONTROL_STATE and connection; never goes back
+    };
+    /// What the Mac said last about its mouse and keyboard (CONTROL_STATE). Any thread.
+    ControlInfo control() const;
+    /// F9: ask the Mac for its mouse and keyboard (CONTROL_REQUEST). Only in an
+    /// encrypted session with a Mac that said who has them (a Mac before S3
+    /// never does); false otherwise. The answer comes as CONTROL_STATE. Any thread.
+    bool requestControl();
+    /// Off: HELLO without feature bit 6, as a PC before S3 (tests). Call before connect().
+    void setControlRequests(bool on) { m_controlRequests = on; }
 
     /// The Mac turned the last attempt away as busy (another PC pairs first):
     /// this PC tries again every 2 s, keeping its place in the Mac's queue.
@@ -545,8 +569,11 @@ private:
     std::atomic<uint32_t> m_refreshHz{0};
     std::atomic<uint32_t> m_pixelsWide{0}, m_pixelsHigh{0}, m_scalePercent{0};   // S2
     bool m_ownScreen = true;                 // S2: HELLO feature bit 5
+    bool m_controlRequests = true;           // S3: HELLO feature bit 6
     mutable std::mutex m_controlMutex;
     std::string m_controllingPc;             // S2: DISPLAY_STATE 7 (m_controlMutex)
+    ControlInfo m_control;                   // S3: CONTROL_STATE (m_controlMutex)
+    void handleControlState(const std::vector<uint8_t>& payload);
     void sendReceiverCaps();
 
     std::mutex m_sendMutex;   // TCP sends come from network, UI and UDP threads

@@ -416,6 +416,29 @@ static void TestOwnScreenStates() {
     CHECK(p.state == exdp::DISPLAY_OWN_SCREEN && std::string(p.otherName).empty());
 }
 
+/// SCREENS.md S3: CONTROL_REQUEST and CONTROL_STATE (ControlTests.swift checks the same bytes)
+static void TestControlStates() {
+    std::printf("CONTROL_REQUEST and CONTROL_STATE: who has the mouse and keyboard (S3)\n");
+    CHECK(static_cast<uint8_t>(exdp::MessageType::ControlRequest) == 0x98);
+    CHECK(static_cast<uint8_t>(exdp::MessageType::ControlState) == 0x99);
+    CHECK(exdp::CONTROL_HERE == 1 && exdp::CONTROL_OTHER == 2 && exdp::CONTROL_ASKING == 3 &&
+          exdp::CONTROL_REFUSED == 4 && exdp::CONTROL_AWAY == 5 && exdp::CONTROL_NOBODY == 6);
+    // Both only inside the proven session, never in plaintext (D9)
+    CHECK(!exdp::AllowedBeforeProof(0x99));
+    CHECK(!exdp::PlaintextAllowed(exdp::MessageType::ControlRequest));
+    const uint8_t other[9] = { 2, 0, 0, 0, 0x50, 0x43, 0x20, 0x41, 0 };   // 'PC A' has them
+    std::vector<uint8_t> wire(other, other + 9);
+    wire.resize(68, 0);
+    exdp::ControlStatePayload p;
+    CHECK(sizeof(p) == 68);
+    std::memcpy(&p, wire.data(), sizeof(p));
+    CHECK(p.state == exdp::CONTROL_OTHER && std::string(p.otherName) == "PC A");
+    wire.assign(68, 0);
+    wire[0] = 6;   // nobody: no name
+    std::memcpy(&p, wire.data(), sizeof(p));
+    CHECK(p.state == exdp::CONTROL_NOBODY && std::string(p.otherName).empty());
+}
+
 /// DEVICES.md D6: the Mac's bytes (DeviceRightsTests.swift checks the same)
 static void TestDeviceRightsMessages() {
     std::printf("PERMISSIONS, ACCESS, FORGOTTEN: the Mac's bytes (D6)\n");
@@ -440,6 +463,7 @@ int main() {
     TestDisplayStateMessage();
     TestDeviceRightsMessages();
     TestOwnScreenStates();
+    TestControlStates();
     TestReferenceVectors();
     TestAssembly();
     TestRepair();

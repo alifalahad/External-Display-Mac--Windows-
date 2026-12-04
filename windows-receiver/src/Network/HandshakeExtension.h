@@ -56,6 +56,9 @@ constexpr uint32_t FEATURE_KEPT_DISPLAY = 1u << 4;
 /// PC: it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7
 /// and 8 (SCREENS.md S2)
 constexpr uint32_t FEATURE_OWN_SCREEN = 1u << 5;
+/// HELLO: this PC asks for the Mac's mouse and keyboard with F9
+/// (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3)
+constexpr uint32_t FEATURE_CONTROL = 1u << 6;
 
 constexpr size_t MAC_ID_SIZE = 16;
 constexpr size_t MAX_NAME_BYTES = 63;      // as HELLO's 64-byte name field

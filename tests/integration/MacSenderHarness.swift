@@ -45,6 +45,23 @@
 // says (ScreenPlan), with its own encoder and bitrate governor, as the app's
 // engine does. Commands: screens <n>; the report adds inputBy (input taken,
 // per PC), screens (each PC's screen: size and frame rate) and showing
+// SCREENS.md S3, one PC controls: EXDP_CONTROL_FREE_AFTER=<s> shortens the
+// time after which control is free (default 120 s); the rights command takes
+// askControl=1 ("F9 asks me first"); commands:
+//   givecontrol | keepcontrol     the question "may it have the mouse and keyboard?"
+//   giveback                      "Give back" on the notice "‘B’ has the mouse and keyboard now"
+// and the report adds controller (who has control; " (away)" while its PC
+// reconnects), controlMoves (every PC control moved to, in order: what the
+// engine was told; "-" for nobody), controlNotice (the Mac's notice) and
+// questionKind (connect, display or control)
+//
+// The app's own engine (EXDP_REAL_CAPTURE=1, run-loopback.sh's real mode):
+// ScreenCaptureEngine instead of synthetic screens — real virtual displays,
+// ScreenCaptureKit, the app's input, pointer and keyboard-focus handover —
+// started as an app with Screen Recording and Accessibility. Its settings and
+// pairings live in the run's home (CFFIXED_USER_HOME): a screen for each PC,
+// 1280×720 for a PC that says no size, and never the Mac's own clipboard.
+// `harness --check-permissions` asks for both and says whether it has them.
 //
 //   harness <seconds> <code-file> <pairing-dir>
 // =============================================================================
@@ -56,6 +73,15 @@ import CoreMedia
 import Combine
 
 _ = NSApplication.shared   // NSCursor needs AppKit set up
+if CommandLine.arguments.contains("--check-permissions") {   // real mode: asked once, before the runs
+    let screenRecording = CGPreflightScreenCaptureAccess(), accessibility = AXIsProcessTrusted()
+    if !screenRecording { CGRequestScreenCaptureAccess() }
+    if !accessibility {
+        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+    }
+    print("screen-recording=\(screenRecording ? 1 : 0) accessibility=\(accessibility ? 1 : 0)")
+    exit(screenRecording && accessibility ? 0 : 2)
+}
 var pairingFileWatcher: DispatchSourceTimer?   // D5: kept alive for the whole run
 setvbuf(stdout, nil, _IOLBF, 0)   // lines reach the log at once (also if the run is killed)
 
@@ -66,13 +92,30 @@ let pairingDir = URL(fileURLWithPath: args.count > 3 ? args[3] : "pairings")
 let width = 1280, height = 720
 
 let rejectPairings = ProcessInfo.processInfo.environment["EXDP_REJECT"] == "1"
+#if REAL_CAPTURE   // run-loopback.sh's real mode compiles the whole app with -D REAL_CAPTURE
+let realCapture = ProcessInfo.processInfo.environment["EXDP_REAL_CAPTURE"] == "1"
+if realCapture {   // the app's settings, in this run's home
+    UserDefaults.standard.set(true, forKey: "screenForEachPC")
+    UserDefaults.standard.set(1280, forKey: "defaultScreenWidth")
+    UserDefaults.standard.set(720, forKey: "defaultScreenHeight")
+    UserDefaults.standard.set(false, forKey: "shareClipboard")   // the Mac's own clipboard stays out of it
+}
+let engine: ScreenCaptureEngine? = realCapture ? ScreenCaptureEngine() : nil
+let sender = engine?.sender ?? StreamSender()
+#else
+let realCapture = false   // built without the app's engine
 let sender = StreamSender()
+#endif
 sender.advertise = false
 if ProcessInfo.processInfo.environment["EXDP_FORGET_PCS"] == "1" {
     try? FileManager.default.removeItem(at: pairingDir.appendingPathComponent("pairings-v2.json"))
     print("[Harness] forgot every PC")
 }
+#if REAL_CAPTURE
+let pairing = engine?.pairingManager ?? PairingManager(directory: pairingDir)
+#else
 let pairing = PairingManager(directory: pairingDir)
+#endif
 sender.pairingManager = pairing
 let identity = MacIdentity(directory: pairingDir,
                            computerName: ProcessInfo.processInfo.environment["EXDP_MAC_NAME"] ?? "Loopback Mac")
@@ -127,8 +170,12 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {   // the list is publish
 }
 var inputDelivered = 0, clipboardDelivered = 0                  // main queue
 var inputBy: [String: Int] = [:]                                // S2: by device ID (main queue)
-sender.onInputEvent = { device, _ in DispatchQueue.main.async { inputDelivered += 1; inputBy[device, default: 0] += 1 } }
-sender.onClipboardData = { _ in DispatchQueue.main.async { clipboardDelivered += 1 } }
+let engineInput = sender.onInputEvent   // real mode: the engine's InputInjector moves the real pointer
+sender.onInputEvent = { device, event in
+    DispatchQueue.main.async { inputDelivered += 1; inputBy[device, default: 0] += 1 }
+    engineInput?(device, event)
+}
+sender.onClipboardData = { _ in DispatchQueue.main.async { clipboardDelivered += 1 } }   // never the Mac's clipboard
 func deviceId(named name: String) -> String? {
     pairing.pairedDevices.first(where: { $0.name == name || $0.pcName == name })?.id
 }
@@ -150,6 +197,7 @@ func runCommand(_ line: String) {
             case "clipboard": p.clipboard = on
             case "own": p.connectsOnItsOwn = on
             case "askDisplay": p.askBeforeTakingDisplay = on
+            case "askControl": p.askBeforeTakingControl = on   // S3
             default: break
             }
         }
@@ -166,8 +214,14 @@ func runCommand(_ line: String) {
         guard let question = sender.question, question.kind == .connect else { return print("[Harness]   no question") }
         sender.answerConnection(peerId: question.peerId, allow: verb == "allow")
     case "movedisplay", "keepdisplay":
-        guard let question = sender.question, question.kind != .connect else { return print("[Harness]   no question") }
+        guard let question = sender.question, case .takeDisplay = question.kind else { return print("[Harness]   no question") }
         sender.answerDisplay(peerId: question.peerId, allow: verb == "movedisplay")
+    case "givecontrol", "keepcontrol":   // S3
+        guard let question = sender.question, case .takeControl = question.kind else { return print("[Harness]   no question") }
+        sender.answerControl(peerId: question.peerId, allow: verb == "givecontrol")
+    case "giveback":   // S3
+        guard sender.controlNotice?.canGiveBack == true else { return print("[Harness]   no Give back") }
+        sender.giveControlBack()
     case "screens":   // S2: one PC at a time, or a screen for each
         let count = Int(fields.first ?? "") ?? Int(parts.count > 1 ? parts[1] : "") ?? 1
         maxScreens = count
@@ -177,6 +231,7 @@ func runCommand(_ line: String) {
         sender.simulateSleep(seconds: seconds)
     case "report":
         let ns = sender.statsSnapshot()
+        let moves: String = controlMoves.map { $0.map(nameOf) ?? "-" }.joined(separator: ";")
         let report = "inputDelivered=\(inputDelivered)\ninputDropped=\(ns.inputDropped)\n"
             + "clipboardDelivered=\(clipboardDelivered)\nclipboardDropped=\(ns.clipboardDropped)\n"
             + "question=\(sender.question.map { "\($0.name)" } ?? "")\npaired=\(pairedListText())\n"
@@ -186,12 +241,32 @@ func runCommand(_ line: String) {
             + "kept=\(sender.displayKeptFor ?? "")\n"
             + "inputBy=\(inputBy.map { "\(nameOf($0.key)):\($0.value)" }.sorted().joined(separator: ";"))\n"   // S2
             + "screens=\(screensText())\nshowing=\(sender.connectedDevices.filter { $0.value.showsDisplay }.map { nameOf($0.key) }.sorted().joined(separator: ";"))\n"
+            + "controller=\(controllerText())\ncontrolMoves=\(moves)\n"   // S3
+            + "controlNotice=\(controlNoticeText(sender.controlNotice))\nquestionKind=\(questionKind(sender.question))\n"
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
         }
     default:
         print("[Harness]   unknown command")
+    }
+}
+// S3: who has control, every move the engine was told of, the Mac's notice
+var controlMoves: [String?] = []   // device IDs (named when reported: a new pairing is listed a moment later)
+func controllerText() -> String {
+    guard let id = sender.controllerDeviceId else { return "" }
+    return nameOf(id) + (sender.controllerAway ? " (away)" : "")
+}
+func controlNoticeText(_ notice: ControlNotice?) -> String {
+    guard let notice else { return "" }
+    return "\(notice.from)>\(notice.to)" + (notice.canGiveBack ? " giveback" : "")
+}
+func questionKind(_ question: DeviceQuestion?) -> String {
+    switch question?.kind {
+    case .connect: return "connect"
+    case .takeDisplay: return "display"
+    case .takeControl: return "control"
+    case nil: return ""
     }
 }
 // D9: how much the log holds, and the security record
@@ -262,8 +337,25 @@ sender.$question.receive(on: DispatchQueue.main).sink { question in
     switch question.kind {
     case .connect: print("[Harness] question: '\(question.name)' wants to connect")
     case .takeDisplay(let from): print("[Harness] question: '\(question.name)' wants the display (now on '\(from)')")
+    case .takeControl(let from): print("[Harness] question: '\(question.name)' wants the mouse and keyboard ('\(from)' has them)")
     }
 }.store(in: &cancellables)
+// S3: the Mac's notice when control moves, and what the engine is told
+sender.$controlNotice.receive(on: DispatchQueue.main).sink { notice in
+    guard let notice else { return }
+    print("[Harness] notice: '\(notice.to)' has the mouse and keyboard now (from '\(notice.from)'"
+          + (notice.why.isEmpty ? ")" : "; \(notice.why))") + (notice.canGiveBack ? ", Give back offered" : ""))
+}.store(in: &cancellables)
+let engineControl = sender.onControlMoved   // real mode: the pointer and the keyboard focus move
+sender.onControlMoved = { to, from in
+    engineControl?(to, from)
+    DispatchQueue.main.async {
+        controlMoves.append(to)
+        print("[Harness] control: " + (to.map { "'\(nameOf($0))'" } ?? "nobody") + " has the mouse and keyboard"
+              + (from.map { " (from '\(nameOf($0))')" } ?? ""))
+    }
+}
+if let seconds = Double(environment["EXDP_CONTROL_FREE_AFTER"] ?? "") { sender.setControlFreeAfter(seconds) }
 sender.$deviceNotice.receive(on: DispatchQueue.main).sink { notice in
     guard let notice else { return }
     print("[Harness] notice: \(notice.text)")
@@ -296,8 +388,8 @@ sender.$handoff.receive(on: DispatchQueue.main).sink { notice in
 
 // ── Screens (SCREENS.md S2) ─────────────────────────────────────────────────
 
-var maxScreens = Int(environment["EXDP_MAX_SCREENS"] ?? "") ?? 1
-sender.setScreens(max: maxScreens, fallbackSize: (width, height), macScreenSize: (width, height))
+var maxScreens = realCapture ? ScreenPlan.maxScreens : Int(environment["EXDP_MAX_SCREENS"] ?? "") ?? 1
+if !realCapture { sender.setScreens(max: maxScreens, fallbackSize: (width, height), macScreenSize: (width, height)) }
 // EXDP_CONTENT=still: a nearly idle desktop. ScreenCaptureKit delivers a frame
 // only when something changes: here 20 a second, small changes as when typing.
 // The encoder then sends far less than its target, as in the app most of the time.
@@ -424,7 +516,12 @@ func screen(for deviceId: String) -> SyntheticScreen? {
 }
 
 func screensText() -> String {
-    screensQueue.sync {
+    #if REAL_CAPTURE
+    if let engine {   // real mode: the engine's list (main thread)
+        return engine.screens.map { "\($0.name)@\($0.width)x\($0.height):\($0.fps)" }.sorted().joined(separator: ";")
+    }
+    #endif
+    return screensQueue.sync {
         screens.map { key, s in "\(nameOf(s.target))@\(s.width)x\(s.height):\(s.fps)" }.sorted().joined(separator: ";")
     }
 }
@@ -494,7 +591,8 @@ func apply(_ caps: ReceiverCapsPayload, deviceId: String) {
 }
 
 // What the engine does (ScreenCaptureEngine): a screen when a PC gets one,
-// its video to it, its keyframes and bitrate
+// its video to it, its keyframes and bitrate (real mode: the engine itself)
+if !realCapture {
 sender.onScreenShow = { request in
     screensQueue.async {
         let multi = maxScreens > 1
@@ -535,8 +633,28 @@ sender.onScreenRemove = { deviceId in
 sender.onKeyframeRequest = { deviceId in screensQueue.async { screen(for: deviceId)?.encoder.forceKeyframe() } }
 sender.onQualityReport = { deviceId, report in screensQueue.async { screen(for: deviceId)?.governor.onQualityReport(report) } }
 sender.onRateFeedback = { deviceId, feedback in screensQueue.async { screen(for: deviceId)?.governor.onRateFeedback(feedback) } }
+}
 
+#if REAL_CAPTURE
+if let engine {
+    Task { @MainActor in
+        let started = await engine.startCapture()
+        print("[Harness] real capture: " + (started ? "the app's engine shares this Mac (screen for each PC)"
+                                                    : "NO SCREEN RECORDING PERMISSION — stopping"))
+        if !started { exit(3) }
+    }
+    // What the window would list, once a second while it changes
+    var lastScreens = ""
+    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        let text = screensText()
+        if text != lastScreens { lastScreens = text; print("[Harness] screens: \(text.isEmpty ? "none" : text)") }
+    }
+} else {
+    sender.startListening()
+}
+#else
 sender.startListening()
+#endif
 
 let metrics = ProcessMetrics()
 _ = metrics.sample()
@@ -584,7 +702,18 @@ DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
     let ns = sender.statsSnapshot()
     print("[Harness] done: encoded \(encodedFrames()), sent \(ns.framesSent) frames, "
           + "receiver RTT \(ns.receiverRttMs.map { String(format: "%.1f", $0) } ?? "-") ms")
+    #if REAL_CAPTURE
+    if let engine { engine.stopCapture() } else { sender.shutdown() }
+    #else
     sender.shutdown()
+    #endif
     exit(0)
 }
-dispatchMain()
+if realCapture {
+    // Real displays: macOS adds and removes a display in a transaction that
+    // waits for every app's main run loop (SCREENS.md S1), so it must run
+    NSApp.setActivationPolicy(.accessory)
+    NSApp.run()
+} else {
+    dispatchMain()
+}

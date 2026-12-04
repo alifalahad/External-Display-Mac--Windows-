@@ -35,9 +35,9 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 | `Capture/` | `ScreenCaptureEngine`: sharing on and off, a `ScreenStream` for each PC that gets a screen (SCREENS.md S2), the frame rates the shared encoder allows, preview, quality presets, diagnostics tick. `ScreenStream`: one screen's display, capture, encoder, bitrate governor, keyframes, pointer monitor and input mapping, and its recovery |
 | `Display/` | `VirtualDisplayManager`: creates and removes one virtual monitor (since S2 one per PC, each with its identity); `ScreenPlan` (S2): a PC's screen size, its identity, and the frame rate when screens share the encoder; `WindowRescuer` (S2): the windows of a screen that goes, moved to the Mac's main screen |
 | `Encoder/` | `VideoEncoder` (VideoToolbox), `H264Converter`, `FrameRate` and `EncoderLoad` (60 or 120 FPS, and whether the encoder keeps up), `DelayRateController` and `BitrateGovernor` (bitrate from the PC's delay reports), `AdaptiveQuality` (loss/RTT tiers), `QualityPreset`, `EncoderConfig` |
-| `Network/` | `Protocol` (wire format, handshake extensions, names; `MessageRules`: what may cross before the proof, D9), `LocalAddresses` (what a PC can type: D7), `ListeningPort` (the TCP port: the next free one when another program holds the usual one, and which program: D8), `StreamSender` (listener and Bonjour TXT record; one handshake, session and heartbeat per connection; the PC that shows the display, moving it, and keeping it for a PC that lost its connection: D8; "not this Mac" to a PC looking for another; S2: the PCs that show a screen, each with its own video channel, the one that controls the Mac, the ones that wait; encryption, video packets), `ConnectionPolicy` (who may take the Mac's time, and what a proven PC gets: D4, D8; at most 1,024 addresses remembered: D9), `FrameParity` (parity packets, pacing) |
+| `Network/` | `Protocol` (wire format, handshake extensions, names; `MessageRules`: what may cross before the proof, D9), `LocalAddresses` (what a PC can type: D7), `ListeningPort` (the TCP port: the next free one when another program holds the usual one, and which program: D8), `StreamSender` (listener and Bonjour TXT record; one handshake, session and heartbeat per connection; the PC that shows the display, moving it, and keeping it for a PC that lost its connection: D8; "not this Mac" to a PC looking for another; S2: the PCs that show a screen, each with its own video channel, the ones that wait; S3: the PC that controls the Mac, F9 and the Mac's answer, its notice and Give back; encryption, video packets), `ControlPolicy` (S3: what F9 does, when control is free, who has it when the screens change), `ConnectionPolicy` (who may take the Mac's time, and what a proven PC gets: D4, D8; at most 1,024 addresses remembered: D9), `FrameParity` (parity packets, pacing) |
 | `Security/` | `SecureChannel` (key agreement, AES-GCM), `PairingManager` (pairings, approval, what each PC may do: `DevicePermissions`, D6), `PairingWindow` (when an unknown PC may pair, and the queue of new PCs: D5), `MacIdentity` (this Mac's ID and chosen name) |
-| `Input/`, `Clipboard/` | Injecting Windows input with CGEvent; pasteboard sync |
+| `Input/`, `Clipboard/` | Injecting Windows input with CGEvent (`InputInjector`; since S3 it lets go of the keys and buttons a PC still holds when control moves); `ControlHandover` (S3): the pointer to the middle of the screen of the PC that gets control, the keyboard focus to the front window there (Accessibility); `PointerMonitor`; pasteboard sync |
 | `Performance/` | Clock, rolling statistics, process CPU and memory |
 | `App/`, `UI/` | Logging (`RotatingFile`: 5 MB, then `.1`, also while running: D9), `SecurityLog` (the short record of security events: D9), `AppInstance` (a second copy's folder, port and log), `SingleInstance` (one copy per data folder: a second start shows the first one's window, D8), `ConnectionNotifier` (a PC connected: D6); SwiftUI views (`PairedPCsView`: every PC and its permissions, D6) |
 
@@ -179,3 +179,14 @@ physical display (mirroring) still works without it.
 
 The public alternative is a DriverKit display driver. That needs a system extension, entitlements
 and notarization, which is out of scope for this project.
+
+## Control (SCREENS.md S3)
+
+One PC controls the Mac (mouse, keyboard, clipboard); the others watch their screens. Control is
+`StreamSender`'s own state, by device: it is no longer "the first screen". `ControlPolicy` decides,
+`StreamSender` applies it on its network queue and tells each PC (CONTROL_STATE; DISPLAY_STATE 7
+and PERMISSIONS for older PCs). When control moves, `onControlMoved` reaches the engine on the
+network queue: the old PC's `InputInjector` lets go at once, before the new PC's first event; then
+on the main thread `ControlHandover` moves the pointer, and off it (an app that does not answer
+could take up to a second) gives the focus to the front window on the new PC's screen. Measured
+here with `tools/screens-bench.sh control`.

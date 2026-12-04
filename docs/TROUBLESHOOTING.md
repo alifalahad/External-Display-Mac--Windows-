@@ -357,7 +357,26 @@ already need all the encoder can carry (large screens). The PC gets one as soon 
 or set another PC to **Shows this Mac's screen** (Paired PCs), or choose **One PC at a time**.
 
 **A PC says "Watching: ‘…’ uses the mouse and keyboard".** One PC at a time uses the Mac's mouse
-and keyboard: the one that connected first. When it leaves, the next one gets them.
+and keyboard ([SCREENS.md](../SCREENS.md) S3). Press **F9** on this PC to ask for them. Its mouse
+and keyboard do nothing on the Mac until then: that is on purpose.
+
+**F9 does nothing, or the PC says something else.**
+- "Asking …'s user …": that PC is set to **F9 asks me first** — answer on the Mac (*Give them*).
+  No answer in a minute counts as *Keep them*.
+- "…'s user kept the mouse and keyboard with ‘…’": they said no; F9 asks again.
+- "View only": that PC is set to **never (view only)** in Paired PCs.
+- "…'s app is older": update the Mac app; until then control moves only when the PC that has it
+  leaves.
+- Nothing at all: F9 counts only over a Mac's picture, and not in the first 0.75 s after control
+  moved (so two people pressing F9 at once do not throw it back and forth).
+
+**The other PC took the mouse and keyboard while I was typing.** It is set to **F9 takes them**.
+On the Mac set it to **F9 asks me first** (Paired PCs), or press **F9** to ask for them back; the
+Mac's notice also has **Give back**.
+
+**Typing goes to the wrong window after F9.** The focus goes to the window in front on the screen
+of the PC that has control — with Accessibility allowed for the Mac app. Without it only the
+pointer moves: click the window you want.
 
 **A PC's screen has the wrong size.** The PC says its screen's size when it connects and when its
 window moves to another monitor. A receiver older than S2 says none: its screen gets the **Size**

@@ -88,6 +88,12 @@ private:
     void updateGoodbye(int64_t nowUs);
     /// The Mac's word on mouse, keyboard and clipboard: applied here too
     void updateRights(int64_t nowUs);
+    /// SCREENS.md S3: F9 asks the Mac for its mouse and keyboard
+    void handleControlKey(int64_t nowUs);
+    /// What a PC that does not control the Mac shows: view only, or who has control
+    std::string watchingNotice() const;
+    /// F2's line: who has the Mac's mouse and keyboard
+    std::string controlOverlayText() const;
     void showNotice(const std::string& text, int64_t nowUs);
     // ── When the PC cannot find the Mac (DEVICES.md D7) ──
     /// Paired Macs with remembered addresses, as list entries
@@ -248,6 +254,13 @@ private:
     std::atomic<bool> controlAllowed_{true};
     std::string watchingPc_;   // S2: the PC that uses the Mac's mouse and keyboard while this one watches
     bool resumeInput_ = false; // S2: input was on when watching began: back on once this PC controls
+    // S3: who has the Mac's mouse and keyboard, as the Mac said last (CONTROL_STATE);
+    // Unknown with a Mac before S3. It holds while the connection is made again.
+    StreamReceiver::Control controlState_ = StreamReceiver::Control::Unknown;
+    std::string controlOther_;
+    uint32_t controlSerial_ = 0;
+    int64_t controlSinceUs_ = 0;   // when it last changed: F9 counts from 0.75 s later
+    bool askedForControl_ = false; // F9 sent: this PC's input switches on when control comes
     std::atomic<bool> clipboardAllowed_{true};
     std::wstring notice_;                       // over the picture, top left, a few seconds
     int64_t noticeUntilUs_ = 0;

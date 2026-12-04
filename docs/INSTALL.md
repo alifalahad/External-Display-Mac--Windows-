@@ -102,8 +102,17 @@ Good to know:
   (its logical size: a laptop at 150 % gets a screen of two thirds its pixels, with text as large
   as on its own desktop). Arrange them in System Settings → Displays: each one keeps its place.
 - All screens are the same Mac, with one pointer and one keyboard. One PC uses the Mac's mouse
-  and keyboard: the first one that connected. The others watch their own screens and say
-  "Watching: ‘…’ uses the mouse and keyboard on …". When that PC leaves, the next one gets them.
+  and keyboard, at first the one that connected first. The others watch their own screens and
+  say "Watching: ‘…’ uses the mouse and keyboard on …. F9 = ask for them."
+- **F9** on a PC that watches asks for the mouse and keyboard. The Mac's setting for that PC
+  (Paired PCs, *Mouse and keyboard*) decides: **F9 takes them** (at once), **F9 asks me first**
+  (the Mac asks you: *Keep them* / *Give them*), or **never** (view only). The pointer moves to
+  the middle of that PC's screen, and typing goes to the window in front there. The Mac shows
+  "‘…’ has the mouse and keyboard now" with **Give back**.
+- They are free, and F9 takes them without asking, when nobody has them, when the PC that has
+  them drops off (they wait for it, as its screen does), or after 2 minutes without its input
+  (change it at the bottom of Paired PCs). When that PC leaves for good, the one that has shown
+  its screen longest gets them.
 - The screens share the Mac's video encoder: with more screens, each may stream fewer frames a
   second (the Mac lists each screen's FPS). On an M2, two 1080p screens are as smooth as one.
 - When the Mac shows all the screens it can, a new PC says "… is showing all the screens it can"
@@ -123,7 +132,8 @@ Good to know:
 
 Both ways:
 - **What each PC may do:** on the Mac, **Paired PCs (N) → Paired PCs…** lists every paired PC.
-  For each you choose: the mouse and keyboard (off: view only), the clipboard, whether it
+  For each you choose: the mouse and keyboard (F9 takes them, F9 asks me first, or never:
+  view only), the clipboard, whether it
   connects on its own or you are asked (*Allow* / *Not now*), and whether you are asked before
   it takes the display. You can also rename it and see when it last connected. When a PC
   connects, the Mac says which one and what it may do.
@@ -152,8 +162,9 @@ Events**. On the PC: `security.log` next to the .exe.
 ## Using it
 
 - On the PC: **F6** goes back to the list of Macs, **F7** changes the name Macs show for this
-  PC, **F8** lists the paired Macs, **F11** switches between full screen and a window, **F2**
-  shows the statistics, **Esc** quits.
+  PC, **F8** lists the paired Macs, **F9** asks for the Mac's mouse and keyboard while another PC
+  has them, **F11** switches between full screen and a window, **F2** shows the statistics,
+  **Esc** quits.
 - On the Mac, click its name in the bar under the preview to change the name PCs show for it.
   Until then both sides use the computer's name.
 - If a Mac no longer accepts this PC, the PC asks "Pair again?": **Enter** for yes, **F6** to

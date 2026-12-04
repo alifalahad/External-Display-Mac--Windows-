@@ -44,6 +44,10 @@ final class InputInjector {
     /// Track button state for drag detection
     private var leftButtonDown = false
     private var rightButtonDown = false
+    private var middleButtonDown = false
+    /// Keys pressed and not yet released (Mac key codes): let go when control
+    /// moves to another PC (SCREENS.md S3)
+    private var keysDown = Set<CGKeyCode>()
 
     /// Whether we have Accessibility permission
     private var hasAccessibility = false
@@ -145,6 +149,7 @@ final class InputInjector {
             event.post(tap: .cghidEventTap)
         } else if button == 2 {
             // Middle click
+            middleButtonDown = true
             guard let event = CGEvent(mouseEventSource: eventSource,
                                        mouseType: .otherMouseDown,
                                        mouseCursorPosition: point,
@@ -173,6 +178,7 @@ final class InputInjector {
                                        mouseButton: .right) else { return }
             event.post(tap: .cghidEventTap)
         } else if button == 2 {
+            middleButtonDown = false
             guard let event = CGEvent(mouseEventSource: eventSource,
                                        mouseType: .otherMouseUp,
                                        mouseCursorPosition: point,
@@ -210,6 +216,7 @@ final class InputInjector {
                                    keyDown: true) else { return }
         applyModifiers(event, modifiers: p.modifiers)
         event.post(tap: .cghidEventTap)
+        keysDown.insert(CGKeyCode(macKeyCode))
         // No per-key logging: the log would become a keylogger
     }
 
@@ -221,6 +228,33 @@ final class InputInjector {
                                    keyDown: false) else { return }
         applyModifiers(event, modifiers: p.modifiers)
         event.post(tap: .cghidEventTap)
+        keysDown.remove(CGKeyCode(macKeyCode))
+    }
+
+    /// Control moved to another PC (SCREENS.md S3): the buttons and keys this
+    /// PC still holds are let go, so nothing stays pressed for the next one.
+    /// The same queue as processEvent. Returns how many were let go.
+    @discardableResult
+    func releaseAll() -> Int {
+        var released = 0
+        let buttons: [(Bool, CGEventType, CGMouseButton)] = [
+            (leftButtonDown, .leftMouseUp, .left), (rightButtonDown, .rightMouseUp, .right),
+            (middleButtonDown, .otherMouseUp, .center)]
+        for (down, type, button) in buttons where down {
+            CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: lastMousePos,
+                    mouseButton: button)?.post(tap: .cghidEventTap)
+            released += 1
+        }
+        leftButtonDown = false
+        rightButtonDown = false
+        middleButtonDown = false
+        for key in keysDown {
+            CGEvent(keyboardEventSource: eventSource, virtualKey: key, keyDown: false)?.post(tap: .cghidEventTap)
+            released += 1
+        }
+        keysDown.removeAll()
+        if released > 0 { Log.info(.input, "Let go of \(released) button(s) and key(s) the PC still held") }
+        return released
     }
 
     private func applyModifiers(_ event: CGEvent, modifiers: UInt32) {

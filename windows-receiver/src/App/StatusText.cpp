@@ -323,6 +323,35 @@ std::string WatchingNotice(const std::string& otherPc, const std::string& macNam
            (macName.empty() ? std::string("the Mac") : macName) + ".";
 }
 
+std::string ControlStateNotice(ControlNoticeKind kind, const std::string& otherPc, const std::string& macName) {
+    const std::string mac = macName.empty() ? std::string("the Mac") : macName;
+    const std::string Mac = macName.empty() ? std::string("The Mac") : macName;   // at the start of a sentence
+    const std::string other = "‘" + otherPc + "’";
+    switch (kind) {
+        case ControlNoticeKind::Here:
+            return ControlNotice(macName);
+        case ControlNoticeKind::Lost:
+            return other + " has the mouse and keyboard on " + mac + " now. F9 = ask for them back.";
+        case ControlNoticeKind::Watching:
+            return "Watching: " + other + " uses the mouse and keyboard on " + mac + ". F9 = ask for them.";
+        case ControlNoticeKind::Asking:
+            return "Asking " + mac + "'s user for the mouse and keyboard" +
+                   (otherPc.empty() ? std::string() : " (" + other + " has them)") + "…";
+        case ControlNoticeKind::Refused:
+            return Mac + "'s user kept the mouse and keyboard" + (otherPc.empty() ? std::string() : " with " + other) +
+                   ". F9 = ask again.";
+        case ControlNoticeKind::Away:
+            return other + " lost its connection to " + mac + ". F9 = take the mouse and keyboard.";
+        case ControlNoticeKind::Nobody:
+            return "Nobody uses the mouse and keyboard on " + mac + ". F9 = take them.";
+        case ControlNoticeKind::Already:
+            return "This PC already uses the mouse and keyboard on " + mac + ".";
+        case ControlNoticeKind::OlderMac:
+            return Mac + "'s app is older: update it to move the mouse and keyboard with F9.";
+    }
+    return std::string();
+}
+
 std::wstring WidenUtf8(const std::string& utf8) {
     std::wstring out;
     out.reserve(utf8.size());

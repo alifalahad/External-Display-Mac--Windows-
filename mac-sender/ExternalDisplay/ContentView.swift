@@ -273,7 +273,8 @@ struct ContentView: View {
                 ForEach(engine.screens) { screen in
                     screenRow(screen)
                 }
-                Text("Arrange the screens in System Settings → Displays. One PC uses the mouse and keyboard; the others watch.")
+                Text("Arrange the screens in System Settings → Displays. One PC uses the mouse and keyboard; "
+                     + "the others watch, and F9 on one of them asks for them.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -302,9 +303,12 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text(screen.controls ? "mouse and keyboard" : "watching")
+            Text(screen.away ? "mouse and keyboard, kept while it reconnects"
+                 : screen.controls ? "mouse and keyboard" : "watching")
                 .font(.caption2)
                 .foregroundStyle(screen.controls ? Color.blue : .secondary)
+                .help(screen.away ? "Its PC lost its connection. F9 on another PC takes the mouse and keyboard."
+                      : screen.controls ? "This PC's mouse and keyboard reach the Mac" : "F9 on this PC asks for the mouse and keyboard")
         }
     }
 
@@ -630,6 +634,10 @@ struct ContentView: View {
             if let handoff = engine.sender.handoff {
                 handoffNotice(handoff)
             }
+            // Row 6: the mouse and keyboard moved to another PC (SCREENS.md S3)
+            if let notice = engine.sender.controlNotice {
+                controlNotice(notice)
+            }
         }
     }
 
@@ -702,6 +710,16 @@ struct ContentView: View {
                 }
                 Button("Move it") { engine.sender.answerDisplay(peerId: question.peerId, allow: true) }
                     .buttonStyle(.borderedProminent)
+            case .takeControl(let from):   // S3: F9 on that PC
+                Text(verbatim: "‘\(question.name)’ wants the mouse and keyboard"
+                               + (from.isEmpty ? "." : " (‘\(from)’ has them)."))
+                    .font(.callout)
+                Spacer()
+                Button(from.isEmpty ? "Not now" : "Keep them") {
+                    engine.sender.answerControl(peerId: question.peerId, allow: false)
+                }
+                Button("Give them") { engine.sender.answerControl(peerId: question.peerId, allow: true) }
+                    .buttonStyle(.borderedProminent)
             }
         }
         .padding(.vertical, 6)
@@ -771,6 +789,41 @@ struct ContentView: View {
                     RoundedRectangle(cornerRadius: 8)
                         .strokeBorder(.blue.opacity(0.25), lineWidth: 1)
                 )
+        )
+    }
+
+    /// "‘B’ has the mouse and keyboard now (from ‘A’; F9 on that PC)." with
+    /// Give back while A still shows (SCREENS.md S3). Names verbatim.
+    private func controlNotice(_ notice: ControlNotice) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "cursorarrow.rays")
+                .foregroundStyle(.blue)
+            Text(verbatim: "‘\(notice.to)’ has the mouse and keyboard now (from ‘\(notice.from)’"
+                           + (notice.why.isEmpty ? ")." : "; \(notice.why)."))
+                .font(.callout)
+                .lineLimit(2)
+            Spacer()
+            if notice.canGiveBack {
+                Button {
+                    engine.sender.giveControlBack()
+                } label: {
+                    Text(verbatim: "Give back to ‘\(notice.from)’")
+                }
+            }
+            Button {
+                engine.sender.dismissControlNotice()
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .help("Hide this notice")
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.blue.opacity(0.08))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.blue.opacity(0.25), lineWidth: 1))
         )
     }
 

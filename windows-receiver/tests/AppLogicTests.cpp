@@ -617,6 +617,24 @@ static void TestOwnScreenTexts() {
     CHECK(ControlNotice("Studio") == "This PC uses the mouse and keyboard on Studio now.");
 }
 
+static void TestControlTexts() {
+    std::printf("Notices (SCREENS.md S3): who has the Mac's mouse and keyboard, and F9\n");
+    using K = ControlNoticeKind;
+    CHECK(ControlStateNotice(K::Here, "", "Studio") == "This PC uses the mouse and keyboard on Studio now.");
+    CHECK(ControlStateNotice(K::Lost, "PC B", "Studio") == "‘PC B’ has the mouse and keyboard on Studio now. F9 = ask for them back.");
+    CHECK(ControlStateNotice(K::Watching, "PC A", "Studio") == "Watching: ‘PC A’ uses the mouse and keyboard on Studio. F9 = ask for them.");
+    CHECK(ControlStateNotice(K::Asking, "PC A", "Studio") == "Asking Studio's user for the mouse and keyboard (‘PC A’ has them)…");
+    CHECK(ControlStateNotice(K::Asking, "", "Studio") == "Asking Studio's user for the mouse and keyboard…");
+    CHECK(ControlStateNotice(K::Refused, "PC A", "Studio") == "Studio's user kept the mouse and keyboard with ‘PC A’. F9 = ask again.");
+    CHECK(ControlStateNotice(K::Away, "PC A", "Studio") == "‘PC A’ lost its connection to Studio. F9 = take the mouse and keyboard.");
+    CHECK(ControlStateNotice(K::Nobody, "", "Studio") == "Nobody uses the mouse and keyboard on Studio. F9 = take them.");
+    CHECK(ControlStateNotice(K::Already, "", "Studio") == "This PC already uses the mouse and keyboard on Studio.");
+    CHECK(ControlStateNotice(K::OlderMac, "", "Studio") == "Studio's app is older: update it to move the mouse and keyboard with F9.");
+    CHECK(ControlStateNotice(K::Nobody, "", "") == "Nobody uses the mouse and keyboard on the Mac. F9 = take them.");
+    CHECK(ControlStateNotice(K::Refused, "", "") == "The Mac's user kept the mouse and keyboard. F9 = ask again.");
+    CHECK(ControlStateNotice(K::OlderMac, "", "") == "The Mac's app is older: update it to move the mouse and keyboard with F9.");
+}
+
 static void TestTypedAddresses() {
     std::printf("Typed addresses, this PC's networks, remembered addresses (DEVICES.md D7)\n");
     TypedAddress t;
@@ -952,6 +970,7 @@ int main() {
     TestSeveralMacs();
     TestSameNamesAndKeptTexts();
     TestOwnScreenTexts();
+    TestControlTexts();
     TestTypedAddresses();
     TestSearchHelp();
     TestWiden();

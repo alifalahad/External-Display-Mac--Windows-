@@ -63,6 +63,8 @@ enum MessageType: UInt8 {
     case permissions    = 0x95   // Mac → Win: what this PC may do (D6)
     case access         = 0x96   // Mac → Win: waiting for the Mac's user to allow it, or not allowed (D6)
     case forgotten      = 0x97   // Mac → Win: the Mac removed this PC (D6)
+    case controlRequest = 0x98   // Win → Mac: its user pressed F9: the mouse and keyboard, please (SCREENS.md S3)
+    case controlState   = 0x99   // Mac → Win: who has the mouse and keyboard; what became of F9 (S3)
     case disconnect     = 0xFF   // Both: clean shutdown
 
     // Data (UDP)
@@ -296,6 +298,9 @@ enum HandshakeExtension {
     /// each PC: it says its screen's size in RECEIVER_CAPS and reads
     /// DISPLAY_STATE 7 and 8 (SCREENS.md S2)
     static let featureOwnScreen: UInt32 = 1 << 5
+    /// HELLO: this PC asks for the Mac's mouse and keyboard with F9
+    /// (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3)
+    static let featureControl: UInt32 = 1 << 6
 
     static let macIdSize = 16
     static let maxNameBytes = 63
@@ -794,6 +799,39 @@ struct DisplayStatePayload: Equatable {
         guard data.count >= size, let state = State(rawValue: data[data.startIndex]) else { return nil }
         let base = data.startIndex
         return DisplayStatePayload(state: state,
+                                   otherName: data.subdata(in: base + 4..<base + 68).nullTerminatedUTF8String())
+    }
+}
+
+/// CONTROL_STATE payload (Mac → Windows, 68 bytes, after authentication;
+/// SCREENS.md S3): who has this Mac's mouse and keyboard, and what became of
+/// this PC's F9. Only to a PC with HELLO feature bit 6 that shows a screen:
+/// whenever it changes, and as the answer to each CONTROL_REQUEST.
+struct ControlStatePayload: Equatable {
+    static let size = 68
+
+    enum State: UInt8 {
+        case here    = 1   // this PC has them
+        case other   = 2   // the PC named has them: F9 asks for them
+        case asking  = 3   // this PC asked: the Mac's user decides (name: who has them)
+        case refused = 4   // the Mac's user kept them with the PC named, or did not answer
+        case away    = 5   // the PC named has them but lost its connection: F9 takes them at once
+        case nobody  = 6   // no PC has them: F9 takes them
+    }
+
+    var state: State = .nobody
+    var otherName = ""
+
+    func serialize() -> Data {
+        var data = Data([state.rawValue, 0, 0, 0])
+        data.append(HelloPayload.fixedField(otherName, size: 64))
+        return data
+    }
+
+    static func deserialize(from data: Data) -> ControlStatePayload? {
+        guard data.count >= size, let state = State(rawValue: data[data.startIndex]) else { return nil }
+        let base = data.startIndex
+        return ControlStatePayload(state: state,
                                    otherName: data.subdata(in: base + 4..<base + 68).nullTerminatedUTF8String())
     }
 }

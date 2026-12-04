@@ -112,12 +112,32 @@
 #                             S2 the Mac's size); only A's input reaches the Mac;
 #                             C behind a link that loses a fifth of its packets
 #                             causes no gap over 100 ms for A or B; A drops: its
-#                             screen is kept, B gets the mouse and keyboard; A is
-#                             back on its screen, watching; A leaves: its screen
-#                             goes at once, B's input counts
+#                             screen and (S3) the mouse and keyboard are kept
+#                             for it; A is back on its screen with them; A
+#                             leaves: its screen goes at once, B gets them
 #   s2-full                   up to 2 screens: A and B show; C waits ("full"), D
 #                             before S2 waits ("in use by PC A, PC B") and its
 #                             Enter moves nobody; A leaves: C gets a screen
+# One PC controls, the others watch (SCREENS.md S3):
+#   s3-control                up to 4 screens, control free after 3 s: A, B (F9
+#                             at once) and C (F9 asks first); only the PC in
+#                             control has its input and clipboard taken; F9 on B
+#                             moves control within 50 ms; Give back; the Mac's
+#                             user keeps it from C, then gives it; free after a
+#                             pause; kept for A while it reconnects, taken at
+#                             once by C then; C leaves: B gets it; B view only:
+#                             A gets it, B's F9 refused; no gap over 100 ms in
+#                             anyone's frames
+# The app's own engine (EXDP_REAL_CAPTURE=1; runs s2-screens and s3-control
+# unless EXDP_MODES says otherwise): the harness is built with every file of the
+# Mac app except its windows, as "Loopback Mac.app" (signed with this Mac's
+# Apple Development certificate when there is one, so macOS remembers what it
+# allowed), and started through `open`: ScreenCaptureEngine makes real virtual
+# displays, captures them with ScreenCaptureKit, moves the real pointer and the
+# keyboard focus. Needs Screen Recording and Accessibility for "Loopback Mac":
+# the first run asks for both and stops; allow them, run again. A separate
+# program (screen-content) scrolls a page on every PC's screen, since the app
+# leaves its own windows out of the picture. Do not use the Mac meanwhile.
 # With EXDP_OLD_PC_REF=<commit> (e.g. 67fa29b, version 0.1.0) also:
 #   d4-old-pair               that old receiver pairs with the same Mac
 #   d4-old-busy               while A shows the display, the old receiver is
@@ -179,16 +199,65 @@ for f in Network/Protocol.swift Network/FrameParity.swift Security/PairingManage
          Encoder/H264Converter.swift Encoder/DelayRateController.swift Encoder/AdaptiveQuality.swift \
          Encoder/QualityPreset.swift Encoder/FrameRate.swift Performance/HostClock.swift Performance/RollingWindow.swift \
          Performance/ProcessMetrics.swift App/Log.swift App/AppInstance.swift Network/ConnectionPolicy.swift \
-         Security/PairingWindow.swift Network/ListeningPort.swift App/SecurityLog.swift Display/ScreenPlan.swift; do
+         Security/PairingWindow.swift Network/ListeningPort.swift App/SecurityLog.swift Display/ScreenPlan.swift \
+         Network/ControlPolicy.swift; do
     if [ -f "$MAC/$f" ]; then cp "$MAC/$f" "$WORK/mac/"; fi   # an old version has fewer files
 done
 sed -i '' -e 's/tcpPort: UInt16 = 9876/tcpPort: UInt16 = 19876/' -e 's/udpPort: UInt16 = 9877/udpPort: UInt16 = 19877/' "$WORK/mac/Protocol.swift"
 sed -e 's/            listener.service = NWListener.Service(/            _ = NWListener.Service(/' \
     -e 's/            listener.service = makeService()/            listener.service = nil/' \
     -e 's/params.acceptLocalOnly = false/params.acceptLocalOnly = true/' "$MAC/Network/StreamSender.swift" > "$WORK/mac/StreamSender.swift"
+REAL="${EXDP_REAL_CAPTURE:-0}"
+if [ "$REAL" = 1 ]; then
+    # Every file of the app but its windows: the engine, capture, displays, input
+    for f in $(cd "$MAC" && find . -name '*.swift' ! -name ExternalDisplayApp.swift ! -name ContentView.swift ! -path './UI/*'); do
+        base=$(basename "$f")
+        [ -f "$WORK/mac/$base" ] || cp "$MAC/$f" "$WORK/mac/$base"   # the patched copies above stay
+    done
+fi
 cp "$HARNESS_SRC" "$WORK/mac/main.swift"   # top-level code needs main.swift
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
-xcrun swiftc -sdk "$SDK" -swift-version 5 -O -o "$WORK/harness" "$WORK"/mac/*.swift
+xcrun swiftc -sdk "$SDK" -swift-version 5 -O $([ "$REAL" = 1 ] && echo "-D REAL_CAPTURE") -o "$WORK/harness" "$WORK"/mac/*.swift
+if [ "$REAL" = 1 ]; then
+    APP="$WORK/Loopback Mac.app"
+    rm -rf "${APP:?}"; mkdir -p "$APP/Contents/MacOS"
+    cp "$WORK/harness" "$APP/Contents/MacOS/harness"
+    cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>com.externaldisplay.loopback-mac</string>
+    <key>CFBundleName</key><string>Loopback Mac</string>
+    <key>CFBundleExecutable</key><string>harness</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+    IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -o '"Apple Development[^"]*"' | head -1 | tr -d '"')
+    if [ -n "$IDENTITY" ] && codesign --force --sign "$IDENTITY" "$APP" >/dev/null 2>&1; then
+        echo "Loopback Mac.app signed with this Mac's Apple Development certificate"
+    else
+        codesign --force --sign - "$APP" >/dev/null 2>&1
+        echo "Loopback Mac.app signed ad hoc: macOS asks for its permissions again after every build"
+    fi
+    xcrun swiftc -sdk "$SDK" -swift-version 5 -O -o "$WORK/screen-content" "$ROOT/tests/integration/ScreenContent.swift"
+    # Screen Recording and Accessibility, asked for once
+    rm -f "$WORK/permissions.txt"
+    open -W -n --stdout "$WORK/permissions.txt" --stderr /dev/null "$APP" --args --check-permissions
+    if ! grep -q "screen-recording=1 accessibility=1" "$WORK/permissions.txt" 2>/dev/null; then
+        echo "Loopback Mac needs Screen Recording and Accessibility ($(cat "$WORK/permissions.txt" 2>/dev/null)):"
+        echo "  System Settings → Privacy & Security → Screen & System Audio Recording → Loopback Mac on"
+        echo "  System Settings → Privacy & Security → Accessibility → Loopback Mac on"
+        echo "Then run this again."
+        exit 2
+    fi
+    echo "Loopback Mac may record the screen and use Accessibility"
+fi
 
 # ── Windows side (C++, MinGW) ──
 cp -R "$WIN" "$WORK/src"
@@ -228,7 +297,10 @@ win() { echo "Z:$(echo "$1" | tr / '\\')"; }   # a Unix path as Wine sees it
 CODEFILE_WIN="$(win "$WORK/code.txt")"
 result=0
 HARNESS=""; HARNESS2=""; SQUATTER=""
-cleanup() { for p in $HARNESS $HARNESS2 $SQUATTER; do kill "$p" 2>/dev/null || true; done; }
+cleanup() {
+    for p in $HARNESS $HARNESS2 $SQUATTER ${CONTENT:-}; do kill "$p" 2>/dev/null || true; done
+    [ "${REAL:-0}" = 1 ] && pkill -f "Loopback Mac.app/Contents/MacOS/harness" 2>/dev/null || true
+}
 trap cleanup EXIT
 # EXDP_MODES="narrow narrow-tiers" runs only those; logs: <work>/{harness,client,sender}-<n>-<mode>.log
 run=0
@@ -240,6 +312,7 @@ D7_RUNS="d7-address"
 D8_RUNS="d8-ports d8-two-by-two"
 D9_RUNS="d9-attacks"
 S2_RUNS="s2-screens s2-full"
+S3_RUNS="s3-control"
 # Not by default for the 32-bit receiver: under Wine (WoW64 on Rosetta) Wine
 # itself crashes in about half of these runs, inside its 32-bit layer (a page
 # fault at an address in no module, never in this code), during the relay steps.
@@ -248,7 +321,12 @@ S2_RUNS="s2-screens s2-full"
 D5_RUNS="d5-pairing"
 [ -n "${EXDP_OLD_PC_REF:-}" ] && D5_RUNS="$D5_RUNS d5-old-closed"
 FRESH_PC=("$WORK/pairings.dat" "$WORK/pairing.dat" "$WORK/device_id.dat")   # D3 file, 0.1.0/D2 file, device ID
-for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS}; do
+if [ "$REAL" = 1 ]; then
+    EXDP_MODES="${EXDP_MODES:-s2-screens s3-control}"
+    "$WORK/screen-content" > "$WORK/screen-content.log" 2>&1 &
+    CONTENT=$!
+fi
+for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS $S3_RUNS}; do
     run=$((run + 1))
     echo; echo "=== Run: $name ==="
     rm -f "$WORK/code.txt"
@@ -265,7 +343,7 @@ for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tie
     unset EXDP_ASK_GRACE EXDP_MAC_COMMAND_FILE EXDP_MAC_COMMAND_FILE_WIN EXDP_MAC_REPORT_FILE EXDP_MAC_REPORT_FILE_WIN
     unset EXDP_PORT_FILE EXDP_KEEP_SECONDS EXDP_MAC2_PORT EXDP_CODE_FILE_2_WIN EXDP_OPEN_PAIRING_FILE_2_WIN \
           EXDP_MAC2_COMMAND_FILE_WIN EXDP_MAC2_REPORT_FILE_WIN EXDP_PC_E_DIR EXDP_PC_F_DIR EXDP_MAC_NAME_1
-    unset EXDP_FAILURE_PAUSE EXDP_PC_SECURITY_LOG_WIN EXDP_SECRETS_FILE_WIN
+    unset EXDP_FAILURE_PAUSE EXDP_PC_SECURITY_LOG_WIN EXDP_SECRETS_FILE_WIN EXDP_CONTROL_FREE_AFTER
     export EXDP_MAX_SCREENS=1   # S2: one PC at a time, as before; the s2 runs say otherwise
     MAC2DIR=""; HARNESS2=""; SQUATTER=""
     export EXDP_PAIRING=open   # D5: as if "Pair a new PC…" was clicked; the D5 runs say otherwise
@@ -413,11 +491,12 @@ PY
                    EXDP_PC_D_DIR="$(win "$WORK/pc9-f")" EXDP_PC_E_DIR="$(win "$WORK/pc9-e")" \
                    EXDP_PC_SECURITY_LOG_WIN="$(win "$WORK/pc9-security.log")" \
                    EXDP_SECRETS_FILE_WIN="$(win "$WORK/secrets.txt")" ;;
-        s2-screens|s2-full)
+        s2-screens|s2-full|s3-control)
             rm -rf "$WORK/pairings-$name" "$WORK"/pc-s2-?
             for pc in a b c d; do mkdir -p "$WORK/pc-s2-$pc"; done
             rm -f "$WORK/open-pairing" "$WORK/mac-command" "$WORK/mac-command.done" "$WORK/mac-report"
             macdir="$WORK/pairings-$name"; duration=70
+            [ "$name" = s3-control ] && duration=100 && export EXDP_CONTROL_FREE_AFTER=3
             unset EXDP_PAIRING   # a fresh Mac: open until the first PC pairs; then "Pair a new PC…"
             export EXDP_MAX_SCREENS=$([ "$name" = s2-full ] && echo 2 || echo 4) EXDP_KEEP_SECONDS=20 \
                    EXDP_PAIRING_SECONDS=30 EXDP_OPEN_PAIRING_FILE="$WORK/open-pairing" \
@@ -443,11 +522,21 @@ PY
     fi
     maclog="$WORK/home/Library/Logs/ExternalDisplay/$([ $port -eq 19886 ] && echo sender-2.log || echo sender.log)"
     [ "$mode" = rejected ] && export EXDP_REJECT=1 || unset EXDP_REJECT
+    if [ "$REAL" = 1 ]; then
+        # As an app, so that its permissions count; its settings and pairings in the run's home
+        rm -rf "$WORK/home/Library/Application Support/ExternalDisplay" "$WORK/home/Library/Preferences/com.externaldisplay.loopback-mac.plist"
+        envargs=(--env "CFFIXED_USER_HOME=$WORK/home" --env "HOME=$WORK/home" --env "EXDP_CONTENT=moving")
+        while IFS= read -r line; do envargs+=(--env "$line"); done < <(env | grep '^EXDP_')
+        open -W -n --stdout "$WORK/harness-$run-$name.log" --stderr "$WORK/harness-$run-$name.log" "${envargs[@]}" \
+            "$WORK/Loopback Mac.app" --args $((duration + 25)) "$WORK/code.txt" "$macdir" &
+        HARNESS=$!
+    else
     # Started directly (not in a subshell) so that kill reaches the harness itself
     CFFIXED_USER_HOME="$WORK/home" HOME="$WORK/home" \
         EXDP_CONTENT=$([ "$mode" = pauses ] && echo still || echo moving) \
         "$WORK/harness" $((duration + 25)) "$WORK/code.txt" "$macdir" > "$WORK/harness-$run-$name.log" 2>&1 &
     HARNESS=$!
+    fi
     for _ in $(seq 1 50); do   # wait until it listens
         if [ -n "${EXDP_PORT_FILE:-}" ]; then [ -s "$EXDP_PORT_FILE" ] && break   # D8: on the port it got
         else lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1 && break; fi
@@ -518,6 +607,7 @@ PY
             result=1
         fi
     fi
+    if [ "$REAL" = 1 ]; then pkill -f "Loopback Mac.app/Contents/MacOS/harness" 2>/dev/null || true; fi
     kill "$HARNESS" 2>/dev/null || true
     wait "$HARNESS" 2>/dev/null || true
     HARNESS=""   # gone: the exit trap must not kill whatever gets its number later

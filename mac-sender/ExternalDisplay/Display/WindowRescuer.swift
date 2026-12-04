@@ -66,7 +66,8 @@ enum WindowRescuer {
         return moved
     }
 
-    private static func frame(of window: AXUIElement) -> CGRect? {
+    /// An Accessibility window's frame (global points, y down), or nil
+    static func frame(of window: AXUIElement) -> CGRect? {
         var positionValue: CFTypeRef?, sizeValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionValue) == .success,
               AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeValue) == .success,
@@ -79,7 +80,7 @@ enum WindowRescuer {
     }
 
     /// The window server's rectangle and Accessibility's, for the same window
-    private static func same(_ a: CGRect, _ b: CGRect) -> Bool {
+    static func same(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX - b.minX) < 2 && abs(a.minY - b.minY) < 2 && abs(a.width - b.width) < 2 && abs(a.height - b.height) < 2
     }
 }

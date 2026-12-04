@@ -25,6 +25,15 @@
 // controls the Mac: only its input and clipboard are taken. With maxScreens 1
 // everything is as in D4: one PC shows the display, the others wait.
 //
+// One PC controls, the others watch (SCREENS.md S3): control (mouse,
+// keyboard, clipboard) is its own state, no longer "the first screen". F9 on
+// a PC that watches asks for it (CONTROL_REQUEST); its setting decides: at
+// once, the Mac's user is asked first, or never (view only). It is free —
+// F9 takes it without asking — when nobody has it, when its PC lost its
+// connection (kept for it, D8), or after a while without its input
+// (ControlPolicy). Each PC hears who has it (CONTROL_STATE); the engine moves
+// the pointer and the keyboard focus to the screen of the PC that takes it.
+//
 // Uses Apple's Network.framework (NWConnection/NWListener).
 // =============================================================================
 
@@ -124,12 +133,22 @@ struct ConnectedDevice: Equatable {
 
 /// "‘Office PC’ wants to connect" or "… wants the display" (D6): the Mac's user decides
 struct DeviceQuestion: Equatable {
-    enum Kind: Equatable { case connect, takeDisplay(from: String) }
+    enum Kind: Equatable { case connect, takeDisplay(from: String), takeControl(from: String) }
     let peerId: Int
     let deviceId: String
     let name: String
     let address: String
     let kind: Kind
+}
+
+/// The mouse and keyboard moved to another PC (SCREENS.md S3): the Mac shows
+/// a short notice, with "Give back" while the PC that had them still shows
+struct ControlNotice: Equatable {
+    let from: String
+    let to: String
+    let why: String            // "F9 on that PC", "allowed on this Mac", "‘A’ left", …
+    let canGiveBack: Bool
+    let id: Int
 }
 
 /// A PC that gets a screen (SCREENS.md S2), as the engine needs it
@@ -188,6 +207,8 @@ fileprivate final class Peer {
     var goodbye = false                // HELLO feature: only asks to be forgotten
     var keptDisplayAware = false       // HELLO feature: reads DISPLAY_STATE 6, sends DISCONNECT (D8)
     var ownScreenAware = false         // HELLO feature: says its size, reads DISPLAY_STATE 7 and 8 (SCREENS.md S2)
+    var controlAware = false           // HELLO feature: asks for control with F9, reads CONTROL_STATE (SCREENS.md S3)
+    var askedForControlSince: Double?  // F9 on it: the Mac's user is asked whether it may have control (S3)
     // SCREENS.md S2, while it shows a screen
     var channel: VideoChannel?         // its video: UDP, sequence numbers, parity, pacing
     var screenAnnounced = false        // the engine was asked for its screen
@@ -271,8 +292,13 @@ final class StreamSender: ObservableObject {
     @Published private(set) var question: DeviceQuestion?
     /// The last PC that connected, or removed its pairing (D6)
     @Published private(set) var deviceNotice: DeviceNotice?
-    /// The PC whose mouse and keyboard reach the Mac (SCREENS.md S2: the first that shows a screen)
+    /// The PC whose mouse and keyboard reach the Mac (SCREENS.md S3: also while
+    /// it is away, its screen kept for it); nil: nobody
     @Published private(set) var controllerDeviceId: String?
+    /// The PC that has control lost its connection: kept for it (D8), free for F9
+    @Published private(set) var controllerAway = false
+    /// Control just moved to another PC (S3); nil after a while
+    @Published private(set) var controlNotice: ControlNotice?
 
     /// Counters are updated per packet on the network queue and read by the UI
     /// through statsSnapshot() — never published per packet (that was ~3,600
@@ -301,7 +327,22 @@ final class StreamSender: ObservableObject {
     /// The PC that shows the display, one PC at a time (D4); with a screen for
     /// each PC, the first one: it controls the Mac
     private var active: Peer? { showing.first.flatMap { peers[$0] } }
-    private var controller: Peer? { active }
+    /// SCREENS.md S3: the device whose mouse and keyboard reach the Mac. It
+    /// keeps control while its screen is kept for it (away). nil: nobody.
+    private var controlDevice: String?
+    private var controlName = ""                   // its label, also while it is away
+    private var controlSince: Double = 0           // when it got control
+    private var lastControlInput: Double = 0       // its last input event
+    /// Free after this long without its input (ControlPolicy; a setting; 0: never)
+    private var controlFreeAfter = ControlPolicy.freeAfterSeconds
+    /// The last move by a PC's F9 or the Mac's user, for "Give back"
+    private var lastControlMove: (fromDevice: String, notice: ControlNotice)?
+    private var nextControlNoticeId = 1
+    /// The connection of the PC that has control, while it shows its screen
+    private var controller: Peer? {
+        guard let device = controlDevice else { return nil }
+        return showing.compactMap { peers[$0] }.first { $0.deviceId == device }
+    }
     /// SCREENS.md S2: 1 = one PC at a time (D4), more = a screen for each PC
     private var maxScreens = 1
     private var multiScreen: Bool { maxScreens > 1 }
@@ -366,6 +407,10 @@ final class StreamSender: ObservableObject {
     var onInputEvent: ((String, InputEventPayload) -> Void)?
     /// Clipboard text from the PC that controls the Mac
     var onClipboardData: ((Data) -> Void)?
+    /// Control moved (SCREENS.md S3): to the device that has it now (nil:
+    /// nobody), from the one that had it. Network queue: release what the old
+    /// one still held; then the pointer and the focus to the new one's screen.
+    var onControlMoved: ((_ to: String?, _ from: String?) -> Void)?
 
     /// Pairing manager for secure authentication
     var pairingManager: PairingManager?
@@ -520,6 +565,7 @@ final class StreamSender: ObservableObject {
         setKept([:])
         for peer in Array(peers.values) { closeQuietly(peer) }   // its video too
         showing = []
+        resetControl()
         publishState(tcpListener != nil ? .listening(boundPort) : .idle)
         resetCounters()
     }
@@ -534,6 +580,7 @@ final class StreamSender: ObservableObject {
         setKept([:])
         for peer in Array(peers.values) { closeQuietly(peer) }   // its video too
         showing = []
+        resetControl()
         tcpListener?.cancel()
         tcpListener = nil
         housekeepingTimer?.cancel()
@@ -643,7 +690,10 @@ final class StreamSender: ObservableObject {
             onScreenRemove?(peer.deviceId)
             if multiScreen { admitWaiting() } else { tellDisplayFree() }   // the others may take it
         }
-        if wasController { tellControl() }   // S2: the next PC has the mouse and keyboard
+        // S3: the next PC has the mouse and keyboard, unless its screen is kept for it (away)
+        let before = controlDevice
+        ensureController(why: "‘\(label(peer))’ left")
+        if wasController && controlDevice == before { tellControl() }   // the others hear it is away
         Log.info(.net, "Client disconnected — waiting for reconnection...")
         publishIdleState()
     }
@@ -715,6 +765,7 @@ final class StreamSender: ObservableObject {
             onScreenRemove?(gone.deviceId)
         }
         if multiScreen { admitWaiting() } else if showing.isEmpty { tellDisplayFree() }
+        ensureController(why: "‘\(expired[0].name)’ did not come back")   // S3: control was kept for it
     }
 
     /// The loopback test (DEVICES.md D8): the Mac "sleeps" — every connection
@@ -757,7 +808,7 @@ final class StreamSender: ObservableObject {
         if pairingPeerId == peer.id { pairingAttemptFailed(by: peer) }
         // D6: a reconnect soon after is not asked again; its questions go
         if peer.allowed { allowedLately[peer.deviceId] = CACurrentMediaTime() }
-        if peer.askedSince != nil || peer.askedForDisplaySince != nil { publishQuestion() }
+        if peer.askedSince != nil || peer.askedForDisplaySince != nil || peer.askedForControlSince != nil { publishQuestion() }
         if peer.authenticated { publishConnected() }
         if let index = showing.firstIndex(of: peer.id) {
             stopVideo(peer, sendStop: false)
@@ -933,13 +984,20 @@ final class StreamSender: ObservableObject {
             if shows, let feedback = RateFeedbackPayload.deserialize(from: payload) { onRateFeedback?(peer.deviceId, feedback) }
         case .inputEvent:
             // D6: only from the PC that controls the Mac, allowed, with mouse and keyboard
-            if controls && peer.allowed && peer.rights.control { handleInputEvent(payload, from: peer) } else { dropped(.input, from: peer) }
+            if controls && peer.allowed && peer.rights.control {
+                lastControlInput = CACurrentMediaTime()   // S3: it uses control (not free after a pause)
+                handleInputEvent(payload, from: peer)
+            } else {
+                dropped(.input, from: peer)
+            }
         case .clipboardData:
             if controls && peer.allowed && peer.rights.clipboard { handleClipboardData(payload) } else { dropped(.clipboard, from: peer) }
         case .receiverCaps:
             if let caps = ReceiverCapsPayload.deserialize(from: payload) { receivedCaps(caps, from: peer) }
         case .takeDisplay:
             if !shows && peer.allowed { takeDisplay(for: peer) }
+        case .controlRequest:
+            requestedControl(by: peer)   // S3: F9 on that PC
         case .keyReveal:
             handleKeyReveal(payload, from: peer)
         case .pairConfirm:
@@ -1027,6 +1085,7 @@ final class StreamSender: ObservableObject {
             peer.goodbye = ext.features & HandshakeExtension.featureGoodbye != 0
             peer.keptDisplayAware = ext.features & HandshakeExtension.featureKeptDisplay != 0   // D8
             peer.ownScreenAware = ext.features & HandshakeExtension.featureOwnScreen != 0   // SCREENS.md S2
+            peer.controlAware = ext.features & HandshakeExtension.featureControl != 0      // SCREENS.md S3
             wantedMac = ext.wantedMac
             receiverApp = ext.appVersion.isEmpty ? "unknown" : ext.appVersion
         }
@@ -1322,8 +1381,12 @@ final class StreamSender: ObservableObject {
         showing.insert(peer.id, at: min(position, showing.count))
         peer.screenAnnounced = false
         defer { publishConnected() }   // D6: who shows the display
+        // S3: who has control (one at a time: the PC that shows the display);
+        // every PC that shows hears it (the newcomer too)
+        let before = controlDevice
+        ensureController(why: "")
+        if controlDevice == before { tellControl() }
         if multiScreen {
-            tellControl()   // who has the mouse and keyboard, to every PC that shows
             tellWaiting()   // and to the PCs that wait, who shows now
         } else {
             for other in peers.values where other.authenticated && other.allowed && other.canWait && other.id != peer.id
@@ -1362,7 +1425,9 @@ final class StreamSender: ObservableObject {
                 self.setKept(self.kept.values.min(by: { $0.until < $1.until }).map { [$0.deviceId: $0] } ?? [:])
             }
             if self.multiScreen { self.admitWaiting() }
-            if wasMulti != self.multiScreen { self.tellControl() }
+            let before = self.controlDevice
+            self.ensureController(why: "")
+            if wasMulti != self.multiScreen && self.controlDevice == before { self.tellControl() }
             self.publishConnected()
             self.publishShowingState()
         }
@@ -1420,18 +1485,19 @@ final class StreamSender: ObservableObject {
     }
 
     /// Who has the mouse and keyboard, to every PC that shows a screen:
-    /// DISPLAY_STATE 7 to a PC that reads it. A PC before S2 that reads
+    /// CONTROL_STATE to a PC that reads it (S3), and with a screen for each PC
+    /// DISPLAY_STATE 7 (S2: the name of the PC that has control, also while it
+    /// is away; "" = this one or nobody). A PC before S2 that reads
     /// PERMISSIONS (D6) hears "view only" while another one controls.
     private func tellControl() {
-        guard multiScreen else { return }
-        let controlling = controller
         for peer in showing.compactMap({ peers[$0] }) where peer.authenticated {
-            if peer.ownScreenAware {
-                let other = controlling === peer ? "" : controlling.map { label($0) } ?? ""
+            if multiScreen && peer.ownScreenAware {
+                let other = controlDevice == nil || controlDevice == peer.deviceId ? "" : controlName
                 send(peer, .displayState, DisplayStatePayload(state: .ownScreen, otherName: other).serialize())
-            } else if peer.managesRights && peer.allowed {
+            } else if multiScreen && peer.managesRights && peer.allowed {
                 send(peer, .permissions, PermissionsPayload(effectiveRights(peer)).serialize())
             }
+            if peer.controlAware { send(peer, .controlState, controlState(for: peer).serialize()) }
         }
     }
 
@@ -1439,8 +1505,174 @@ final class StreamSender: ObservableObject {
     /// does not control the Mac hears "view only" (it has no other way to know)
     private func effectiveRights(_ peer: Peer) -> DevicePermissions {
         var rights = peer.rights
-        if multiScreen && !peer.ownScreenAware && showing.contains(peer.id) && controller !== peer { rights.control = false }
+        if multiScreen && !peer.ownScreenAware && showing.contains(peer.id) && controlDevice != peer.deviceId {
+            rights.control = false
+        }
         return rights
+    }
+
+    // ── One PC controls, the others watch (SCREENS.md S3; network queue) ────
+
+    /// What a PC that shows a screen hears about control now
+    private func controlState(for peer: Peer) -> ControlStatePayload {
+        guard let device = controlDevice else { return ControlStatePayload(state: .nobody) }
+        if device == peer.deviceId { return ControlStatePayload(state: .here) }
+        if peer.askedForControlSince != nil { return ControlStatePayload(state: .asking, otherName: controlName) }
+        return ControlStatePayload(state: controller == nil ? .away : .other, otherName: controlName)
+    }
+
+    /// After the screens changed: who has control (ControlPolicy.next)
+    private func ensureController(why: String) {
+        let shown = showing.compactMap { peers[$0] }.filter(\.authenticated)
+            .map { ControlPolicy.Shown(device: $0.deviceId, mayControl: $0.allowed && $0.rights.control) }
+        let next = ControlPolicy.next(current: controlDevice, showing: shown, kept: keptDevices)
+        if next != controlDevice { moveControl(to: next, why: why, byRequest: false) }
+    }
+
+    /// Control moves. byRequest: F9 on that PC or the Mac's user (a notice
+    /// with "Give back"); otherwise it follows the screens (a PC left).
+    private func moveControl(to device: String?, why: String, byRequest: Bool) {
+        let old = controlDevice
+        let oldName = controlName
+        guard device != old else { return }
+        let peer = device.flatMap { d in showing.compactMap { peers[$0] }.first { $0.deviceId == d } }
+        controlDevice = device
+        controlName = peer.map { label($0) } ?? ""
+        controlSince = CACurrentMediaTime()
+        lastControlInput = controlSince
+        if let peer, peer.askedForControlSince != nil { peer.askedForControlSince = nil }   // answered by this
+        if device == nil {
+            if old != nil { Log.info(.input, "Nobody has the mouse and keyboard now" + (why.isEmpty ? "" : " (\(why))")) }
+        } else if old == nil && !byRequest {
+            Log.info(.input, "'\(controlName)' has the mouse and keyboard")
+        } else {
+            Log.info(.input, "'\(controlName)' has the mouse and keyboard now"
+                     + (old != nil ? " (from '\(oldName)'" + (why.isEmpty ? ")" : "; \(why))") : ""))
+            // One PC at a time, control follows the display: D4 records that move
+            if multiScreen {
+                SecurityLog.record("Mouse and keyboard moved to ‘\(controlName)’"
+                                   + (old != nil ? " from ‘\(oldName)’" : "") + (why.isEmpty ? "" : " (\(why))"))
+            }
+        }
+        tellControl()
+        publishQuestion()
+        publishConnected()
+        onControlMoved?(device, old)
+        // The Mac's notice: between two PCs only (not the first PC, not "nobody");
+        // one PC at a time, the display's notice says it
+        guard let old, device != nil, multiScreen else {
+            lastControlMove = nil
+            return
+        }
+        let canGiveBack = byRequest && showing.compactMap({ peers[$0] }).contains {
+            $0.deviceId == old && $0.allowed && $0.rights.control
+        }
+        let notice = ControlNotice(from: oldName, to: controlName, why: why, canGiveBack: canGiveBack, id: nextControlNoticeId)
+        nextControlNoticeId += 1
+        lastControlMove = canGiveBack ? (fromDevice: old, notice: notice) : nil
+        DispatchQueue.main.async { [weak self] in
+            self?.controlNotice = notice
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                if self?.controlNotice == notice { self?.controlNotice = nil }
+            }
+        }
+    }
+
+    /// CONTROL_REQUEST: F9 on that PC
+    private func requestedControl(by peer: Peer) {
+        let now = CACurrentMediaTime()
+        let idle = now - max(lastControlInput, controlSince)
+        let answer = ControlPolicy.request(requester: peer.deviceId, mayControl: peer.allowed && peer.rights.control,
+                                           asksFirst: peer.rights.askBeforeTakingControl,
+                                           showsScreen: showing.contains(peer.id),
+                                           controller: controlDevice, controllerConnected: controller != nil,
+                                           idleSeconds: idle, freeAfter: controlFreeAfter)
+        switch answer {
+        case .already:
+            if peer.controlAware { send(peer, .controlState, controlState(for: peer).serialize()) }
+        case .noScreen:
+            Log.every(10, key: "control-noscreen-\(peer.id)", .info, .input,
+                      "'\(label(peer))' asked for the mouse and keyboard but shows no screen: ignored")
+        case .notAllowed:
+            Log.every(10, key: "control-refused-\(peer.id)", .info, .input,
+                      "'\(label(peer))' asked for the mouse and keyboard: " + (peer.allowed ? "view only" : "not allowed yet"))
+            SecurityLog.record(every: 60, key: "control-refused-\(peer.deviceId)",
+                               "Refused: ‘\(label(peer))’ asked for the mouse and keyboard (view only)")
+            if peer.controlAware { send(peer, .controlState, controlState(for: peer).serialize()) }
+        case .takeNow:
+            let free = ControlPolicy.isFree(controller: controlDevice, controllerConnected: controller != nil,
+                                            idleSeconds: idle, freeAfter: controlFreeAfter)
+            let why = controlDevice == nil ? "F9 on that PC"
+                : controller == nil ? "F9 on that PC; ‘\(controlName)’ had lost its connection"
+                : free && peer.rights.askBeforeTakingControl ? "F9 on that PC; ‘\(controlName)’ had not used them for \(Int(idle)) s"
+                : "F9 on that PC"
+            moveControl(to: peer.deviceId, why: why, byRequest: true)
+        case .ask:
+            guard peer.askedForControlSince == nil else { return }   // asked already
+            peer.askedForControlSince = now
+            if peer.controlAware { send(peer, .controlState, controlState(for: peer).serialize()) }
+            Log.info(.input, "'\(label(peer))' wants the mouse and keyboard ('\(controlName)' has them): asking on the Mac")
+            publishQuestion()
+        }
+    }
+
+    /// The Mac's user answered "may this PC have the mouse and keyboard?" (main thread)
+    func answerControl(peerId: Int, allow: Bool) {
+        networkQueue.async { [weak self] in
+            guard let self, let peer = self.peers[peerId], peer.askedForControlSince != nil else { return }
+            if allow && self.showing.contains(peer.id) && peer.allowed && peer.rights.control {
+                self.moveControl(to: peer.deviceId, why: "allowed on this Mac", byRequest: true)
+            } else {
+                self.keepControl(from: peer, why: allow ? "it no longer shows a screen" : "kept on this Mac")
+            }
+        }
+    }
+
+    /// Its question was answered no (or not at all): control stays where it is
+    private func keepControl(from peer: Peer, why: String) {
+        peer.askedForControlSince = nil
+        Log.info(.input, "The mouse and keyboard stay" + (controlName.isEmpty ? "" : " with '\(controlName)'")
+                 + ": '\(label(peer))' asked, \(why)")
+        SecurityLog.record("Mouse and keyboard kept" + (controlName.isEmpty ? "" : " with ‘\(controlName)’")
+                           + " (‘\(label(peer))’ asked; \(why))")
+        if peer.controlAware && peers[peer.id] === peer {
+            send(peer, .controlState, ControlStatePayload(state: .refused, otherName: controlName).serialize())
+        }
+        publishQuestion()
+    }
+
+    /// The Mac's "Give back" on the notice (main thread)
+    func giveControlBack() {
+        controlNotice = nil
+        networkQueue.async { [weak self] in
+            guard let self, let back = self.lastControlMove else { return }
+            self.lastControlMove = nil
+            guard let peer = self.showing.compactMap({ self.peers[$0] }).first(where: { $0.deviceId == back.fromDevice }),
+                  peer.allowed, peer.rights.control else { return }
+            self.moveControl(to: peer.deviceId, why: "Give back on this Mac", byRequest: false)
+        }
+    }
+
+    /// Hides the notice (main thread)
+    func dismissControlNotice() {
+        controlNotice = nil
+    }
+
+    /// Free after this many seconds without input from the PC that has
+    /// control (0: never by time). Any thread.
+    func setControlFreeAfter(_ seconds: Double) {
+        networkQueue.async { [weak self] in self?.controlFreeAfter = seconds }
+    }
+
+    /// Every session ended: nobody has control
+    private func resetControl() {
+        let old = controlDevice
+        controlDevice = nil
+        controlName = ""
+        lastControlMove = nil
+        if old != nil { onControlMoved?(nil, old) }
+        publishConnected()
+        DispatchQueue.main.async { [weak self] in self?.controlNotice = nil }
     }
 
     /// The PCs waiting for a screen (or only `peer`): the Mac is full, and who
@@ -1718,6 +1950,10 @@ final class StreamSender: ObservableObject {
                     self.announceScreen(peer)
                 }
             }
+            // S3: view only now: control goes to the next PC; allowed now and nobody has it: to this one
+            let before = self.controlDevice
+            self.ensureController(why: "its settings changed on this Mac")
+            if self.controlDevice == before { self.tellControl() }
         }
     }
 
@@ -1732,6 +1968,7 @@ final class StreamSender: ObservableObject {
                 self.publishKept()
                 self.onScreenRemove?(deviceId)
                 if self.multiScreen { self.admitWaiting() } else if self.showing.isEmpty { self.tellDisplayFree() }
+                self.ensureController(why: "forgotten on this Mac")   // S3: control was kept for it
             }
             self.allowedLately[deviceId] = nil
             self.refusedLately[deviceId] = nil
@@ -1856,6 +2093,10 @@ final class StreamSender: ObservableObject {
                 return (since, DeviceQuestion(peerId: peer.id, deviceId: peer.deviceId, name: name,
                                               address: peer.address, kind: .takeDisplay(from: active.map { label($0) } ?? "")))
             }
+            if let since = peer.askedForControlSince {   // S3
+                return (since, DeviceQuestion(peerId: peer.id, deviceId: peer.deviceId, name: name,
+                                              address: peer.address, kind: .takeControl(from: controlName)))
+            }
             return nil
         }
         let first = waiting.min(by: { $0.0 < $1.0 })?.1
@@ -1872,10 +2113,12 @@ final class StreamSender: ObservableObject {
             entry.waitingForApproval = entry.waitingForApproval || peer.askedSince != nil
             connected[peer.deviceId] = entry
         }
-        let controlling = controller?.deviceId
+        let controlling = controlDevice
+        let away = controlDevice != nil && controller == nil
         DispatchQueue.main.async { [weak self] in
             if self?.connectedDevices != connected { self?.connectedDevices = connected }
             if self?.controllerDeviceId != controlling { self?.controllerDeviceId = controlling }
+            if self?.controllerAway != away { self?.controllerAway = away }
         }
     }
 
@@ -1910,6 +2153,9 @@ final class StreamSender: ObservableObject {
         for peer in Array(peers.values) {
             if let since = peer.askedSince, now - since > askWithin { refuseConnection(peer, why: "no answer on the Mac") }
             if let since = peer.askedForDisplaySince, now - since > 60 { keepDisplay(from: peer, why: "no answer on the Mac") }
+            if let since = peer.askedForControlSince, now - since > ControlPolicy.askWithinSeconds {
+                keepControl(from: peer, why: "no answer on this Mac")   // S3
+            }
         }
         for peer in Array(peers.values) {
             if peer.authenticated {

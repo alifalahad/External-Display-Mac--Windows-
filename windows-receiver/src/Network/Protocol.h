@@ -66,6 +66,8 @@ enum class MessageType : uint8_t {
     Permissions   = 0x95,   // Mac → Win: what this PC may do (D6)
     Access        = 0x96,   // Mac → Win: the Mac's user is asked whether this PC may connect, or said no (D6)
     Forgotten     = 0x97,   // Mac → Win: the Mac removed this PC (D6)
+    ControlRequest = 0x98,  // Win → Mac: this PC's user pressed F9: the mouse and keyboard, please (SCREENS.md S3)
+    ControlState  = 0x99,   // Mac → Win: who has the mouse and keyboard; what became of F9 (S3)
     Disconnect    = 0xFF,
 
     // Data (UDP)
@@ -356,6 +358,27 @@ struct PermissionsPayload {
 static_assert(sizeof(PermissionsPayload) == 8, "PermissionsPayload must be 8 bytes");
 constexpr uint32_t PERM_CONTROL   = 1 << 0;   // this PC's mouse and keyboard reach the Mac
 constexpr uint32_t PERM_CLIPBOARD = 1 << 1;   // clipboard text, both ways
+
+// ── One PC controls, the others watch (SCREENS.md S3) ──────────────────────
+
+enum ControlStateKind : uint8_t {
+    CONTROL_HERE    = 1,   // this PC has the Mac's mouse and keyboard
+    CONTROL_OTHER   = 2,   // the PC named has them: F9 asks for them
+    CONTROL_ASKING  = 3,   // this PC asked: the Mac's user decides (name: who has them)
+    CONTROL_REFUSED = 4,   // the Mac's user kept them with the PC named, or did not answer
+    CONTROL_AWAY    = 5,   // the PC named has them but lost its connection: F9 takes them at once
+    CONTROL_NOBODY  = 6,   // no PC has them: F9 takes them
+};
+
+/// CONTROL_STATE payload (Mac → Windows, 68 bytes, only after authentication,
+/// only to a PC with HELLO feature bit 6 that shows a screen): whenever it
+/// changes, and as the answer to each CONTROL_REQUEST (which has no payload)
+struct ControlStatePayload {
+    uint8_t state = 0;            // ControlStateKind
+    uint8_t reserved[3] = {};
+    char    otherName[64] = {};   // the other PC's name, UTF-8, NUL-padded
+};
+static_assert(sizeof(ControlStatePayload) == 68, "ControlStatePayload must be 68 bytes");
 
 enum AccessState : uint8_t {
     ACCESS_WAITING = 1,   // the Mac's user is asked whether this PC may connect

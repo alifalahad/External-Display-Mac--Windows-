@@ -20,7 +20,8 @@ copy and paste between the two machines. Several laptops at once each get a scre
 - A real virtual display: it appears in System Settings → Displays and can be arranged like a
   monitor.
 - A screen for each PC: up to four PCs at once, each with a screen of its own at its own size;
-  one of them uses the Mac's mouse and keyboard, the others watch. Or one PC at a time, as before.
+  one of them uses the Mac's mouse and keyboard, the others watch, and **F9** on one of them asks
+  for the mouse and keyboard. Or one PC at a time, as before.
 - Hardware encoding (VideoToolbox, low-latency mode) and hardware decoding (Media Foundation
   through Direct3D 11). Frames stay on the GPU, with a software fallback.
 - Event-driven rendering with a single queued frame: nothing is drawn when nothing changed.
@@ -110,7 +111,8 @@ From then on they connect without asking. The PC remembers every Mac it paired w
 with F6 needs no code. The list says "paired" or "new", and **Delete** forgets a paired Mac.
 
 **What each PC may do.** In the Mac app, **Paired PCs…** lists every PC with its own settings:
-mouse and keyboard (off: it only watches), clipboard, connect on its own or ask you each time,
+mouse and keyboard (F9 takes them, F9 asks you first, or never: it only watches), clipboard,
+connect on its own or ask you each time,
 ask before it takes the display. **Forget…** disconnects it at once. When a PC connects, the Mac
 tells you which one and what it may do. On the PC, **F8** lists the paired Macs; forgetting one
 tells that Mac too. Who paired, connected, was refused or forgotten: the Mac's 🔍 → **Show
@@ -132,7 +134,8 @@ showing on ‘Office PC’. Press Enter to move the display here." **Enter** mov
 first PC then offers **Enter** to bring it back, and the Mac shows a notice with *Move back*.
 
 Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of this PC ·
-**F11** full screen / window · **F2** diagnostics · **F3** mouse & keyboard to the Mac ·
+**F9** ask for the Mac's mouse & keyboard · **F11** full screen / window · **F2** diagnostics ·
+**F3** mouse & keyboard to the Mac ·
 **F4** pointer drawn on the PC / in the video · **F5** present at once / on the refresh.
 
 ## Documentation
@@ -156,8 +159,8 @@ Controls on Windows: **Esc** quit · **F6** choose another Mac · **F7** name of
 ## Status and limitations
 
 - A screen for each PC, up to four ([SCREENS.md](SCREENS.md) S2), but one Mac desktop: one PC at a
-  time uses the mouse and keyboard (the first that connected), the others watch. Moving control
-  with a key is S3. A separate Mac desktop for each person is not possible
+  time uses the mouse and keyboard, the others watch; F9 moves them (S3). A separate Mac desktop
+  for each person is not possible
   ([why](SCREENS.md#what-this-file-does-not-do-a-separate-mac-for-each-person)).
 - All screens share the Mac's video encoder: more screens can mean fewer frames a second each
   (measured on an M2: [PERFORMANCE.md](docs/PERFORMANCE.md#several-screens-at-once-screensmd-s1)).

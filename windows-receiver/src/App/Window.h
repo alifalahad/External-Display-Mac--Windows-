@@ -90,6 +90,8 @@ public:
     bool TakeRenameRequest()     { bool r = renameRequested_; renameRequested_ = false; return r; }
     /// F8: the list of paired Macs (DEVICES.md D6)
     bool TakePairedMacsRequest() { bool r = pairedMacsRequested_; pairedMacsRequested_ = false; return r; }
+    /// F9: ask the Mac for its mouse and keyboard (SCREENS.md S3); never sent to the Mac as a key
+    bool TakeControlRequest()    { bool r = controlRequested_; controlRequested_ = false; return r; }
 
     // ── Display path (docs/SMOOTHNESS.md, step 3) ──────────────────────────────
     // DPI of the window's monitor (96 = 100 %): the receiver is per-monitor
@@ -131,6 +133,7 @@ private:
     bool pointerToggle_   = false;
     bool renameRequested_ = false;
     bool pairedMacsRequested_ = false;
+    bool controlRequested_ = false;
 
     UINT dpi_             = 96;
     bool presentToggle_   = false;

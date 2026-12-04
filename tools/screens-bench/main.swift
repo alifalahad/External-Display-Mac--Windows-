@@ -17,6 +17,11 @@
 //                        tools/screens-bench.sh, which starts it as an app.
 //                        Writes one CSV row a second (--csv): frames, encode
 //                        times, CPU, memory, heat, power, lid, sleep and wake.
+//   control              SCREENS.md S3: the pointer, the keyboard focus and
+//                        typing follow control, with the app's own code, on
+//                        two PCs' screens with a helper app's window on each
+//                        (ControlBench.swift). Needs Accessibility: run it
+//                        through tools/screens-bench.sh too.
 //
 // Results go to stdout and, with --out=<file>, to that file. The bench never
 // touches the app's settings, pairings or log (BenchLog.swift).
@@ -1138,6 +1143,7 @@ let usage = """
     screens-bench encode [seconds per row, default 8]
     screens-bench soak <encoders> <W>x<H> <fps> <minutes>
     screens-bench capture <screens> <W>x<H> <seconds>
+    screens-bench control
     Options: --out=<results file>  --csv=<file> (capture: one row a second)
     """
 
@@ -1154,6 +1160,10 @@ case "capture":
     guard positional.count == 4, let n = Int(positional[1]), (1...8).contains(n), let (w, h) = size(positional[2]),
           let seconds = Double(positional[3]) else { print(usage); exit(1) }
     runCapture(screens: n, width: w, height: h, seconds: seconds)
+case "control":
+    runControl()
+case "window-host":   // control's helper app
+    runWindowHost(Array(positional.dropFirst()))
 default:
     print(usage)
     exit(1)
