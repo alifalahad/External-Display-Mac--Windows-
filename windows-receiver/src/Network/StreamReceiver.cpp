@@ -90,6 +90,7 @@ bool StreamReceiver::connect(const std::vector<std::string>& hosts, uint16_t por
     m_pairingClosed.store(false);
     m_pairingRetry.store(false);
     m_accessRefused.store(false);
+    m_stoppedByMac.store(false);
     m_removedByMac.store(false);
     m_goodbye.store(Goodbye::Pending);
     m_macReached.store(false);   // D8
@@ -219,6 +220,16 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
                 m_control.state = Control::Unknown;
                 m_control.otherPc.clear();
                 m_control.serial++;
+            }
+            // S4: a new connection shows this PC's own screen; the list comes again
+            if (m_screens.known) {
+                m_screens = ScreensInfo{ false, false, {}, m_screens.serial + 1 };
+            }
+            if (m_watch.state != Watch::Own) {
+                m_watch = WatchInfo{ Watch::Own, false, false, 0, {}, m_watch.serial + 1 };
+            }
+            if (m_watchers.count != 0) {
+                m_watchers = WatchersInfo{ 0, {}, m_watchers.serial + 1 };
             }
         }
         m_rightsKnown.store(false);                    // D6: so does what this PC may do
@@ -351,6 +362,15 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
                     break;
                 case exdp::MessageType::ControlState:   // S3, encrypted
                     handleControlState(payload);
+                    break;
+                case exdp::MessageType::ScreenList:     // S4, encrypted
+                    handleScreenList(payload);
+                    break;
+                case exdp::MessageType::WatchState:     // S4, encrypted
+                    handleWatchState(payload);
+                    break;
+                case exdp::MessageType::ScreenWatchers: // S4, encrypted
+                    handleScreenWatchers(payload);
                     break;
                 case exdp::MessageType::Access:
                     handleAccess(payload);
@@ -1066,6 +1086,15 @@ void StreamReceiver::handleAccess(const std::vector<uint8_t>& payload) {
             m_accessWaiting.store(false);
             m_accessRefused.store(true);
             break;
+        case exdp::ACCESS_STOPPED:
+            // SCREENS.md S5: the Mac's user stopped this PC's screen; Enter connects again
+            LOG_INFO("Net") << "The Mac's user stopped this PC's screen";
+            SecurityLog::Record("Screen stopped by the user of the Mac at " + m_currentHost +
+                                ": disconnected until this PC connects again (Enter)");
+            m_accessWaiting.store(false);
+            m_stoppedByMac.store(true);
+            m_accessRefused.store(true);
+            break;
         default:
             break;
     }
@@ -1191,6 +1220,172 @@ bool StreamReceiver::requestControl() {
     }
     LOG_INFO("Net") << "Asking the Mac for its mouse and keyboard (F9)";
     tcpSendMessage(exdp::MessageType::ControlRequest, nullptr, 0);
+    return true;
+}
+
+// ── Watching another screen (SCREENS.md S4) ────────────────────────────────
+
+void StreamReceiver::handleScreenList(const std::vector<uint8_t>& payload) {
+    if (payload.size() < sizeof(exdp::ScreenListHeader)) {
+        LOG_WARN("Net") << "Ignoring a short SCREEN_LIST";
+        return;
+    }
+    exdp::ScreenListHeader header;
+    memcpy(&header, payload.data(), sizeof(header));
+    ScreensInfo list;
+    list.known = true;
+    list.mayWatch = (header.flags & exdp::SCREEN_LIST_MAY_WATCH) != 0;
+    for (size_t i = 0; i < header.count && i < exdp::SCREEN_LIST_MAX; i++) {
+        const size_t at = sizeof(header) + i * sizeof(exdp::ScreenListEntry);
+        if (at + sizeof(exdp::ScreenListEntry) > payload.size()) break;   // cut short
+        exdp::ScreenListEntry entry;
+        memcpy(&entry, payload.data() + at, sizeof(entry));
+        if (entry.kind != exdp::SCREEN_KIND_PC && entry.kind != exdp::SCREEN_KIND_MAC) break;   // a newer kind
+        ScreenChoice choice;
+        choice.id = entry.id;
+        choice.macScreen = entry.kind == exdp::SCREEN_KIND_MAC;
+        choice.controls = (entry.state & exdp::SCREEN_STATE_CONTROLS) != 0;
+        choice.watching = (entry.state & exdp::SCREEN_STATE_WATCHING) != 0;
+        choice.watchers = entry.watchers;
+        choice.width = entry.width;
+        choice.height = entry.height;
+        choice.name = exdp::SanitizeName(std::string(entry.name, strnlen(entry.name, sizeof(entry.name))));
+        list.screens.push_back(std::move(choice));
+    }
+    if (!list.mayWatch) list.screens.clear();
+    const bool mayWatch = list.mayWatch;
+    const size_t count = list.screens.size();
+    bool first;
+    {
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        first = !m_screens.known || m_screens.mayWatch != mayWatch;
+        list.serial = m_screens.serial + 1;
+        m_screens = std::move(list);
+    }
+    if (first) {
+        LOG_INFO("Net") << (mayWatch ? "The Mac lets this PC watch other screens (F6): " + std::to_string(count) + " now"
+                                     : std::string("The Mac does not let this PC watch other screens"));
+    }
+}
+
+void StreamReceiver::handleWatchState(const std::vector<uint8_t>& payload) {
+    if (payload.size() < sizeof(exdp::WatchStatePayload)) {
+        LOG_WARN("Net") << "Ignoring a short WATCH_STATE";
+        return;
+    }
+    exdp::WatchStatePayload p;
+    memcpy(&p, payload.data(), sizeof(p));
+    const std::string name = exdp::SanitizeName(std::string(p.name, strnlen(p.name, sizeof(p.name))));
+    Watch state;
+    switch (p.state) {
+        case exdp::WATCH_OWN:         state = Watch::Own; break;
+        case exdp::WATCH_WATCHING:    state = Watch::Watching; break;
+        case exdp::WATCH_REFUSED:     state = Watch::Refused; break;
+        case exdp::WATCH_GONE:        state = Watch::Gone; break;
+        case exdp::WATCH_TOO_SLOW:    state = Watch::TooSlow; break;
+        case exdp::WATCH_UNAVAILABLE: state = Watch::Unavailable; break;
+        default:
+            LOG_WARN("Net") << "Ignoring WATCH_STATE " << int(p.state);
+            return;
+    }
+    const bool mac = p.kind == exdp::SCREEN_KIND_MAC;
+    const std::string what = mac ? "the Mac's own screen" : "'" + name + "'s screen";
+    WatchInfo before;
+    {
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        before = m_watch;
+        m_watch.state = state;
+        m_watch.watchedBefore = state == Watch::Refused && p.screenId != 0;
+        m_watch.macScreen = mac;
+        m_watch.id = p.screenId;
+        m_watch.name = name;
+        m_watch.serial++;
+    }
+    switch (state) {
+        case Watch::Own:
+            LOG_INFO("Net") << "This PC shows its own screen" << (before.state == Watch::Watching ? " again" : "");
+            break;
+        case Watch::Watching:
+            LOG_INFO("Net") << "This PC shows " << what;
+            if (before.state != Watch::Watching || before.id != p.screenId) {
+                SecurityLog::Record(mac ? "Watching the Mac's own screen (the Mac at " + m_currentHost + ")"
+                                        : "Watching ‘" + name + "’'s screen on the Mac at " + m_currentHost);
+            }
+            break;
+        case Watch::Refused:
+            LOG_INFO("Net") << "The Mac does not let this PC watch other screens"
+                            << (p.screenId != 0 ? " any more: its own screen again" : "");
+            break;
+        case Watch::Gone:
+            LOG_INFO("Net") << what << " went: this PC shows its own again";
+            break;
+        case Watch::TooSlow:
+            LOG_INFO("Net") << "This PC's connection is too slow for " << what << ": its own screen again";
+            break;
+        case Watch::Unavailable:
+            LOG_INFO("Net") << "That screen is not on the Mac now";
+            break;
+    }
+}
+
+void StreamReceiver::handleScreenWatchers(const std::vector<uint8_t>& payload) {
+    if (payload.size() < sizeof(exdp::ScreenWatchersHeader)) {
+        LOG_WARN("Net") << "Ignoring a short SCREEN_WATCHERS";
+        return;
+    }
+    WatchersInfo now;
+    now.count = payload[0];
+    for (size_t i = 0; i < static_cast<size_t>(now.count) && i < exdp::SCREEN_WATCHERS_NAMES; i++) {
+        const size_t at = sizeof(exdp::ScreenWatchersHeader) + i * 64;
+        if (at + 64 > payload.size()) break;
+        const char* field = reinterpret_cast<const char*>(payload.data() + at);
+        now.names.push_back(exdp::SanitizeName(std::string(field, strnlen(field, 64))));
+    }
+    std::vector<std::string> added;
+    {
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        for (const std::string& name : now.names) {
+            if (std::find(m_watchers.names.begin(), m_watchers.names.end(), name) == m_watchers.names.end()) {
+                added.push_back(name);
+            }
+        }
+        now.serial = m_watchers.serial + 1;
+        m_watchers = now;
+    }
+    // The owner is told, and the security record keeps it
+    for (const std::string& name : added) {
+        LOG_INFO("Net") << "'" << name << "' watches this PC's screen";
+        SecurityLog::Record("‘" + name + "’ watches this PC's screen (the Mac at " + m_currentHost + ")");
+    }
+    if (now.count == 0) LOG_INFO("Net") << "Nobody watches this PC's screen now";
+}
+
+StreamReceiver::ScreensInfo StreamReceiver::screens() const {
+    std::lock_guard<std::mutex> lock(m_controlMutex);
+    return m_screens;
+}
+
+StreamReceiver::WatchInfo StreamReceiver::watch() const {
+    std::lock_guard<std::mutex> lock(m_controlMutex);
+    return m_watch;
+}
+
+StreamReceiver::WatchersInfo StreamReceiver::watchers() const {
+    std::lock_guard<std::mutex> lock(m_controlMutex);
+    return m_watchers;
+}
+
+bool StreamReceiver::requestWatch(uint32_t screenId) {
+    if (!isSecure()) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        if (!m_screens.known) return false;   // a Mac before S4 would not answer
+    }
+    LOG_INFO("Net") << (screenId == 0 ? std::string("Back to this PC's own screen")
+                                      : "Asking the Mac to show screen #" + std::to_string(screenId) + " here");
+    exdp::WatchRequestPayload request;
+    request.screenId = screenId;
+    tcpSendMessage(exdp::MessageType::WatchRequest, &request, sizeof(request));
     return true;
 }
 
@@ -1540,6 +1735,7 @@ bool StreamReceiver::waitForPairingRetry() {
     m_pairingRetry.store(false);
     m_pairingClosed.store(false);
     m_accessRefused.store(false);
+    m_stoppedByMac.store(false);
     m_removedByMac.store(false);
     return m_running.load();
 }
@@ -1608,7 +1804,9 @@ void StreamReceiver::sendHello() {
     extension.features = exdp::FEATURE_MAC_IDENTITY | exdp::FEATURE_DISPLAY_HANDOFF | exdp::FEATURE_DEVICE_RIGHTS |
                          exdp::FEATURE_KEPT_DISPLAY | (m_goodbyeOnly ? exdp::FEATURE_GOODBYE : 0u) |
                          (m_ownScreen ? exdp::FEATURE_OWN_SCREEN : 0u) |
-                         (m_ownScreen && m_controlRequests ? exdp::FEATURE_CONTROL : 0u);
+                         (m_ownScreen && m_controlRequests ? exdp::FEATURE_CONTROL : 0u) |
+                         (m_ownScreen && m_watchScreens ? exdp::FEATURE_WATCH : 0u) |
+                         (m_hubAware ? exdp::FEATURE_HUB : 0u);
     extension.hasWantedMac = hasWanted;
     extension.wantedMac = wanted;
     const std::vector<uint8_t> records = exdp::EncodeHelloExtension(extension);

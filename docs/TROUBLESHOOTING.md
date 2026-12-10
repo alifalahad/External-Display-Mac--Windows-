@@ -352,9 +352,24 @@ the Mac's main screen first — with Accessibility allowed. Without it macOS put
 Space that may not be showing: find them with Mission Control. (Before S2, *Remove* left the
 virtual display behind, invisible, until the app quit.)
 
-**A PC says "… is showing all the screens it can".** The Mac shows four screens, or the screens
-already need all the encoder can carry (large screens). The PC gets one as soon as one is free;
-or set another PC to **Shows this Mac's screen** (Paired PCs), or choose **One PC at a time**.
+**A PC says "… is showing all the screens it can" (the Mac is full).** The Mac shows four screens,
+or the screens already need all the encoder can carry (large screens: the Mac's list says "encoder
+up to …%"). The PC gets a screen by itself as soon as one is free. To make room: in the Mac's list,
+**⋯ → Stop this screen** for a PC that does not need its screen now (it connects again with Enter),
+or quit the receiver on a PC; a PC that only watches another screen (F6) still holds its own. **One
+PC at a time** in the Mac's window shows one screen in turn instead.
+
+**My PC's screen is missing.** Look at the Mac's list of screens:
+- *Not listed, the PC shows "… is showing all the screens it can"*: the Mac is full (above).
+- *Not listed, the PC shows "… stopped this PC's screen"*: someone chose *Stop this screen* on the
+  Mac; Enter on the PC connects again.
+- *Listed, "starting…" for long*: the screen could not be made or captured; the window's line says
+  why ("No screen for ‘…’: …"). Screen Recording must be on for the Mac app.
+- *Not in System Settings → Displays*: the Mac makes a PC's screen only while that PC is connected
+  (and keeps it 30 seconds after the PC lost its connection). *One PC at a time* makes one screen
+  for all.
+- *The picture froze*: this Mac's display went to sleep (it comes back when the display wakes), or
+  the PC watches another screen (F6 → this PC's own screen).
 
 **A PC says "Watching: ‘…’ uses the mouse and keyboard".** One PC at a time uses the Mac's mouse
 and keyboard ([SCREENS.md](../SCREENS.md) S3). Press **F9** on this PC to ask for them. Its mouse
@@ -377,6 +392,55 @@ Mac's notice also has **Give back**.
 **Typing goes to the wrong window after F9.** The focus goes to the window in front on the screen
 of the PC that has control — with Accessibility allowed for the Mac app. Without it only the
 pointer moves: click the window you want.
+
+**F6 shows the list of Macs, not the Mac's screens.** Watching other screens
+([SCREENS.md](../SCREENS.md) S4) needs: *May watch other screens* for this PC on the Mac (Paired
+PCs), *A screen for each PC* on the Mac, this PC showing a screen of its own (not waiting for
+room), and both apps of this version or newer.
+
+**The screen I want to watch is not in F6's list.** Only PCs whose app is of this version or newer
+are listed (their users are told who watches), and not a PC set to show the Mac's screen (watch the
+Mac's own screen instead). A PC that lost its connection is listed again when it is back.
+
+**"This PC's connection is too slow for ‘…’'s screen".** That screen's bitrate follows the slowest
+PC that shows it, but never below half of what its own PC's link carries: a watcher far below
+that for 5 seconds goes back to its own screen, so that the others keep a good picture. Move
+closer to the Wi-Fi, use a cable, or let the slower PC watch when fewer others do.
+
+**"‘…’'s screen is gone".** The PC whose screen you watched left (or did not come back within 30
+seconds). You see your own screen again; F6 lists what there is now.
+
+**A PC watches my screen and I did not want that.** It is listed on your PC ("‘…’ is watching this
+screen", F2) and in its security record, and on the Mac. On the Mac, switch off *May watch other
+screens* for that PC (Paired PCs): it shows its own screen again at once.
+
+**The Mac went to sleep while the PCs only watched.** Check the switch **Keep the Mac awake for its
+PCs** in the window (on by default). With it on, `pmset -g assertions` lists "External Display:
+PCs connected" while a PC is connected. A closed lid still puts a MacBook to sleep: keep it open.
+
+**The PCs' pictures froze when the Mac's screen went dark.** While this Mac's displays sleep, macOS
+gives the PCs' screens no picture (measured: no frames at all). The app keeps the display on while
+a PC shows a screen, unless *Keep the Mac awake* is off; the lock key, a hot corner or the lid
+still put it to sleep. When the displays wake, every PC's picture comes back by itself within a
+few seconds, on the same screen, with its windows (the log says "capturing … again").
+
+**One PC's picture pauses for a moment when another PC leaves.** When a PC's screen goes, macOS
+may stop the capture of another screen too, for no reason the app can see. The app starts that
+capture again on the same screen within a moment (the log says "capturing again"); its windows
+stay where they are.
+
+**The Mac's screen no longer locks by itself.** While a PC shows a screen, the app keeps this
+Mac's display on (see above), so the "after the display turns off" lock never starts. Lock it with
+⌃⌘Q when you leave it, or switch off *Keep the Mac awake for its PCs* (then the PCs' pictures stop
+when the display sleeps).
+
+**"Move the front window" moved nothing.** The window line says why: no window in front (click the
+window first, then use the menu bar's External Display menu: it keeps that app in front), no
+Accessibility for the app, or an app that does not let its window move (a full-screen window: leave
+full screen first).
+
+**A PC says "… stopped this PC's screen".** The Mac's user chose *Stop this screen*. Press Enter on
+the PC to connect again. An older PC says "… did not allow this PC" instead (the same, Enter).
 
 **A PC's screen has the wrong size.** The PC says its screen's size when it connects and when its
 window moves to another monitor. A receiver older than S2 says none: its screen gets the **Size**

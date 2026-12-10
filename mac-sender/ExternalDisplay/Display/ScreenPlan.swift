@@ -98,6 +98,12 @@ enum ScreenPlan {
         return candidates.first { pixels * $0 <= pixelBudget }
     }
 
+    /// SCREENS.md S5: how much of the encoder these screens use at most (0–1
+    /// and more): every pixel of each at its frame rate, against the budget
+    static func load(screens: [(width: Int, height: Int, fps: Int)]) -> Double {
+        Double(screens.reduce(0) { $0 + $1.width * $1.height * $1.fps }) / Double(pixelBudget)
+    }
+
     /// May one more screen of this size show besides `screens`?
     static func fits(_ newcomer: (width: Int, height: Int), besides screens: [(width: Int, height: Int)]) -> Bool {
         screens.count < maxScreens && framesPerSecond(screens: screens + [newcomer], maxFps: lowestFps) != nil

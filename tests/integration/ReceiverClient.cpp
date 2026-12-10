@@ -177,6 +177,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <psapi.h>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -199,6 +200,8 @@ struct TestPc {
     StreamReceiver rx;
     std::mutex m;
     std::vector<int64_t> frameUs;     // when each frame completed
+    std::vector<uint64_t> sentUs;     // S7: when the Mac sent it (its clock)
+    std::vector<uint64_t> encodedUs;  // S7: when the Mac's encoder finished it (its clock)
     std::vector<int64_t> startUs;     // when each START_STREAM came
     uint32_t width = 0, height = 0;   // the last START_STREAM's size (SCREENS.md S2)
     size_t keyframesAsked = 0;
@@ -212,6 +215,8 @@ struct TestPc {
         rx.setFrameCallback([this](const uint8_t*, size_t, const FrameTimeline& t) {
             std::lock_guard<std::mutex> lock(m);
             frameUs.push_back(t.completeUs);
+            sentUs.push_back(t.sendUs);
+            encodedUs.push_back(t.encodeEndUs);
         });
         rx.setStreamInfoCallback([this](uint32_t w, uint32_t h, uint32_t) {
             std::lock_guard<std::mutex> lock(m);
@@ -2613,6 +2618,721 @@ int RunControl(const std::string& host, uint16_t port, const std::string& codeFi
     return failures == 0 ? 0 : 1;
 }
 
+// ── Watching another screen (SCREENS.md S4) ──────────────────────────────────
+
+/// The Mac's number for a screen in this PC's list: a PC's by name, or the Mac's own (0: not listed)
+uint32_t ScreenId(TestPc& pc, const std::string& name, bool macScreen = false) {
+    for (const StreamReceiver::ScreenChoice& s : pc.rx.screens().screens) {
+        if (s.macScreen == macScreen && (macScreen || s.name == name)) return s.id;
+    }
+    return 0;
+}
+
+bool Shows(TestPc& pc, StreamReceiver::Watch state, const std::string& name = {}) {
+    const StreamReceiver::WatchInfo w = pc.rx.watch();
+    return w.state == state && (name.empty() || w.name == name);
+}
+
+std::string WatchText(TestPc& pc) {
+    static const char* names[] = { "own", "watching", "refused", "gone", "too slow", "unavailable" };
+    const StreamReceiver::WatchInfo w = pc.rx.watch();
+    return std::string(names[static_cast<int>(w.state)]) + (w.name.empty() ? "" : " '" + w.name + "'") +
+           (w.macScreen ? " (the Mac's)" : "");
+}
+
+std::string ListText(TestPc& pc) {
+    const StreamReceiver::ScreensInfo list = pc.rx.screens();
+    if (!list.known) return "no list";
+    std::string text = list.mayWatch ? "may watch" : "may not watch";
+    for (const StreamReceiver::ScreenChoice& s : list.screens) {
+        text += " #" + std::to_string(s.id) + (s.macScreen ? " Mac " : " ") + s.name + " " + std::to_string(s.width) + "x" +
+                std::to_string(s.height) + (s.controls ? " (controls)" : "") +
+                (s.watchers ? " (" + std::to_string(s.watchers) + " watch)" : "");
+    }
+    return text;
+}
+
+/// The first frame of the stream that started after `sinceUs` (0: none yet)
+int64_t FirstFrameOfNewStream(TestPc& pc, int64_t sinceUs) {
+    const int64_t start = pc.startAfter(sinceUs);
+    return start ? pc.firstFrameAfter(start) : 0;
+}
+
+/// S4 (run-loopback.sh, s4-watch, a Mac with up to 4 screens): four PCs.
+/// Without the right a request is refused and recorded; with it, B, C and D
+/// watch A's screen (its size, then its frames, A told who watches). For 8 s
+/// B and C get every frame A gets, without gaps; D, at 20 % loss, lowers the
+/// screen's bitrate at most to half of A's, is told it is too slow and shows
+/// its own screen again. B takes control while it watches: its input lands on
+/// A's screen; back on its own screen, on its own. C watches the Mac's own
+/// screen (made while watched, gone after). A leaves: C's watching ends.
+int RunWatch(const std::string& host, uint16_t port, const std::string& codeFile) {
+    using Watch = StreamReceiver::Watch;
+    using Control = StreamReceiver::Control;
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    TestPc d("PC D", Env("EXDP_PC_D_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 4));
+    a.rx.setScreenSize(1280, 720, 100);
+    for (TestPc* pc : { &b, &c, &d }) pc->rx.setScreenSize(960, 540, 100);   // smaller: a switch shows in the size
+    d.rx.simulateLoss(20, 1);   // a fifth of D's packets lost
+    std::vector<TestPc*> all = { &a, &b, &c, &d };
+
+    Step("pairing four PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    for (TestPc* pc : { &b, &c, &d }) {
+        expect(OpenPairing(openFile), "pairing opened for " + pc->name);
+        pc->rx.connect(host, port);
+        expect(PairWithCode(*pc, codeFile, all), pc->name + " pairs");
+    }
+    expect(WaitFor(all, 15000, [&] { return a.frames() > 60 && b.frames() > 60 && c.frames() > 60 && d.frames() > 10; }),
+           "all four show their screens");
+    expect(a.sized(1280, 720) && b.sized(960, 540), "A 1280x720, B 960x540 (" + a.sizeText() + ", " + b.sizeText() + ")");
+    expect(WaitFor(all, 3000, [&] { return Controls(a, Control::Here); }), "A has the mouse and keyboard");
+
+    Step("without the right: B's list says so, and its request is refused");
+    expect(WaitFor(all, 3000, [&] { const auto l = b.rx.screens(); return l.known && !l.mayWatch && l.screens.empty(); }),
+           "B hears it may not watch other screens (" + ListText(b) + ")");
+    expect(b.rx.requestWatch(1), "B asks for the Mac's own screen anyway (#1, as a hostile PC would)");
+    expect(WaitFor(all, 2000, [&] { return Shows(b, Watch::Refused); }), "B is refused (" + WatchText(b) + ")");
+    Pause(all, 300);
+    expect(b.sized(960, 540), "B still shows its own screen (" + b.sizeText() + ")");
+    auto report = mac.report(all);
+    expect(Contains(report["security"],
+                    "Refused: ‘PC B’ asked to watch this Mac's screen (not allowed to watch other screens)"),
+           "the refusal is in the Mac's security record");
+    expect(report["macScreen"] == "0", "the Mac's own screen is not made (" + report["macScreen"] + ")");
+
+    Step("B, C and D may watch other screens: their lists");
+    for (const char* name : { "PC B", "PC C", "PC D" }) {
+        expect(mac.command(all, std::string("rights ") + name + "|watch=1"), std::string(name) + " may watch");
+    }
+    expect(WaitFor(all, 3000, [&] {
+               return ScreenId(b, "PC A") && ScreenId(c, "PC A") && ScreenId(d, "PC A") && ScreenId(b, "", true); }),
+           "each lists A's screen and the Mac's own (B: " + ListText(b) + ")");
+    const StreamReceiver::ScreensInfo bList = b.rx.screens();
+    bool aControls = false, listsItself = false, listsMac = false;
+    for (const StreamReceiver::ScreenChoice& s : bList.screens) {
+        if (s.name == "PC A" && !s.macScreen) aControls = s.controls && s.width == 1280 && s.height == 720;
+        if (s.name == "PC B" && !s.macScreen) listsItself = true;
+        if (s.macScreen) listsMac = s.id == 1 && s.name == "Loopback Mac";
+    }
+    expect(bList.screens.size() == 4 && aControls && !listsItself && listsMac,
+           "B's list: A (1280x720, has the mouse and keyboard), C, D and the Mac's own, not itself (" + ListText(b) + ")");
+    expect(WaitFor(all, 1000, [&] { const auto l = a.rx.screens(); return l.known && !l.mayWatch; }),
+           "A, without the right, still lists nothing (" + ListText(a) + ")");
+
+    Step("B, C and D watch A's screen");
+    const int64_t watchUs = PipelineClock::NowUs();
+    for (TestPc* pc : { &b, &c, &d }) expect(pc->rx.requestWatch(ScreenId(*pc, "PC A")), pc->name + " asks for A's screen");
+    expect(WaitFor(all, 3000, [&] {
+               return Shows(b, Watch::Watching, "PC A") && Shows(c, Watch::Watching, "PC A") && Shows(d, Watch::Watching, "PC A") &&
+                      b.sized(1280, 720) && c.sized(1280, 720) && FirstFrameOfNewStream(b, watchUs) &&
+                      FirstFrameOfNewStream(c, watchUs); }),
+           "B, C and D show A's screen: its size, then its frames (B " + WatchText(b) + ", " + b.sizeText() + ")");
+    std::printf("[Client] B shows A's screen %.0f ms after asking, C %.0f ms\n",
+                Ms(FirstFrameOfNewStream(b, watchUs) - watchUs), Ms(FirstFrameOfNewStream(c, watchUs) - watchUs));
+    expect(FirstFrameOfNewStream(b, watchUs) - watchUs < 500'000, "B's picture within 500 ms");
+    expect(WaitFor(all, 2000, [&] {
+               const auto w = a.rx.watchers();
+               return w.count == 3 && w.names == std::vector<std::string>{ "PC B", "PC C", "PC D" }; }),
+           "A is told: B, C and D watch its screen (" + std::to_string(a.rx.watchers().count) + ")");
+    report = mac.report(all);
+    expect(report["watchers"] == "PC A<PC B,PC C,PC D", "the Mac's window: A's screen watched by B, C, D ('" + report["watchers"] + "')");
+    expect(Contains(report["security"], "‘PC B’ watches ‘PC A’'s screen"), "the Mac's security record has it");
+
+    Step("three watchers: B and C get every frame A gets; D's loss spoils nobody's picture");
+    Pause(all, 1000);
+    const int64_t steadyFrom = PipelineClock::NowUs();
+    const size_t a0 = a.frames(), b0 = b.frames(), c0 = c.frames(), d0 = d.frames();
+    Pause(all, 8000);
+    const int64_t steadyTo = PipelineClock::NowUs();
+    const size_t aN = a.frames() - a0, bN = b.frames() - b0, cN = c.frames() - c0, dN = d.frames() - d0;
+    std::printf("[Client] in 8 s: A %zu frames, B %zu, C %zu, D %zu (20 %% loss)\n", aN, bN, cN, dN);
+    expect(aN > 300 && bN + 2 >= aN && cN + 2 >= aN, "B and C got every frame A got (A " + std::to_string(aN) + ", B " +
+           std::to_string(bN) + ", C " + std::to_string(cN) + ")");
+    const int64_t gA = a.longestGapUs(steadyFrom, steadyTo), gB = b.longestGapUs(steadyFrom, steadyTo),
+                  gC = c.longestGapUs(steadyFrom, steadyTo);
+    std::printf("[Client] longest gaps meanwhile: A %.0f ms, B %.0f ms, C %.0f ms\n", Ms(gA), Ms(gB), Ms(gC));
+    expect(gA < 100'000 && gB < 100'000 && gC < 100'000, "no gap over 100 ms in A's, B's or C's frames");
+    report = mac.report(all);
+    std::printf("[Client] bitrates (screen/its PC's, kbps): %s\n", report["rates"].c_str());
+    const std::string rates = report["rates"];
+    const size_t at = rates.find("PC A:");
+    int applied = 0, owner = 0;
+    if (at != std::string::npos) std::sscanf(rates.c_str() + at, "PC A:%d/%d", &applied, &owner);
+    expect(applied > 0 && owner > 0 && (applied + 1) * 2 >= owner,   // both reported in whole kbps, rounded down
+           "A's screen streams at no less than half of A's own bitrate (" + std::to_string(applied) + " of " +
+           std::to_string(owner) + " kbps)");
+
+    Step("D, at 20 % loss, is too slow: it shows its own screen again");
+    expect(WaitFor(all, 30000, [&] { return Shows(d, Watch::TooSlow, "PC A"); }),
+           "D is told its connection is too slow for A's screen (" + WatchText(d) + ")");
+    expect(WaitFor(all, 3000, [&] { return d.sized(960, 540); }), "D shows its own screen (" + d.sizeText() + ")");
+    expect(WaitFor(all, 2000, [&] { return a.rx.watchers().count == 2; }), "A hears: B and C watch now");
+    const int64_t dGoneUs = PipelineClock::NowUs();
+    report = mac.report(all);
+    expect(Contains(report["security"], "‘PC D’ stopped watching ‘PC A’'s screen (its connection is too slow for that screen)"),
+           "the Mac's security record has it");
+    std::printf("[Client] bitrates after D: %s\n", report["rates"].c_str());
+
+    Step("control while watching: B takes the mouse and keyboard, its input lands on A's screen");
+    expect(b.rx.requestControl(), "F9 on B");
+    expect(WaitFor(all, 2000, [&] { return Controls(b, Control::Here) && Controls(a, Control::Other, "PC B"); }),
+           "B has them (B " + ControlText(b) + ")");
+    Move(b, 6);
+    Pause(all, 500);
+    report = mac.report(all);
+    expect(report["inputBy"] == "PC A:6", "B's input lands on the screen it shows: A's (inputBy '" + report["inputBy"] + "')");
+    const int64_t bBackUs = PipelineClock::NowUs();
+    expect(b.rx.requestWatch(0), "B asks for its own screen");
+    expect(WaitFor(all, 3000, [&] {
+               return Shows(b, Watch::Own) && b.sized(960, 540) && FirstFrameOfNewStream(b, bBackUs); }),
+           "B shows its own screen again (" + WatchText(b) + ", " + b.sizeText() + ")");
+    Move(b, 4);
+    Pause(all, 500);
+    report = mac.report(all);
+    expect(report["inputBy"] == "PC A:6;PC B:4", "now on its own screen (inputBy '" + report["inputBy"] + "')");
+
+    Step("C watches the Mac's own screen, made while it is watched");
+    const int64_t cMacUs = PipelineClock::NowUs();
+    expect(c.rx.requestWatch(ScreenId(c, "", true)), "C asks for the Mac's own screen");
+    expect(WaitFor(all, 4000, [&] {
+               return Shows(c, Watch::Watching) && c.rx.watch().macScreen && FirstFrameOfNewStream(c, cMacUs); }),
+           "C shows the Mac's own screen (" + WatchText(c) + ", " + c.sizeText() + ")");
+    report = mac.report(all);
+    expect(report["macScreen"] == "1" && Contains(report["watchers"], "mac<PC C"),
+           "the Mac streams its own screen to C (" + report["macScreen"] + ", '" + report["watchers"] + "')");
+    expect(WaitFor(all, 2000, [&] { return a.rx.watchers().count == 0; }), "A hears nobody watches its screen now");
+    expect(c.rx.requestWatch(0), "C back to its own screen");
+    expect(WaitFor(all, 3000, [&] { return Shows(c, Watch::Own) && c.sized(960, 540); }), "C shows its own screen");
+    bool macStopped = false;
+    for (int i = 0; i < 10 && !macStopped; i++) {
+        macStopped = mac.report(all)["macScreen"] == "0";
+        if (!macStopped) Pause(all, 200);
+    }
+    expect(macStopped, "nobody watches the Mac's screen: it stops");
+
+    Step("C watches A; A leaves for good: C shows its own screen again");
+    expect(c.rx.requestWatch(ScreenId(c, "PC A")), "C asks for A's screen");
+    expect(WaitFor(all, 3000, [&] { return Shows(c, Watch::Watching, "PC A") && c.sized(1280, 720); }), "C shows A's screen");
+    Pause(all, 500);
+    const int64_t aLeaveUs = PipelineClock::NowUs();
+    a.rx.disconnect();   // goodbye: its screen goes
+    std::vector<TestPc*> rest = { &b, &c, &d };
+    expect(WaitFor(rest, 3000, [&] { return Shows(c, Watch::Gone, "PC A") && c.sized(960, 540); }),
+           "C hears A's screen went and shows its own (" + WatchText(c) + ", " + c.sizeText() + ")");
+    expect(WaitFor(rest, 2000, [&] { return FirstFrameOfNewStream(c, aLeaveUs) != 0; }), "C's own frames again");
+    report = mac.report(rest);
+    expect(Contains(report["security"], "‘PC C’ stopped watching ‘PC A’'s screen (that screen went: its PC left)"),
+           "the Mac's security record has it");
+
+    Step("rule 2: the owner's picture never suffered");
+    const int64_t gapA = a.longestGapUs(watchUs + 500'000, aLeaveUs), gapB = b.longestGapUs(steadyFrom, bBackUs),
+                  gapC = c.longestGapUs(steadyFrom, cMacUs);
+    std::printf("[Client] longest gaps while others watched (D at 20 %% loss, too slow at %.0f s): A %.0f ms, B %.0f ms, "
+                "C %.0f ms\n", Ms(dGoneUs - steadyFrom) / 1000, Ms(gapA), Ms(gapB), Ms(gapC));
+    expect(gapA < 100'000 && gapB < 100'000 && gapC < 100'000, "no gap over 100 ms in A's, B's or C's frames");
+
+    b.rx.disconnect();
+    c.rx.disconnect();
+    d.rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// ── The Mac as a hub (SCREENS.md S5) ────────────────────────────────────────
+
+/// S5 (run-loopback.sh, s5-hub, a Mac with up to 4 screens): three PCs, C as
+/// a PC before S5 (no feature bit 8). The Mac stays awake while they are
+/// connected (its power assertion, by name) and lists each PC's numbers. The
+/// Mac's user gives the mouse and keyboard to C, then stops B's screen: B is
+/// told, disconnected, does not come back by itself, comes back on Enter; C's
+/// screen stopped: C hears "not allowed" (all it can understand), control
+/// passes on, Enter brings it back. Nobody else's frames show a gap over 100 ms.
+/// Everyone leaves: the Mac may sleep again.
+int RunHub(const std::string& host, uint16_t port, const std::string& codeFile) {
+    using Control = StreamReceiver::Control;
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    for (TestPc* pc : { &a, &b, &c }) pc->rx.setScreenSize(1280, 720, 100);
+    c.rx.setHubAware(false);   // a PC before S5
+    std::vector<TestPc*> all = { &a, &b, &c };
+
+    auto report = mac.report(all);
+    expect(!Contains(report["awake"], "External Display"), "no PC yet: the Mac may sleep ('" + report["awake"] + "')");
+
+    Step("pairing three PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, { &a, &b }), "PC B pairs");
+    expect(OpenPairing(openFile), "pairing opened for C");
+    c.rx.connect(host, port);
+    expect(PairWithCode(c, codeFile, all), "PC C pairs");
+    expect(WaitFor(all, 15000, [&] { return a.frames() > 60 && b.frames() > 60 && c.frames() > 60; }), "all three show their screens");
+
+    Step("the Mac stays awake for its PCs, and lists each PC's numbers");
+    report = mac.report(all);
+    expect(Contains(report["awake"], "PreventUserIdleSystemSleep: External Display: PCs connected"),
+           "the Mac holds its power assertion, by name ('" + report["awake"] + "')");
+    bool numbers = false;
+    for (int i = 0; i < 30 && !numbers; i++) {   // QUALITY_REPORT every 2 s
+        report = mac.report(all);
+        numbers = Contains(report["pcNumbers"], "PC A:rtt=") && Contains(report["pcNumbers"], "PC B:rtt=") &&
+                  Contains(report["pcNumbers"], "PC C:rtt=");
+        if (!numbers) Pause(all, 200);
+    }
+    std::printf("[Client] the Mac's numbers: %s\n", report["pcNumbers"].c_str());
+    expect(numbers, "the Mac lists every PC's round trip and loss ('" + report["pcNumbers"] + "')");
+    expect(Contains(report["screens"], "PC A@1280x720") && Contains(report["screens"], "PC B@1280x720") &&
+           Contains(report["screens"], "PC C@1280x720"), "its list matches the PCs' screens ('" + report["screens"] + "')");
+
+    Step("Give the mouse and keyboard to C, on the Mac");
+    expect(WaitFor(all, 3000, [&] { return Controls(a, Control::Here); }), "A has them first");
+    expect(mac.command(all, "givecontrolto PC C"), "Give … to ‘PC C’ clicked");
+    expect(WaitFor(all, 2000, [&] { return Controls(c, Control::Here) && Controls(a, Control::Other, "PC C"); }),
+           "C has them, A watches 'PC C' (C " + ControlText(c) + ", A " + ControlText(a) + ")");
+    report = mac.report(all);
+    expect(Contains(report["security"], "Mouse and keyboard moved to ‘PC C’ from ‘PC A’ (given on this Mac)"),
+           "the Mac's security record has it");
+
+    Step("Stop B's screen, on the Mac");
+    const int64_t stopUs = PipelineClock::NowUs();
+    const uint32_t bConnections = b.rx.connectionCount();
+    expect(mac.command(all, "stopscreen PC B"), "Stop this screen (B) clicked");
+    expect(WaitFor(all, 2000, [&] { return b.rx.accessRefused() && b.rx.stoppedByMac(); }),
+           "B is told its screen was stopped on the Mac");
+    Pause(all, 5000);
+    expect(b.rx.connectionCount() == bConnections, "B does not connect again by itself (connections " +
+           std::to_string(bConnections) + " → " + std::to_string(b.rx.connectionCount()) + ")");
+    report = mac.report(all);
+    expect(!Contains(report["screens"], "PC B@"), "B's screen is gone from the Mac ('" + report["screens"] + "')");
+    expect(Contains(report["security"], "Screen of ‘PC B’ stopped on this Mac"), "the Mac's security record has it");
+    const int64_t gA = a.longestGapUs(stopUs, PipelineClock::NowUs()), gC = c.longestGapUs(stopUs, PipelineClock::NowUs());
+    std::printf("[Client] longest gaps while B's screen stopped: A %.0f ms, C %.0f ms\n", Ms(gA), Ms(gC));
+    expect(gA < 100'000 && gC < 100'000, "nobody else's frames show a gap over 100 ms");
+
+    Step("Enter on B: it connects again and gets its screen");
+    size_t framesBefore = b.frames();
+    b.rx.retryPairing();
+    expect(WaitFor(all, 8000, [&] { return b.frames() > framesBefore + 30 && !b.rx.accessRefused(); }),
+           "B shows its screen again (" + std::to_string(b.frames() - framesBefore) + " frames)");
+    expect(!b.rx.stoppedByMac(), "and is no longer 'stopped'");
+
+    Step("Stop C's screen (a PC before S5): it hears 'not allowed', control passes on");
+    const uint32_t cConnections = c.rx.connectionCount();
+    expect(mac.command(all, "stopscreen PC C"), "Stop this screen (C) clicked");
+    expect(WaitFor(all, 2000, [&] { return c.rx.accessRefused() && !c.rx.stoppedByMac(); }),
+           "C hears it is not allowed (all a PC before S5 understands)");
+    expect(WaitFor({ &a, &b }, 2000, [&] { return Controls(a, Control::Here) || Controls(b, Control::Here); }),
+           "the mouse and keyboard pass to a PC that shows its screen (A " + ControlText(a) + ", B " + ControlText(b) + ")");
+    Pause(all, 3000);
+    expect(c.rx.connectionCount() == cConnections, "C does not connect again by itself");
+    framesBefore = c.frames();
+    c.rx.retryPairing();
+    expect(WaitFor(all, 8000, [&] { return c.frames() > framesBefore + 30; }), "Enter on C: its screen again");
+
+    Step("everyone leaves: the Mac may sleep again");
+    for (TestPc* pc : all) pc->rx.disconnect();
+    bool released = false;
+    for (int i = 0; i < 10 && !released; i++) {
+        Sleep(300);
+        released = !Contains(mac.report({})["awake"], "External Display");
+    }
+    expect(released, "the Mac lets go of its power assertion");
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+/// S5 (run-loopback.sh, s5-awake, EXDP_AWAKE_MINUTES, default 2): two PCs that
+/// only watch — no input at all — for that long. The Mac must hold its power
+/// assertion the whole time, never sleep, and keep sending both their frames.
+int RunAwake(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    const int minutes = std::max(1, atoi(Env("EXDP_AWAKE_MINUTES", "2").c_str()));
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    for (TestPc* pc : { &a, &b }) pc->rx.setScreenSize(1280, 720, 100);
+    std::vector<TestPc*> all = { &a, &b };
+
+    Step("pairing two PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, all), "PC B pairs");
+    expect(WaitFor(all, 15000, [&] { return a.frames() > 60 && b.frames() > 60; }), "both show their screens");
+
+    Step(("both only watch for " + std::to_string(minutes) + " min").c_str());
+    const int64_t fromUs = PipelineClock::NowUs();
+    for (int m = 1; m <= minutes; m++) {
+        const size_t a0 = a.frames(), b0 = b.frames();
+        Pause(all, 60'000);
+        const size_t aN = a.frames() - a0, bN = b.frames() - b0;
+        const auto report = mac.report(all);
+        std::printf("[Client] minute %d: frames A %zu, B %zu; the Mac: awake samples %s, misses %s, slept %s s\n", m,
+                    aN, bN, report.at("awakeSamples").c_str(), report.at("awakeMisses").c_str(), report.at("slept").c_str());
+        expect(aN > 1800 && bN > 1800, "minute " + std::to_string(m) + ": both keep getting their frames (" +
+               std::to_string(aN) + " / " + std::to_string(bN) + ")");
+    }
+    const int64_t toUs = PipelineClock::NowUs();
+    const auto report = mac.report(all);
+    expect(Count(report, "awakeSamples") >= minutes * 11 && Count(report, "awakeMisses") == 0,
+           "the Mac held its power assertion all the time (" + report.at("awakeSamples") + " samples, " +
+           report.at("awakeMisses") + " without)");
+    expect(Count(report, "slept") == 0, "the Mac never slept (" + report.at("slept") + " s)");
+    const int64_t gapA = a.longestGapUs(fromUs, toUs), gapB = b.longestGapUs(fromUs, toUs);
+    std::printf("[Client] longest gaps in %d min: A %.0f ms, B %.0f ms\n", minutes, Ms(gapA), Ms(gapB));
+    expect(gapA < 1'000'000 && gapB < 1'000'000, "no pause of a second or more in either PC's frames");
+    for (TestPc* pc : all) pc->rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+/// S5 (run-loopback.sh's real mode only, s5-display-sleep): two PCs show
+/// screens made by the app's engine; this Mac's displays sleep for 8 s
+/// (ScreenCaptureKit then stops every capture) and wake: both pictures come
+/// back within 3 s, on the same screens. While PCs show screens the Mac holds
+/// both of its assertions (its own display stays on: the PCs' screens need it).
+int RunDisplaySleep(const std::string& host, uint16_t port, const std::string& codeFile) {
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    for (TestPc* pc : { &a, &b }) pc->rx.setScreenSize(1280, 720, 100);
+    std::vector<TestPc*> all = { &a, &b };
+
+    Step("pairing two PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, all), "PC B pairs");
+    expect(WaitFor(all, 20000, [&] { return a.frames() > 60 && b.frames() > 60; }), "both show their screens");
+    auto report = mac.report(all);
+    const std::string screensBefore = report["screens"];
+    expect(Contains(report["awake"], "PreventUserIdleSystemSleep: External Display: PCs connected") &&
+           Contains(report["awake"], "PreventUserIdleDisplaySleep: External Display: PCs show screens"),
+           "the Mac keeps itself and its display awake for them ('" + report["awake"] + "')");
+
+    Step("this Mac's displays sleep for 8 s");
+    const int64_t sleepUs = PipelineClock::NowUs();
+    expect(mac.command(all, "displaysleep 8"), "the displays sleep");
+    Pause(all, 8000);
+    const int64_t wakeUs = PipelineClock::NowUs();
+    Step("the displays wake: both pictures come back");
+    expect(WaitFor(all, 10000, [&] { return a.framesBetween(wakeUs, PipelineClock::NowUs()) > 30 &&
+                                            b.framesBetween(wakeUs, PipelineClock::NowUs()) > 30; }),
+           "both PCs get frames again (A " + std::to_string(a.framesBetween(wakeUs, PipelineClock::NowUs())) + ", B " +
+           std::to_string(b.framesBetween(wakeUs, PipelineClock::NowUs())) + " since the wake)");
+    const int64_t backA = a.firstFrameAfter(wakeUs + 300'000), backB = b.firstFrameAfter(wakeUs + 300'000);
+    std::printf("[Client] frames while the displays slept: A %zu, B %zu; back after the wake: A %.0f ms, B %.0f ms\n",
+                a.framesBetween(sleepUs + 1'000'000, wakeUs), b.framesBetween(sleepUs + 1'000'000, wakeUs),
+                backA ? Ms(backA - wakeUs) : -1.0, backB ? Ms(backB - wakeUs) : -1.0);
+    expect(backA && backB && backA - wakeUs < 3'300'000 && backB - wakeUs < 3'300'000, "within 3 s of the wake");
+    report = mac.report(all);
+    expect(report["screens"] == screensBefore, "the same screens as before ('" + report["screens"] + "', before '" +
+           screensBefore + "')");
+    for (TestPc* pc : all) pc->rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// ── Reliability (SCREENS.md S7) ─────────────────────────────────────────────
+
+/// This process's memory (all its receivers), MB: its private bytes on
+/// Windows; under Wine, which leaves those 0 (and reports the address space
+/// as page file use), its working set
+double PrivateMB() {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                              sizeof(counters))) return 0;
+    return (counters.PrivateUsage ? counters.PrivateUsage : counters.WorkingSetSize) / (1024.0 * 1024.0);
+}
+
+/// The longest pause in a PC's frames within [fromUs, toUs], leaving out the
+/// times of its own events (`mine`: its frames may pause then)
+struct GapFound {
+    int64_t gapUs = 0;
+    int64_t atUs = 0;          // when the frame after it arrived
+    int64_t sentGapUs = -1;    // the same two frames as the Mac sent them
+    int64_t encodedGapUs = -1; // and as its encoder finished them
+};
+
+/// Every pause over `overUs` in a PC's frames within [fromUs, toUs] that is not of its own making
+std::vector<GapFound> GapsBesides(TestPc& pc, int64_t fromUs, int64_t toUs, const std::vector<std::pair<int64_t, int64_t>>& mine,
+                                  int64_t overUs) {
+    struct Times { int64_t arrived; uint64_t sent, encoded; };
+    std::vector<Times> times;
+    {
+        std::lock_guard<std::mutex> lock(pc.m);
+        for (size_t i = 0; i < pc.frameUs.size(); i++) {
+            if (pc.frameUs[i] >= fromUs && pc.frameUs[i] <= toUs) times.push_back({ pc.frameUs[i], pc.sentUs[i], pc.encodedUs[i] });
+        }
+    }
+    auto apart = [](uint64_t a, uint64_t b) { return a && b ? static_cast<int64_t>(b) - static_cast<int64_t>(a) : -1; };
+    std::vector<GapFound> found;
+    for (size_t i = 1; i < times.size(); i++) {
+        const int64_t a = times[i - 1].arrived, b = times[i].arrived;
+        if (b - a <= overUs) continue;
+        bool own = false;
+        for (const auto& w : mine) if (a < w.second && b > w.first) { own = true; break; }
+        if (!own) found.push_back({ b - a, b, apart(times[i - 1].sent, times[i].sent), apart(times[i - 1].encoded, times[i].encoded) });
+    }
+    return found;
+}
+
+GapFound LongestGapBesides(TestPc& pc, int64_t fromUs, int64_t toUs, const std::vector<std::pair<int64_t, int64_t>>& mine) {
+    struct Times { int64_t arrived; uint64_t sent, encoded; };
+    std::vector<Times> times;
+    {
+        std::lock_guard<std::mutex> lock(pc.m);
+        for (size_t i = 0; i < pc.frameUs.size(); i++) {
+            if (pc.frameUs[i] >= fromUs && pc.frameUs[i] <= toUs) {
+                times.push_back({ pc.frameUs[i], pc.sentUs[i], pc.encodedUs[i] });
+            }
+        }
+    }
+    GapFound found;
+    auto apart = [](uint64_t a, uint64_t b) { return a && b ? static_cast<int64_t>(b) - static_cast<int64_t>(a) : -1; };
+    for (size_t i = 1; i < times.size(); i++) {
+        const int64_t a = times[i - 1].arrived, b = times[i].arrived;
+        bool own = false;
+        for (const auto& w : mine) if (a < w.second && b > w.first) { own = true; break; }
+        if (!own && b - a > found.gapUs) {
+            // A pause the Mac sent already is the Mac's (its encoder's, or its network queue's); else on the way or here
+            found = { b - a, b, apart(times[i - 1].sent, times[i].sent), apart(times[i - 1].encoded, times[i].encoded) };
+        }
+    }
+    return found;
+}
+
+/// S7 (run-loopback.sh, s7-soak, a Mac with up to 4 screens, screens kept 20 s):
+/// three PCs that may all watch go round for EXDP_SOAK_MINUTES (default 3;
+/// SCREENS.md asks for 30 on mains power): F9, input, watching another PC's
+/// screen and the Mac's own, a drop and its return, Give on the Mac, Stop this
+/// screen and Enter, leaving and coming back. First, a PC that connects twice at
+/// once still gets one screen. Each event belongs to one PC, whose own frames
+/// may pause meanwhile; nobody else's may pause over 100 ms. Memory (the Mac's,
+/// and these receivers') must not grow after the first rounds.
+int RunSoak(const std::string& host, uint16_t port, const std::string& codeFile) {
+    using Watch = StreamReceiver::Watch;
+    using Control = StreamReceiver::Control;
+    int failures = 0, events = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    const int minutes = std::max(1, atoi(Env("EXDP_SOAK_MINUTES", "3").c_str()));
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    TestPc c("PC C", Env("EXDP_PC_C_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 3));
+    a.rx.setScreenSize(1280, 720, 100);
+    b.rx.setScreenSize(1280, 720, 100);
+    c.rx.setScreenSize(960, 540, 100);
+    std::vector<TestPc*> all = { &a, &b, &c };
+    std::map<TestPc*, std::vector<std::pair<int64_t, int64_t>>> mine;   // each PC's own events
+    struct Done { std::string what; int64_t from, to; };
+    std::vector<Done> log;   // every event, for the report
+    auto now = [] { return PipelineClock::NowUs(); };
+    /// An event of one PC: its frames may pause from now until 1.5 s after it is done
+    auto event = [&](TestPc& pc, const std::string& what, const std::function<bool()>& action) {
+        Step(what.c_str());
+        const int64_t from = now();
+        const bool ok = action();
+        mine[&pc].push_back({ from, now() + 1'500'000 });
+        log.push_back({ what, from, now() });
+        events++;
+        expect(ok, what);
+    };
+    auto showsOwn = [&](TestPc& pc, int64_t sinceUs, uint32_t w, uint32_t h) {
+        return WaitFor(all, 8000, [&] { return Shows(pc, Watch::Own) && pc.sized(w, h) && FirstFrameOfNewStream(pc, sinceUs); });
+    };
+    auto framesAgain = [&](TestPc& pc, int64_t sinceUs) {
+        return WaitFor(all, 10000, [&] { return pc.framesBetween(sinceUs, now()) > 30; });
+    };
+
+    Step("pairing three PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, { &a, &b }), "PC B pairs");
+    expect(OpenPairing(openFile), "pairing opened for C");
+    c.rx.connect(host, port);
+    expect(PairWithCode(c, codeFile, all), "PC C pairs");
+    expect(WaitFor(all, 15000, [&] { return a.frames() > 60 && b.frames() > 60 && c.frames() > 60; }), "all three show their screens");
+    for (const char* name : { "PC A", "PC B", "PC C" }) {
+        expect(mac.command(all, std::string("rights ") + name + "|watch=1"), std::string(name) + " may watch");
+    }
+    expect(WaitFor(all, 3000, [&] { return ScreenId(a, "", true) && ScreenId(c, "PC A"); }), "the lists are there");
+    const int64_t fromUs = now();
+
+    // A paired PC that fills the Mac's screens: one PC connecting twice at once
+    event(a, "A connects a second time at once: still one screen for A", [&] {
+        TestPc again("PC A", Env("EXDP_PC_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 5));
+        again.rx.setScreenSize(1280, 720, 100);
+        again.rx.connect(host, port);
+        int most = 0;
+        const int64_t until = now() + 8'000'000;
+        while (now() < until) {
+            const std::string screens = mac.report({ &a, &b, &c, &again })["screens"];
+            int count = 0;
+            for (size_t at = screens.find("PC A@"); at != std::string::npos; at = screens.find("PC A@", at + 1)) count++;
+            most = std::max(most, count);
+            Pause({ &a, &b, &c, &again }, 500);
+        }
+        again.rx.disconnect(false);   // as if it vanished: A keeps its screen
+        std::printf("[Client] A twice at once for 8 s: at most %d screen(s) for A on the Mac\n", most);
+        return most == 1 && framesAgain(a, now());
+    });
+
+    int round = 0;
+    double macMemory0 = 0, pcMemory0 = 0;
+    const int64_t endUs = fromUs + int64_t(minutes) * 60'000'000;
+    while (now() < endUs && failures < 10) {
+        round++;
+        std::printf("[Client] round %d (%.0f s in)\n", round, Ms(now() - fromUs) / 1000);
+        Step("F9 on B");
+        b.rx.requestControl();
+        expect(WaitFor(all, 3000, [&] { return Controls(b, Control::Here); }), "B has the mouse and keyboard (round " +
+               std::to_string(round) + ")");
+        Move(b, 5);
+        event(c, "C watches A's screen, then its own", [&] {
+            const int64_t t0 = now();
+            if (!c.rx.requestWatch(ScreenId(c, "PC A"))) return false;
+            if (!WaitFor(all, 5000, [&] { return Shows(c, Watch::Watching, "PC A") && FirstFrameOfNewStream(c, t0); })) return false;
+            Pause(all, 2000);
+            const int64_t t1 = now();
+            c.rx.requestWatch(0);
+            return showsOwn(c, t1, 960, 540);
+        });
+        event(a, "A watches this Mac's own screen, then its own", [&] {
+            const int64_t t0 = now();
+            if (!a.rx.requestWatch(ScreenId(a, "", true))) return false;
+            if (!WaitFor(all, 5000, [&] { return Shows(a, Watch::Watching) && FirstFrameOfNewStream(a, t0); })) return false;
+            Pause(all, 2000);
+            const int64_t t1 = now();
+            a.rx.requestWatch(0);
+            return showsOwn(a, t1, 1280, 720);
+        });
+        event(a, "A drops and comes back", [&] {
+            a.rx.disconnect(false);
+            Pause({ &b, &c }, 2000);
+            const int64_t t0 = now();
+            a.rx.connect(host, port);
+            return framesAgain(a, t0);
+        });
+        Step("Give the mouse and keyboard to C, on the Mac");
+        expect(mac.command(all, "givecontrolto PC C") &&
+               WaitFor(all, 3000, [&] { return Controls(c, Control::Here); }), "C has them (round " + std::to_string(round) + ")");
+        Move(c, 5);
+        event(b, "Stop B's screen on the Mac; Enter on B", [&] {
+            if (!mac.command(all, "stopscreen PC B")) return false;
+            if (!WaitFor(all, 3000, [&] { return b.rx.stoppedByMac(); })) return false;
+            Pause(all, 1000);
+            const int64_t t0 = now();
+            b.rx.retryPairing();
+            return framesAgain(b, t0);
+        });
+        event(c, "C leaves and comes back", [&] {
+            c.rx.disconnect();
+            Pause({ &a, &b }, 1000);
+            const int64_t t0 = now();
+            c.rx.connect(host, port);
+            return framesAgain(c, t0) && WaitFor(all, 3000, [&] { return ScreenId(c, "PC A") != 0; });
+        });
+        if (round == 2) {   // after the first rounds: what all of it holds
+            macMemory0 = Count(mac.report(all), "memoryMB");
+            pcMemory0 = PrivateMB();
+            std::printf("[Client] memory after round 2: the Mac %.0f MB, these receivers %.0f MB\n", macMemory0, pcMemory0);
+        }
+    }
+    const int64_t toUs = now();
+    Pause(all, 2000);
+    const auto report = mac.report(all);
+    const double macMemory1 = Count(report, "memoryMB"), pcMemory1 = PrivateMB();
+    std::printf("[Client] %d rounds, %d events in %.0f min; memory: the Mac %.0f → %.0f MB, these receivers %.0f → %.0f MB\n",
+                round, events, Ms(toUs - fromUs) / 60000, macMemory0, macMemory1, pcMemory0, pcMemory1);
+    expect(round >= 2, "at least two rounds");
+    if (round > 2) {
+        expect(macMemory1 <= macMemory0 + std::max(10.0, macMemory0 * 0.1),
+               "the Mac's memory does not grow (" + std::to_string(int(macMemory0)) + " → " + std::to_string(int(macMemory1)) + " MB)");
+        expect(pcMemory1 <= pcMemory0 + std::max(10.0, pcMemory0 * 0.1),
+               "the receivers' memory does not grow (" + std::to_string(int(pcMemory0)) + " → " + std::to_string(int(pcMemory1)) + " MB)");
+    }
+    // Every pause over 100 ms that is not a PC's own making, judged by what the Mac did and what the
+    // other PCs saw at that moment (rule 2: one PC's trouble stays its own):
+    //   the Mac sent those frames 100 ms apart or more   it held them up: counts
+    //   only this PC paused, the Mac sent on time         something of this PC's: counts
+    //   every PC paused at once, the Mac sent on time     the receiving process stalled: in this test all
+    //                                                     PCs share one Wine process (on real PCs they are
+    //                                                     separate computers): reported, not counted
+    int counted = 0, benchWide = 0;
+    for (TestPc* pc : all) {
+        for (const GapFound& g : GapsBesides(*pc, fromUs, toUs, mine[pc], 100'000)) {
+            std::string others;
+            bool everyone = true;
+            for (TestPc* other : all) {
+                if (other == pc) continue;
+                const int64_t otherGap = other->longestGapUs(g.atUs - g.gapUs - 50'000, g.atUs + 50'000);
+                others += " " + other->name + " " + std::to_string(int(Ms(otherGap))) + " ms";
+                if (otherGap < 50'000) everyone = false;
+            }
+            const bool macHeldIt = g.sentGapUs >= 100'000;
+            const bool counts = macHeldIt || !everyone;
+            if (counts) counted++; else benchWide++;
+            std::string during = "no event";
+            for (const Done& d : log) {
+                if (g.atUs - g.gapUs < d.to + 1'500'000 && g.atUs > d.from) { during = d.what; break; }
+            }
+            std::printf("[Client]   %s paused %.0f ms at %.0f s during \"%s\" (the Mac encoded %.0f ms apart, sent %.0f ms "
+                        "apart; meanwhile%s): %s\n", pc->name.c_str(), Ms(g.gapUs), Ms(g.atUs - fromUs) / 1000,
+                        during.c_str(), Ms(g.encodedGapUs), Ms(g.sentGapUs), others.c_str(),
+                        macHeldIt ? "THE MAC HELD THEM UP" : counts ? "THIS PC ONLY"
+                                  : "every PC at once, sent on time: the test process");
+        }
+    }
+    for (TestPc* pc : all) {
+        const GapFound found = LongestGapBesides(*pc, fromUs, toUs, mine[pc]);
+        std::printf("[Client] %s: longest pause not of its own making %.0f ms (the Mac sent those frames %.0f ms apart), "
+                    "frames %zu\n", pc->name.c_str(), Ms(found.gapUs), Ms(found.sentGapUs), pc->framesBetween(fromUs, toUs));
+    }
+    std::printf("[Client] pauses over 100 ms of another PC's making: %d; of the test process (every PC at once, the Mac "
+                "on time): %d\n", counted, benchWide);
+    expect(counted == 0, "no PC's events paused another PC's frames over 100 ms, and the Mac held up none (" +
+           std::to_string(counted) + ")");
+    for (TestPc* pc : all) pc->rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 int RunSteady(const std::string& host, uint16_t port, int seconds) {
     int failures = 0;
     auto expect = [&](bool c, const char* what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what); } };
@@ -2678,6 +3398,11 @@ int main(int argc, char** argv) {
     if (mode == "s2-screens") return RunScreens(host, port, codeFile);   // SCREENS.md S2
     if (mode == "s2-full") return RunScreensFull(host, port, codeFile);
     if (mode == "s3-control") return RunControl(host, port, codeFile);   // SCREENS.md S3
+    if (mode == "s4-watch") return RunWatch(host, port, codeFile);       // SCREENS.md S4
+    if (mode == "s5-hub") return RunHub(host, port, codeFile);           // SCREENS.md S5
+    if (mode == "s5-awake") return RunAwake(host, port, codeFile);
+    if (mode == "s5-display-sleep") return RunDisplaySleep(host, port, codeFile);
+    if (mode == "s7-soak") return RunSoak(host, port, codeFile);         // SCREENS.md S7
 
     PairingManager pm(Env("EXDP_PC_DIR"));   // "": next to the .exe
     pm.initialize();

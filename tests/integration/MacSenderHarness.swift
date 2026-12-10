@@ -54,6 +54,27 @@
 // reconnects), controlMoves (every PC control moved to, in order: what the
 // engine was told; "-" for nobody), controlNotice (the Mac's notice) and
 // questionKind (connect, display or control)
+// SCREENS.md S4, watching another screen: the rights command takes watch=1
+// ("May watch other screens"); this Mac's own screen is one more synthetic
+// screen ("mac", 1280×720) while a PC watches it; each screen's bitrate
+// follows its watchers through the app's ViewerRates and its keyframes are
+// paced by its KeyframePacer, as in the app. inputBy counts input by the
+// screen it landed on. The report adds watchers ("PC A<PC B,PC C;mac<PC D"),
+// rates (each screen's bitrate and its own PC's, kbps: "PC A:10000/20000")
+// and macScreen (1 while this Mac's screen streams)
+// SCREENS.md S5, the Mac as a hub: the harness keeps the Mac awake for its PCs
+// as the app does (KeepAwake, with the app's rule); commands:
+//   stopscreen <name>             "Stop this screen" in the Mac's list
+//   givecontrolto <name>          "Give the mouse and keyboard to …"
+//   displaysleep <seconds>        this Mac's displays sleep (pmset displaysleepnow)
+//                                 and wake after that long, as a key press would
+// SCREENS.md S7, the long run: the report adds memoryMB (this process's
+// footprint, as Activity Monitor's Memory column)"
+// and the report adds awake (this process's power assertions, as macOS lists
+// them), awakeSamples / awakeMisses (every 5 s: a PC connected without the
+// assertion is a miss), slept (seconds the Mac slept during the run: the wall
+// clock ran on while the process's did not) and pcNumbers (each PC's last
+// report: "PC A:rtt=1,loss=0.0")
 //
 // The app's own engine (EXDP_REAL_CAPTURE=1, run-loopback.sh's real mode):
 // ScreenCaptureEngine instead of synthetic screens — real virtual displays,
@@ -61,7 +82,9 @@
 // started as an app with Screen Recording and Accessibility. Its settings and
 // pairings live in the run's home (CFFIXED_USER_HOME): a screen for each PC,
 // 1280×720 for a PC that says no size, and never the Mac's own clipboard.
-// `harness --check-permissions` asks for both and says whether it has them.
+// `harness --check-permissions` asks for both and says whether it has them;
+// with --wait it stays open (so that macOS lists it to be switched on) until
+// Accessibility is allowed, at most 10 minutes; `--peek-permissions` only says.
 //
 //   harness <seconds> <code-file> <pairing-dir>
 // =============================================================================
@@ -74,13 +97,25 @@ import Combine
 
 _ = NSApplication.shared   // NSCursor needs AppKit set up
 if CommandLine.arguments.contains("--check-permissions") {   // real mode: asked once, before the runs
-    let screenRecording = CGPreflightScreenCaptureAccess(), accessibility = AXIsProcessTrusted()
+    var screenRecording = CGPreflightScreenCaptureAccess(), accessibility = AXIsProcessTrusted()
     if !screenRecording { CGRequestScreenCaptureAccess() }
     if !accessibility {
         AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     }
+    // An app that quits at once after asking is not listed in System Settings: it stays open
+    // until Accessibility is switched on (Screen Recording counts from its next start)
+    if CommandLine.arguments.contains("--wait") && !(screenRecording && accessibility) {
+        let until = Date().addingTimeInterval(600)
+        while Date() < until && !AXIsProcessTrusted() { RunLoop.main.run(until: Date().addingTimeInterval(1)) }
+        accessibility = AXIsProcessTrusted()
+        screenRecording = CGPreflightScreenCaptureAccess()
+    }
     print("screen-recording=\(screenRecording ? 1 : 0) accessibility=\(accessibility ? 1 : 0)")
     exit(screenRecording && accessibility ? 0 : 2)
+}
+if CommandLine.arguments.contains("--peek-permissions") {   // asks nothing
+    print("screen-recording=\(CGPreflightScreenCaptureAccess() ? 1 : 0) accessibility=\(AXIsProcessTrusted() ? 1 : 0)")
+    exit(0)
 }
 var pairingFileWatcher: DispatchSourceTimer?   // D5: kept alive for the whole run
 setvbuf(stdout, nil, _IOLBF, 0)   // lines reach the log at once (also if the run is killed)
@@ -198,6 +233,7 @@ func runCommand(_ line: String) {
             case "own": p.connectsOnItsOwn = on
             case "askDisplay": p.askBeforeTakingDisplay = on
             case "askControl": p.askBeforeTakingControl = on   // S3
+            case "watch": p.watchesOthers = on                   // S4
             default: break
             }
         }
@@ -219,6 +255,30 @@ func runCommand(_ line: String) {
     case "givecontrol", "keepcontrol":   // S3
         guard let question = sender.question, case .takeControl = question.kind else { return print("[Harness]   no question") }
         sender.answerControl(peerId: question.peerId, allow: verb == "givecontrol")
+    case "stopscreen":   // S5
+        guard let name = fields.first ?? (parts.count > 1 ? parts[1] : nil), let id = deviceId(named: name) else {
+            return print("[Harness]   no such PC")
+        }
+        sender.stopScreen(deviceId: id)
+    case "givecontrolto":   // S5
+        guard let name = fields.first ?? (parts.count > 1 ? parts[1] : nil), let id = deviceId(named: name) else {
+            return print("[Harness]   no such PC")
+        }
+        sender.giveControl(to: id)
+    case "displaysleep":   // S5, real mode: the captures stop and must start again
+        let seconds = Double(fields.first ?? "") ?? Double(parts.count > 1 ? parts[1] : "") ?? 8
+        let pmset = Process()
+        pmset.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        pmset.arguments = ["displaysleepnow"]
+        try? pmset.run()
+        print("[Harness] the displays sleep for \(Int(seconds)) s")
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+            let wake = Process()
+            wake.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+            wake.arguments = ["-u", "-t", "1"]   // user activity: the displays wake
+            try? wake.run()
+            print("[Harness] the displays wake")
+        }
     case "giveback":   // S3
         guard sender.controlNotice?.canGiveBack == true else { return print("[Harness]   no Give back") }
         sender.giveControlBack()
@@ -243,6 +303,10 @@ func runCommand(_ line: String) {
             + "screens=\(screensText())\nshowing=\(sender.connectedDevices.filter { $0.value.showsDisplay }.map { nameOf($0.key) }.sorted().joined(separator: ";"))\n"
             + "controller=\(controllerText())\ncontrolMoves=\(moves)\n"   // S3
             + "controlNotice=\(controlNoticeText(sender.controlNotice))\nquestionKind=\(questionKind(sender.question))\n"
+            + "watchers=\(watchersText())\nrates=\(ratesText())\nmacScreen=\(macScreenText())\n"   // S4
+            + "awake=\(KeepAwake.ownAssertions().joined(separator: ";"))\nawakeSamples=\(awakeSamples)\n"   // S5
+            + "awakeMisses=\(awakeMisses)\nslept=\(Int(sleptSeconds))\npcNumbers=\(pcNumbersText())\n"
+            + "memoryMB=\(Int(ProcessMetrics().sample().memoryMB))\n"   // S7"
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
@@ -269,6 +333,38 @@ func questionKind(_ question: DeviceQuestion?) -> String {
     case nil: return ""
     }
 }
+// S5: the Mac awake for its PCs, as the app keeps it (real mode: the engine's own)
+let keepAwake = KeepAwake()
+var awakeSamples = 0, awakeMisses = 0   // main queue
+var sleptSeconds = 0.0
+func updateKeepAwake() {
+    guard !realCapture else { return }
+    keepAwake.apply(KeepAwake.wanted(enabled: true, connectedPCs: sender.connectedDevices.count,
+                                     keptScreens: sender.displayKeptFor == nil ? 0 : 1,
+                                     screensShown: sender.connectedDevices.values.filter(\.showsDisplay).count))
+}
+func pcNumbersText() -> String {
+    sender.receiverNumbers().map { id, n in
+        "\(nameOf(id)):rtt=\(n.rttMs.map { String(Int($0)) } ?? "-"),loss=\(String(format: "%.1f", n.lossPercent))"
+    }.sorted().joined(separator: ";")
+}
+// Every 5 s: is the assertion held while a PC is connected; did the Mac sleep
+// (the process's clock stops while the Mac sleeps, the wall clock does not)?
+var lastWall = Date(), lastMono = CACurrentMediaTime()
+let awakeTimer = DispatchSource.makeTimerSource(queue: .main)
+awakeTimer.schedule(deadline: .now() + 5, repeating: 5)
+awakeTimer.setEventHandler {
+    let wall = Date(), mono = CACurrentMediaTime()
+    let gap = wall.timeIntervalSince(lastWall) - (mono - lastMono)
+    if gap > 2 { sleptSeconds += gap; print("[Harness] the Mac slept for \(Int(gap)) s") }
+    lastWall = wall
+    lastMono = mono
+    guard !sender.connectedDevices.isEmpty else { return }
+    awakeSamples += 1
+    if !KeepAwake.ownAssertions().contains(where: { $0.contains(KeepAwake.systemName) }) { awakeMisses += 1 }
+}
+awakeTimer.resume()
+
 // D9: how much the log holds, and the security record
 func logBytes() -> UInt64 {
     (try? FileManager.default.attributesOfItem(atPath: Log.filePath))?[.size] as? UInt64 ?? 0
@@ -331,6 +427,16 @@ sender.$portNote.compactMap { $0 }.removeDuplicates().receive(on: DispatchQueue.
 sender.$displayKeptFor.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { kept in
     print("[Harness] " + (kept.map { "the display is kept for '\($0)'" } ?? "nothing kept"))
 }.store(in: &cancellables)
+// S5: awake while PCs are connected
+sender.$connectedDevices.combineLatest(sender.$displayKeptFor).receive(on: DispatchQueue.main).sink { _ in
+    DispatchQueue.main.async {
+        let before = keepAwake.holding
+        updateKeepAwake()
+        if keepAwake.holding != before {
+            print("[Harness] awake: " + (keepAwake.holding.system ? "held (\(sender.connectedDevices.count) PCs)" : "let go"))
+        }
+    }
+}.store(in: &cancellables)
 // D6: the questions the Mac's window would show
 sender.$question.receive(on: DispatchQueue.main).sink { question in
     guard let question else { return }
@@ -347,14 +453,23 @@ sender.$controlNotice.receive(on: DispatchQueue.main).sink { notice in
           + (notice.why.isEmpty ? ")" : "; \(notice.why))") + (notice.canGiveBack ? ", Give back offered" : ""))
 }.store(in: &cancellables)
 let engineControl = sender.onControlMoved   // real mode: the pointer and the keyboard focus move
-sender.onControlMoved = { to, from in
-    engineControl?(to, from)
+sender.onControlMoved = { move in
+    engineControl?(move)
     DispatchQueue.main.async {
-        controlMoves.append(to)
-        print("[Harness] control: " + (to.map { "'\(nameOf($0))'" } ?? "nobody") + " has the mouse and keyboard"
-              + (from.map { " (from '\(nameOf($0))')" } ?? ""))
+        if move.to == move.from {   // S4: the PC in control shows another screen
+            print("[Harness] control: '\(move.to.map(nameOf) ?? "-")' works on the screen of '"
+                  + "\(move.toScreen.map(nameOf) ?? "-")' now")
+            return
+        }
+        controlMoves.append(move.to)
+        print("[Harness] control: " + (move.to.map { "'\(nameOf($0))'" } ?? "nobody") + " has the mouse and keyboard"
+              + (move.from.map { " (from '\(nameOf($0))')" } ?? ""))
     }
 }
+// S4: who watches which screen, as the Mac's window shows it
+sender.$watchers.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { map in
+    print("[Harness] watchers: " + (map.isEmpty ? "none" : watchersText(map)))
+}.store(in: &cancellables)
 if let seconds = Double(environment["EXDP_CONTROL_FREE_AFTER"] ?? "") { sender.setControlFreeAfter(seconds) }
 sender.$deviceNotice.receive(on: DispatchQueue.main).sink { notice in
     guard let notice else { return }
@@ -395,9 +510,14 @@ if !realCapture { sender.setScreens(max: maxScreens, fallbackSize: (width, heigh
 // The encoder then sends far less than its target, as in the app most of the time.
 let stillContent = environment["EXDP_CONTENT"] == "still"
 
-/// The name this Mac shows for a device ID
+/// The name this Mac shows for a device ID ("mac": this Mac's own screen)
 func nameOf(_ deviceId: String) -> String {
     pairing.pairedDevices.first(where: { $0.id == deviceId })?.name ?? String(deviceId.prefix(8))
+}
+
+/// S4: "PC A<PC B,PC C;mac<PC D"
+func watchersText(_ map: [String: [String]]? = nil) -> String {
+    (map ?? sender.watchers).map { "\(nameOf($0.key))<\($0.value.joined(separator: ","))" }.sorted().joined(separator: ";")
 }
 
 /// One screen: synthetic frames (full-range NV12, as the app captures since
@@ -406,6 +526,9 @@ final class SyntheticScreen {
     let width: Int, height: Int
     let encoder: VideoEncoder
     let governor = BitrateGovernor(preset: .balanced)
+    let rates = ViewerRates(preset: .balanced)       // S4: the owner's bitrate and the watchers'
+    private let keyframes = KeyframePacer()          // S4: merged while several PCs show it
+    private(set) var ownerBps = QualityPreset.balanced.startBitrateBps
     private let queue = DispatchQueue(label: "harness.screen", qos: .userInteractive)
     private let timer: DispatchSourceTimer
     private let lock = NSLock()
@@ -442,8 +565,15 @@ final class SyntheticScreen {
                 sender.sendVideoFrame(deviceId: self.target, frameData: frame, isKeyframe: key, timing: timing)
             }
         }
-        // Adaptive bitrate exactly as in the app (docs/SMOOTHNESS.md, step 6), from its own channel
-        governor.onBitrateChange = { [weak self] in self?.encoder.updateBitrate($0) }
+        // Adaptive bitrate exactly as in the app (docs/SMOOTHNESS.md, step 6), from its own channel;
+        // S4: with its watchers' (ViewerRates), as ScreenStream does
+        rates.onBitrate = { [weak self] in self?.encoder.updateBitrate($0) }
+        governor.onBitrateChange = { [weak self] in self?.ownerBps = $0; self?.rates.setOwnerTarget($0) }
+        rates.onTooSlow = { [weak self] viewer in
+            guard let self else { return }
+            print("[Harness] '\(nameOf(viewer))' is too slow for the screen of '\(nameOf(self.target))'")
+            sender.watcherTooSlow(deviceId: viewer, screen: self.target)
+        }
         governor.encoderOutputBps = { [weak self] in Int((self?.encoder.currentStats().outputBitrateMbps ?? 0) * 1_000_000) }
         governor.sentBps = { [weak self] in Int(sender.sendMbps(deviceId: self?.target ?? "") * 1_000_000) }
         timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / 60), leeway: .microseconds(500))
@@ -466,6 +596,34 @@ final class SyntheticScreen {
         timer.cancel()
         queue.sync {}
         encoder.stop()
+    }
+
+    /// As ScreenStream: at most one per 100 ms, per 300 ms with several PCs; never dropped (S4)
+    func requestKeyframe() {
+        queue.async { [weak self] in
+            guard let self, let wait = self.keyframes.request(now: CACurrentMediaTime()) else { return }
+            guard wait > 0 else { return self.encoder.forceKeyframe() }
+            self.queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self else { return }
+                self.keyframes.made(now: CACurrentMediaTime())
+                self.encoder.forceKeyframe()
+            }
+        }
+    }
+
+    /// S4: who shows it now
+    func setViewers(ownerShows: Bool, watchers: [String]) {
+        rates.setViewers(ownerShows: ownerShows, watchers: watchers)
+        keyframes.interval = WatchPolicy.keyframeInterval(viewers: (ownerShows ? 1 : 0) + watchers.count)
+    }
+
+    /// S4: its own PC steers the governor, a watcher its share
+    func rateFeedback(from viewer: String, _ feedback: RateFeedbackPayload) {
+        if viewer == target {
+            governor.onRateFeedback(feedback)
+        } else {
+            rates.feedback(from: viewer, feedback, encoderBps: governor.encoderOutputBps())
+        }
     }
 
     private func frame() {
@@ -513,6 +671,26 @@ func screen(for deviceId: String) -> SyntheticScreen? {
     if let own = screens[deviceId] { return own }
     if let shared = screens["shared"], shared.target == deviceId { return shared }
     return nil
+}
+
+/// S4: "PC A:10000/20000" (the screen's bitrate / its own PC's, kbps)
+func ratesText() -> String {
+    #if REAL_CAPTURE
+    if let engine {   // real mode: the engine's screens (main thread)
+        return engine.bitrates().map { "\(nameOf($0.key)):\($0.value.screen / 1000)/\($0.value.ownPC / 1000)" }
+            .sorted().joined(separator: ";")
+    }
+    #endif
+    return screensQueue.sync {
+        screens.values.map { "\(nameOf($0.target)):\($0.rates.bitrate / 1000)/\($0.ownerBps / 1000)" }.sorted().joined(separator: ";")
+    }
+}
+
+func macScreenText() -> String {
+    #if REAL_CAPTURE
+    if let engine { return engine.screens.contains { $0.id == WatchPolicy.macScreenKey } ? "1" : "0" }
+    #endif
+    return screensQueue.sync { screens[WatchPolicy.macScreenKey] != nil ? "1" : "0" }
 }
 
 func screensText() -> String {
@@ -630,9 +808,36 @@ sender.onScreenRemove = { deviceId in
         recomputeFrameRates()
     }
 }
-sender.onKeyframeRequest = { deviceId in screensQueue.async { screen(for: deviceId)?.encoder.forceKeyframe() } }
-sender.onQualityReport = { deviceId, report in screensQueue.async { screen(for: deviceId)?.governor.onQualityReport(report) } }
-sender.onRateFeedback = { deviceId, feedback in screensQueue.async { screen(for: deviceId)?.governor.onRateFeedback(feedback) } }
+sender.onKeyframeRequest = { key in screensQueue.async { screen(for: key)?.requestKeyframe() } }
+sender.onQualityReport = { key, from, report in
+    screensQueue.async {
+        guard let s = screen(for: key), s.target == from else { return }   // watchers steer with RATE_FEEDBACK (S4)
+        s.governor.onQualityReport(report)
+    }
+}
+sender.onRateFeedback = { key, from, feedback in screensQueue.async { screen(for: key)?.rateFeedback(from: from, feedback) } }
+// S4: who shows each screen; this Mac's own screen while a PC watches it
+sender.onViewers = { key, ownerShows, watchers in
+    screensQueue.async { screen(for: key)?.setViewers(ownerShows: ownerShows, watchers: watchers) }
+}
+sender.onMacScreen = { wanted in
+    screensQueue.async {
+        let key = WatchPolicy.macScreenKey
+        if wanted {
+            guard screens[key] == nil else { return }
+            let s = SyntheticScreen(target: key, width: width, height: height)
+            screens[key] = s
+            recomputeFrameRates()
+            print("[Harness] this Mac's screen streams (\(width)×\(height)): a PC watches it")
+            sender.startStreaming(deviceId: key, width: width, height: height, fps: 60, bitrate: 15_000_000)
+            s.encoder.forceKeyframe()
+        } else if let s = screens.removeValue(forKey: key) {
+            print("[Harness] this Mac's screen stops: nobody watches it")
+            s.stop()
+            recomputeFrameRates()
+        }
+    }
+}
 }
 
 #if REAL_CAPTURE

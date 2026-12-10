@@ -22,6 +22,12 @@
 //                        two PCs' screens with a helper app's window on each
 //                        (ControlBench.swift). Needs Accessibility: run it
 //                        through tools/screens-bench.sh too.
+//   peek                 SCREENS.md S5: whether Screen Recording and
+//                        Accessibility are allowed, without asking (HubBench.swift)
+//   windows              S5: the front window to a PC's screen (WindowMover).
+//                        Needs Accessibility
+//   sleep                S5: a PC's screen while this Mac's display sleeps.
+//                        Needs Screen Recording; the Mac's screen goes dark 15 s
 //
 // Results go to stdout and, with --out=<file>, to that file. The bench never
 // touches the app's settings, pairings or log (BenchLog.swift).
@@ -1144,6 +1150,7 @@ let usage = """
     screens-bench soak <encoders> <W>x<H> <fps> <minutes>
     screens-bench capture <screens> <W>x<H> <seconds>
     screens-bench control
+    screens-bench peek | windows | sleep
     Options: --out=<results file>  --csv=<file> (capture: one row a second)
     """
 
@@ -1164,6 +1171,12 @@ case "control":
     runControl()
 case "window-host":   // control's helper app
     runWindowHost(Array(positional.dropFirst()))
+case "peek":          // S5
+    runPeek()
+case "windows":
+    runWindows()
+case "sleep":
+    runSleep(dark: positional.count > 1 ? max(3, Int(positional[1]) ?? 15) : 15)
 default:
     print(usage)
     exit(1)

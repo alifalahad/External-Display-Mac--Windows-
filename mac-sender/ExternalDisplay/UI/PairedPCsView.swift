@@ -8,6 +8,7 @@
 // disconnects it at once. Changes apply at once, also to a connected PC.
 // SCREENS.md S3: its mouse and keyboard on F9: at once, ask first, or never
 // (view only); and for every PC, how long until control is free.
+// SCREENS.md S4: whether it may watch the other PCs' screens and this Mac's (F6 there).
 // Names come from the network: shown verbatim, never as Markdown.
 // =============================================================================
 
@@ -92,7 +93,8 @@ struct PairedPCsView: View {
                     .font(.headline)
                 if let connected {
                     Text(connected.waitingForApproval ? "waiting for you to allow it"
-                         : connected.showsDisplay ? "connected, shows the display" : "connected")
+                         : connected.watching.map { "connected, watches \($0) screen" }
+                         ?? (connected.showsDisplay ? "connected, shows the display" : "connected"))
                         .font(.caption)
                         .foregroundStyle(.green)
                 }
@@ -123,10 +125,18 @@ struct PairedPCsView: View {
                     .help("Copy and paste between this PC and the Mac")
                 Toggle("Connects on its own", isOn: permission(device, \.connectsOnItsOwn))
                     .help("Off: the Mac asks you each time this PC connects")
+            }
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            HStack(spacing: 16) {
                 Toggle("Ask before it takes the display", isOn: permission(device, \.askBeforeTakingDisplay))
                     .help("When another PC shows the display and this one asks for it")
                 Toggle("Shows this Mac's screen", isOn: permission(device, \.showsMacScreen))
                     .help("On: this PC shows the Mac's own screen (mirror). Off: a screen of its own (extend).")
+                Toggle("May watch other screens", isOn: permission(device, \.watchesOthers))
+                    .help("F6 on this PC lists the other PCs' screens and this Mac's own: it may show one of them "
+                          + "instead of its own. The PC whose screen it watches is told, and this Mac's window says "
+                          + "who watches its screen. Off: it sees only its own screen.")
             }
             .toggleStyle(.checkbox)
             .font(.caption)

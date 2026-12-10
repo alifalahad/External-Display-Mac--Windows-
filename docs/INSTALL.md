@@ -97,6 +97,13 @@ Good to know:
 
 ## Several PCs
 
+**In short** (SCREENS.md S2–S5): every PC that connects gets a screen of its own on the Mac, up to
+four, each at its own size. All of them are one Mac desktop: one PC at a time uses the mouse and
+keyboard, and **F9** on another asks for them. A PC the Mac lets watch (*May watch other screens*)
+shows another PC's screen, or the Mac's, with **F6**; the PC watched is told. The Mac's window lists
+every screen, who controls and who watches, and what you can do with each; the Mac stays awake
+while PCs are connected. Pair each PC once (above); after that they connect by themselves.
+
 **A screen for each PC** (the Mac's choice above the preview, the default):
 - Every PC that connects gets a screen of its own, up to four, each the size of that PC's screen
   (its logical size: a laptop at 150 % gets a screen of two thirds its pixels, with text as large
@@ -121,6 +128,38 @@ Good to know:
   drops off (it sleeps, its Wi-Fi drops), its screen waits 30 seconds for it, windows and all.
 - **Shows this Mac's screen** (Paired PCs, per PC): that PC shows the Mac's own screen instead
   of a screen of its own (choose which one with **This Mac's screen** at the top of the window).
+- **May watch other screens** (Paired PCs, per PC, off by default): **F6** on that PC lists the
+  Mac's screens — its own, the other PCs', and the Mac's own — and Enter shows the one chosen,
+  for a class, a meeting, or helping someone. Its own screen stays on the Mac meanwhile. The PC
+  whose screen it watches says "‘…’ is watching this screen", and the Mac's window lists who
+  watches each screen (also the Mac's own). If that PC has the mouse and keyboard, they work on
+  the screen it shows. A watcher whose connection is far slower than the others' is sent back to
+  its own screen: it cannot spoil their picture. F6 a second time shows the list of Macs. A PC
+  whose app is older than this version is never listed (its user could not be told).
+
+**The Mac as a hub** (SCREENS.md S5):
+- The window lists every screen: its size and frame rate, what the encoder sends, its PC's delay
+  and round trip, who has the mouse and keyboard, who watches it, and how much of the encoder all
+  screens use ("2 of 4 screens · encoder up to 47 %"). Each screen's **⋯** menu: **Move the front
+  window here**, **Give the mouse and keyboard to ‘…’**, **Show in Displays Settings**, **Stop
+  this screen…** (its windows come to the Mac's screen; the PC is disconnected until its user
+  presses Enter there).
+- **Move a window to a PC's screen:** the **External Display menu in the menu bar** (the screen
+  icon) lists "Move the front window to ‘PC B’" for every screen, and "… to this Mac's screen".
+  The window of the app you work in goes to the middle of that screen, made smaller if it does not
+  fit. The same items are in the app's **Screens** menu. Needs Accessibility (asked for the PCs'
+  mouse and keyboard anyway).
+- **The Mac stays awake for its PCs** (a switch in the window, on by default): while a PC is
+  connected the Mac does not go to sleep when idle, also when the PCs only watch. While a PC shows
+  a screen the Mac's own display stays on too: when it sleeps, the PCs' screens get no picture
+  (measured on an M2). So the Mac does not lock by itself then: lock it (⌃⌘Q) when you leave it.
+  On battery the window says this drains it. `pmset -g assertions` shows it as "External Display:
+  PCs connected" and "… PCs show screens".
+- **The lid:** closing a MacBook's lid puts it to sleep, PCs or not (macOS sleeps a closed MacBook
+  unless a real external display, power and a keyboard are connected; the PCs' screens do not count).
+  Keep the lid open; turn the brightness down if you like. When the Mac's displays sleep anyway
+  (the lid, the lock key, a hot corner), the PCs' screens freeze and come back by themselves when
+  the displays wake, windows and all.
 
 **One PC at a time** (as before):
 - While one PC shows the display, another one that connects waits and says "… is showing on
@@ -133,7 +172,7 @@ Good to know:
 Both ways:
 - **What each PC may do:** on the Mac, **Paired PCs (N) → Paired PCs…** lists every paired PC.
   For each you choose: the mouse and keyboard (F9 takes them, F9 asks me first, or never:
-  view only), the clipboard, whether it
+  view only), the clipboard, whether it may watch other screens, whether it
   connects on its own or you are asked (*Allow* / *Not now*), and whether you are asked before
   it takes the display. You can also rename it and see when it last connected. When a PC
   connects, the Mac says which one and what it may do.
@@ -161,10 +200,11 @@ Events**. On the PC: `security.log` next to the .exe.
 
 ## Using it
 
-- On the PC: **F6** goes back to the list of Macs, **F7** changes the name Macs show for this
-  PC, **F8** lists the paired Macs, **F9** asks for the Mac's mouse and keyboard while another PC
-  has them, **F11** switches between full screen and a window, **F2** shows the statistics,
-  **Esc** quits.
+- On the PC: **F6** goes back to the list of Macs (on a Mac that lets this PC watch other
+  screens: first the list of that Mac's screens, F6 again for the Macs), **F7** changes the name
+  Macs show for this PC, **F8** lists the paired Macs, **F9** asks for the Mac's mouse and keyboard
+  while another PC has them, **F11** switches between full screen and a window, **F2** shows the
+  statistics, **Esc** quits.
 - On the Mac, click its name in the bar under the preview to change the name PCs show for it.
   Until then both sides use the computer's name.
 - If a Mac no longer accepts this PC, the PC asks "Pair again?": **Enter** for yes, **F6** to

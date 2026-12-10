@@ -59,6 +59,13 @@ constexpr uint32_t FEATURE_OWN_SCREEN = 1u << 5;
 /// HELLO: this PC asks for the Mac's mouse and keyboard with F9
 /// (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3)
 constexpr uint32_t FEATURE_CONTROL = 1u << 6;
+/// HELLO: this PC may watch other screens (SCREEN_LIST, WATCH_REQUEST,
+/// WATCH_STATE) and shows who watches its own (SCREEN_WATCHERS; SCREENS.md S4).
+/// The Mac lists only the screens of PCs that say so: their users are told.
+constexpr uint32_t FEATURE_WATCH = 1u << 7;
+/// HELLO: this PC reads ACCESS 3, "the Mac's user stopped this PC's screen",
+/// and connects again only when its user asks (SCREENS.md S5)
+constexpr uint32_t FEATURE_HUB = 1u << 8;
 
 constexpr size_t MAC_ID_SIZE = 16;
 constexpr size_t MAX_NAME_BYTES = 63;      // as HELLO's 64-byte name field

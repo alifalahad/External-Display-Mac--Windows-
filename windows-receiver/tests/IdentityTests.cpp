@@ -94,6 +94,8 @@ static void TestWantedMac() {
     CHECK(FEATURE_KEPT_DISPLAY == 16);
     CHECK(FEATURE_OWN_SCREEN == 32);   // SCREENS.md S2 (ScreenPlanTests.swift: the same)
     CHECK(FEATURE_CONTROL == 64);      // SCREENS.md S3 (ControlTests.swift: the same)
+    CHECK(FEATURE_WATCH == 128);       // SCREENS.md S4 (WatchTests.swift: the same)
+    CHECK(FEATURE_HUB == 256);         // SCREENS.md S5 (HubTests.swift: the same)
     HelloExtension read;
     const std::vector<uint8_t> bytes = Hex(kWanted);
     CHECK(ParseHelloExtension(bytes.data(), bytes.size(), read));

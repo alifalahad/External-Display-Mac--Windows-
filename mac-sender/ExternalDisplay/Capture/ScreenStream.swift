@@ -13,7 +13,11 @@
 //     encoder shared with the other screens: ScreenPlan);
 //   - the pointer monitor for a PC that draws the pointer (step 1), and an
 //     input injector that maps that PC's clicks onto this display.
-// Its video goes to `target` (the device ID of the PC that shows it now).
+// Its video goes to `target` (the device ID of the PC that shows it now) and,
+// since SCREENS.md S4, to every PC that watches it: the bitrate then follows
+// the slowest of them within limits (ViewerRates), keyframes are merged
+// (KeyframePacer), and a watcher far too slow is reported (onTooSlow). This
+// Mac's own screen, while watched, is one too (key and target "mac").
 // Main thread, except where marked.
 // =============================================================================
 
@@ -73,6 +77,10 @@ final class ScreenStream: NSObject {
     private var stream: SCStream?
     private var encoder: VideoEncoder?
     private(set) var governor: BitrateGovernor
+    /// S4: the owner's bitrate and the watchers': what the encoder gets
+    let rates: ViewerRates
+    /// S4: at most one keyframe per 300 ms while several PCs show it
+    private let keyframes = KeyframePacer()
     let injector = InputInjector()
     private let echo = PointerEcho()
     private var pointerMonitor: PointerMonitor?
@@ -84,8 +92,6 @@ final class ScreenStream: NSObject {
     // ── Capture queue only ──
     private var lastPixelBuffer: CVPixelBuffer?
     private var lastEncodedPTS = CMTime.invalid
-    private var lastKeyframeRequest: Double = 0
-    private let minKeyframeRequestInterval = 0.1   // seconds
     private var encodeFps = 60
     /// The engine's preview of this screen (≤ 10 FPS, downscaled); nil: none
     private var previewSink: ((CGImage) -> Void)?
@@ -104,9 +110,15 @@ final class ScreenStream: NSObject {
         self.preset = preset
         self.sender = sender
         self.governor = BitrateGovernor(preset: preset)
+        self.rates = ViewerRates(preset: preset)
         if case .own = source { virtualDisplay = VirtualDisplayManager() } else { virtualDisplay = nil }
         captureQueue = DispatchQueue(label: "com.externaldisplay.capture.\(key.prefix(8))", qos: .userInteractive)
         super.init()
+        // S4: a watcher whose link is far slower than the owner's shows its own screen again
+        rates.onTooSlow = { [weak self] viewer in
+            guard let self else { return }
+            self.sender.watcherTooSlow(deviceId: viewer, screen: self.target)
+        }
     }
 
     // ── Start ───────────────────────────────────────────────────────────────
@@ -138,6 +150,26 @@ final class ScreenStream: NSObject {
             displayID = id
             displayRefreshHz = VirtualDisplayManager.refreshRate(of: id)
             startCapture(attempt: 1, done: done)
+        }
+    }
+
+    /// Its capture again, on the same display (its windows stay where they
+    /// are): after ScreenCaptureKit stopped it by itself — for every capture
+    /// while the displays sleep (SCREENS.md S5, measured with
+    /// `tools/screens-bench.sh sleep`: none starts again by itself after the
+    /// wake). `done(nil)` once it runs again. Main thread.
+    func resumeCapture(done whenDone: @escaping (String?) -> Void) {
+        guard !stopped, displayID != 0 else { return whenDone("the screen is gone") }
+        let old = stream
+        stream = nil
+        isRunning = false
+        isStarting = true
+        pointerMonitor?.stop()
+        pointerMonitor = nil
+        Task { try? await old?.stopCapture() }
+        startCapture(attempt: 1) { [weak self] error in
+            self?.isStarting = false
+            whenDone(error)
         }
     }
 
@@ -253,9 +285,12 @@ final class ScreenStream: NSObject {
                 self?.lastPixelBuffer = nil   // another size than the next encoder expects
                 self?.lastEncodedPTS = .invalid
             }
-            // Adaptive bitrate within the preset (step 6), from its own channel's numbers
+            // Adaptive bitrate within the preset (step 6), from its own channel's numbers;
+            // S4: with the watchers' through ViewerRates
             let governor = BitrateGovernor(preset: preset)
-            governor.onBitrateChange = { [weak enc] in enc?.updateBitrate($0) }
+            rates.onBitrate = { [weak enc] in enc?.updateBitrate($0) }
+            governor.onBitrateChange = { [weak self] in self?.rates.setOwnerTarget($0) }
+            rates.setOwnerTarget(preset.startBitrateBps)   // a new encoder starts afresh, watchers counted
             governor.encoderOutputBps = { [weak enc] in Int((enc?.currentStats().outputBitrateMbps ?? 0) * 1_000_000) }
             governor.sentBps = { [weak self] in Int((self.map { $0.sender.sendMbps(deviceId: $0.target) } ?? 0) * 1_000_000) }
             self.governor = governor
@@ -295,6 +330,7 @@ final class ScreenStream: NSObject {
     func setPreset(_ newPreset: QualityPreset) {
         preset = newPreset
         governor.apply(newPreset)
+        rates.apply(newPreset)
         if let display = virtualDisplay, display.isActive {
             displayRefreshHz = display.setRefreshRate(Self.displayRefreshHz(for: newPreset))
         }
@@ -342,21 +378,60 @@ final class ScreenStream: NSObject {
 
     // ── Keyframes (Phase 15) ────────────────────────────────────────────────
 
-    /// Force an IDR frame now. The last captured frame is re-encoded so the
-    /// receiver recovers even when the screen is static (no new frames). Any thread.
+    /// Force an IDR frame now: at most one per 100 ms, per 300 ms while several
+    /// PCs show the screen (S4); one asked for sooner comes then. The last
+    /// captured frame is re-encoded so the receiver recovers even when the
+    /// screen is static (no new frames). Any thread.
     func requestKeyframe() {
         captureQueue.async { [weak self] in
-            guard let self, let encoder = self.encoder else { return }
-            let now = CACurrentMediaTime()
-            guard now - self.lastKeyframeRequest >= self.minKeyframeRequestInterval else { return }
-            self.lastKeyframeRequest = now
-            encoder.forceKeyframe()
-            if let pixelBuffer = self.lastPixelBuffer {
-                // Old content: its real capture time would count the idle period as latency
-                self.encodeFrame(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
-                                 captureUs: HostClock.nowUs(), captureIsReal: false)
+            guard let self, let wait = self.keyframes.request(now: CACurrentMediaTime()) else { return }
+            guard wait > 0 else { return self.makeKeyframe() }
+            self.captureQueue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self else { return }
+                self.keyframes.made(now: CACurrentMediaTime())
+                self.makeKeyframe()
             }
         }
+    }
+
+    /// Capture queue
+    private func makeKeyframe() {
+        guard let encoder else { return }
+        encoder.forceKeyframe()
+        if let pixelBuffer = lastPixelBuffer {
+            // Old content: its real capture time would count the idle period as latency
+            encodeFrame(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
+                        captureUs: HostClock.nowUs(), captureIsReal: false)
+        }
+    }
+
+    // ── The PCs that show it (SCREENS.md S4) ────────────────────────────────
+
+    /// Who shows it now: its own PC or not, and the PCs that watch it. Network queue.
+    func setViewers(ownerShows: Bool, watchers: [String]) {
+        let before = Set(rates.watcherIds)
+        rates.setViewers(ownerShows: ownerShows, watchers: watchers)
+        keyframes.interval = WatchPolicy.keyframeInterval(viewers: (ownerShows ? 1 : 0) + watchers.count)
+        guard !Set(watchers).subtracting(before).isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in   // a new watcher gets the pointer's image at once
+            guard let self, self.isRunning, self.receiverDrawsPointer else { return }
+            self.startPointerMonitor()
+        }
+    }
+
+    /// RATE_FEEDBACK from a PC that shows it: its own PC steers the governor,
+    /// a watcher its own share (ViewerRates). Network queue.
+    func rateFeedback(from viewer: String, _ feedback: RateFeedbackPayload) {
+        if viewer == target {
+            governor.onRateFeedback(feedback)
+        } else {
+            rates.feedback(from: viewer, feedback, encoderBps: governor.encoderOutputBps())
+        }
+    }
+
+    /// QUALITY_REPORT: only its own PC's steers the bitrate (watchers send RATE_FEEDBACK)
+    func qualityReport(from viewer: String, _ report: QualityReportPayload) {
+        if viewer == target { governor.onQualityReport(report) }
     }
 
     /// Capture queue: encode with strictly increasing timestamps

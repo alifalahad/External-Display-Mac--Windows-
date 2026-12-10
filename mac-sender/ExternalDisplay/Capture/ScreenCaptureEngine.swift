@@ -16,7 +16,15 @@
 //     preset allow (FrameRate.choose, docs/SMOOTHNESS.md step 7);
 //   - input and clipboard: from and to the PC that controls the Mac; when
 //     control moves (SCREENS.md S3), what the old PC held is let go and the
-//     pointer and keyboard focus go to the new PC's screen (ControlHandover).
+//     pointer and keyboard focus go to the new PC's screen (ControlHandover);
+//   - watching (SCREENS.md S4): a PC may show another PC's screen or this
+//     Mac's own; each screen's frames go to every PC that shows it, its
+//     bitrate follows the slowest within limits (ScreenStream, ViewerRates).
+//     This Mac's own screen is a stream of its own while someone watches it;
+//   - the hub (SCREENS.md S5): every screen with its PC's numbers for the
+//     window, the Mac's user's actions on a screen (stop it, give its PC the
+//     mouse and keyboard, move the front window there), and the Mac kept
+//     awake while PCs are connected (KeepAwake).
 // UI statistics are pulled once per second (diagnosticsTimer), never pushed per frame.
 // =============================================================================
 
@@ -36,6 +44,12 @@ struct ScreenInfo: Equatable, Identifiable {
     var showsMac: Bool          // this Mac's own screen
     var controls: Bool          // its PC's mouse and keyboard reach the Mac
     var away = false            // its PC has control but lost its connection (S3: kept for it)
+    var watchers: [String] = [] // S4: the PCs that watch it
+    var pcShows: String?        // S4: its PC shows another screen now ("‘PC A’'s", "this Mac's")
+    var delayMs: Double?        // S5: its PC's delay, capture → on its screen (nil: not measured)
+    var rttMs: Double?          // S5: its PC's round trip
+    var lossPercent: Double?    // S5: its PC's packet loss
+    var mayControl = false      // S5: its PC may have the mouse and keyboard (Give …)
     var running: Bool
     var encodedFps: Double
     var mbps: Double
@@ -104,6 +118,21 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
                      : "The mouse and keyboard are never free by time")
         }
     }
+
+    /// SCREENS.md S5: while a PC is connected the Mac does not go to sleep
+    /// when idle (KeepAwake); its own display stays on too while a PC shows
+    /// a screen, when that is what the PCs' screens need
+    @Published var keepAwakeForPCs = UserDefaults.standard.object(forKey: "keepAwakeForPCs") as? Bool ?? true {
+        didSet {
+            guard keepAwakeForPCs != oldValue else { return }
+            UserDefaults.standard.set(keepAwakeForPCs, forKey: "keepAwakeForPCs")
+            Log.info(.app, keepAwakeForPCs ? "Keep the Mac awake for its PCs: on" : "Keep the Mac awake for its PCs: off")
+            updateKeepAwake()
+        }
+    }
+    /// S5: what the Mac holds now, and whether it runs on its battery (the window's note)
+    @Published private(set) var keepingAwake = KeepAwake.Wanted()
+    @Published private(set) var onBattery = KeepAwake.onBattery()
 
     /// The size of a PC's screen when the PC does not say its own (an app
     /// before S2), and of the shared screen with one PC at a time
@@ -176,6 +205,14 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         controllerCancellable = sender.$controllerDeviceId.combineLatest(sender.$controllerAway)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in DispatchQueue.main.async { self?.publishScreens() } }
+        watchersCancellable = sender.$watchers.combineLatest(sender.$connectedDevices)   // S4
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.publishScreens() } }
+        // S5: awake while PCs are connected or a screen is kept for one
+        awakeCancellable = sender.$connectedDevices.combineLatest(sender.$displayKeptFor)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.updateKeepAwake() } }
+        WindowMover.track()   // S5: "the front window" is the one of the app in front before this one
     }
 
     private var pairingCancellable: AnyCancellable?
@@ -184,6 +221,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     private var noticeCancellable: AnyCancellable?
     private var stateCancellable: AnyCancellable?
     private var controllerCancellable: AnyCancellable?
+    private var watchersCancellable: AnyCancellable?
+    private var awakeCancellable: AnyCancellable?
+    private let keepAwake = KeepAwake()
     private let notifier = ConnectionNotifier()
 
     // ── Paired PCs (DEVICES.md D6) ──────────────────────────────────────────
@@ -229,6 +269,8 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     private var sleepWakeObservers: [NSObjectProtocol] = []
     /// Restarts of a screen whose capture stopped by itself, by key
     private var restartAttempts: [String: Int] = [:]
+    /// S5: screens whose capture stopped while the displays slept: started again when they wake
+    private var asleepScreens: Set<String> = []
 
     // ── The sender's screens (SCREENS.md S2) ────────────────────────────────
 
@@ -239,11 +281,16 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             Log.info(.capture, "The PC of screen \(deviceId.prefix(8))… lost its connection: its screen waits for it")
         }
         sender.onScreenRemove = { [weak self] deviceId in DispatchQueue.main.async { self?.remove(deviceId) } }
-        // Network queue: straight to the screen
-        sender.onKeyframeRequest = { [weak self] deviceId in self?.stream(for: deviceId)?.requestKeyframe() }
-        sender.onQualityReport = { [weak self] deviceId, report in self?.stream(for: deviceId)?.governor.onQualityReport(report) }
-        sender.onRateFeedback = { [weak self] deviceId, feedback in self?.stream(for: deviceId)?.governor.onRateFeedback(feedback) }
-        sender.onInputEvent = { [weak self] deviceId, event in self?.stream(for: deviceId)?.injector.processEvent(event) }
+        // Network queue: straight to the screen (S4: the one the PC shows, its own or another)
+        sender.onKeyframeRequest = { [weak self] screen in self?.stream(for: screen)?.requestKeyframe() }
+        sender.onQualityReport = { [weak self] screen, from, report in self?.stream(for: screen)?.qualityReport(from: from, report) }
+        sender.onRateFeedback = { [weak self] screen, from, feedback in self?.stream(for: screen)?.rateFeedback(from: from, feedback) }
+        sender.onInputEvent = { [weak self] screen, event in self?.stream(for: screen)?.injector.processEvent(event) }
+        sender.onViewers = { [weak self] screen, ownerShows, watchers in
+            self?.stream(for: screen)?.setViewers(ownerShows: ownerShows, watchers: watchers)
+        }
+        // S4: this Mac's own screen streams while a PC watches it
+        sender.onMacScreen = { [weak self] wanted in DispatchQueue.main.async { self?.macScreen(wanted) } }
         sender.onClipboardData = { [weak self] data in
             DispatchQueue.main.async {
                 guard self?.shareClipboard == true else { return }   // sharing off: ignore
@@ -251,20 +298,33 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             }
         }
         // S3: control moved (network queue): what the old PC held is let go at
-        // once, before the new PC's input; then the pointer and the focus follow
-        sender.onControlMoved = { [weak self] to, from in
+        // once, before the new PC's input; then the pointer and the focus follow.
+        // S4: on the screens they show (the PC in control may watch another one)
+        sender.onControlMoved = { [weak self] move in
             guard let self else { return }
-            if let from { self.stream(for: from)?.injector.releaseAll() }
-            guard let to else { return }
-            DispatchQueue.main.async { self.controlMoved(to: to) }
+            if let from = move.fromScreen { self.stream(for: from)?.injector.releaseAll() }
+            guard move.to != nil, let screen = move.toScreen else { return }
+            DispatchQueue.main.async { self.controlMoved(to: screen) }
         }
     }
 
-    /// The pointer to the middle of the screen of the PC that has control now,
-    /// and the keyboard focus to the front window there (SCREENS.md S3). Main
-    /// thread. Nothing while that screen is still being made (the first PC).
-    private func controlMoved(to deviceId: String) {
-        guard let screen = stream(for: deviceId), screen.isRunning, screen.displayID != 0 else { return }
+    /// This Mac's own screen, made while a PC watches it (SCREENS.md S4). Main thread.
+    private func macScreen(_ wanted: Bool) {
+        if wanted {
+            guard isCapturing, screenForEachPC, streams[WatchPolicy.macScreenKey] == nil else { return }
+            show(ScreenRequest(deviceId: WatchPolicy.macScreenKey, name: "this Mac", caps: nil, showsMacScreen: true,
+                               ownScreenAware: true))
+        } else {
+            remove(WatchPolicy.macScreenKey)
+        }
+    }
+
+    /// The pointer to the middle of the screen the PC that has control shows
+    /// now (S4: its own or another), and the keyboard focus to the front window
+    /// there (SCREENS.md S3). Main thread. Nothing while that screen is still
+    /// being made (the first PC).
+    private func controlMoved(to key: String) {
+        guard let screen = stream(for: key), screen.isRunning, screen.displayID != 0 else { return }
         let display = screen.displayID
         ControlHandover.movePointer(toMiddleOf: display)
         DispatchQueue.global(qos: .userInitiated).async {
@@ -444,19 +504,78 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             return
         }
         let key = stream.key
+        // S5: the displays went to sleep. ScreenCaptureKit then stops every capture ("no capture
+        // source") and starts none again: the screen and its windows stay, and its capture starts
+        // again when the displays wake (before S5 the screen was made again, its windows moved to
+        // this Mac's screen, and after five failures while the displays slept it was given up)
+        if CGDisplayIsAsleep(stream.displayID) != 0 || CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+            Log.info(.capture, "Screen of '\(stream.name)': its capture stopped while the displays sleep; "
+                     + "it starts again when they wake")
+            asleepScreens.insert(key)
+            return
+        }
         let attempts = (restartAttempts[key] ?? 0) + 1
         restartAttempts[key] = attempts
-        let delay = min(pow(2.0, Double(attempts - 1)), 10.0)
-        errorMessage = "Capture of ‘\(stream.name)’ interrupted — restarting in \(Int(delay))s…"
+        // S5, measured with the app's engine: when one PC's screen goes, macOS may stop another
+        // screen's capture too ("no capture source") while its display stays. Its capture is
+        // started again at once then (a quarter of a second, not a second: its PC's picture waits)
+        let displayThere = CGDisplayIsOnline(stream.displayID) != 0
+        let delay = attempts == 1 && displayThere ? 0.25 : min(pow(2.0, Double(attempts - 1)), 10.0)
+        errorMessage = "Capture of ‘\(stream.name)’ interrupted — restarting…"
         Log.warning(.capture, "Screen of '\(stream.name)': restart attempt \(attempts) in \(delay)s")
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.isCapturing, self.streams[key] === stream else { return }
-            stream.stop()
-            self.streams[key] = nil
-            var showsMac = false
-            if case .mac = stream.source { showsMac = true }
-            self.show(ScreenRequest(deviceId: stream.target, name: stream.name, caps: stream.lastCaps,
-                                    showsMacScreen: showsMac, ownScreenAware: true))
+            // Its display still there: only its capture again; else the screen is made again
+            if CGDisplayIsOnline(stream.displayID) != 0 {
+                self.resume(stream)
+            } else {
+                self.remake(stream)
+            }
+        }
+    }
+
+    /// A screen made again from scratch (its display gone)
+    private func remake(_ stream: ScreenStream) {
+        stream.stop()
+        streams[stream.key] = nil
+        var showsMac = false
+        if case .mac = stream.source { showsMac = true }
+        show(ScreenRequest(deviceId: stream.target, name: stream.name, caps: stream.lastCaps,
+                           showsMacScreen: showsMac, ownScreenAware: true))
+    }
+
+    /// A screen's capture again on its display (S5); made again if that fails
+    private func resume(_ stream: ScreenStream) {
+        let key = stream.key
+        stream.resumeCapture { [weak self, weak stream] error in
+            guard let self, let stream, self.streams[key] === stream else { return }
+            if let error {
+                Log.warning(.capture, "Screen of '\(stream.name)': capture did not start again (\(error)): made again")
+                self.remake(stream)
+                return
+            }
+            Log.info(.capture, "Screen of '\(stream.name)': capturing again")
+            self.errorMessage = nil
+            self.restartAttempts[key] = nil
+            self.applyFrameRates()
+            self.sender.startStreaming(deviceId: stream.target, width: stream.width, height: stream.height,
+                                       fps: stream.fps, bitrate: self.qualityPreset.startBitrateBps)
+            stream.requestKeyframe()
+            self.updatePreview()
+            self.publishScreens()
+        }
+    }
+
+    /// S5: the displays are awake again: the captures that stopped while they slept start again
+    private func resumeAsleepScreens() {
+        guard isCapturing, !asleepScreens.isEmpty,
+              CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        let keys = asleepScreens
+        asleepScreens = []
+        for key in keys {
+            guard let stream = streams[key] else { continue }
+            Log.info(.capture, "The displays are awake: capturing '\(stream.name)' again")
+            resume(stream)
         }
     }
 
@@ -601,6 +720,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         for s in streams.values { s.stop() }
         streams = [:]
         restartAttempts = [:]
+        asleepScreens = []
         updateLookup()
         clipboardSync?.stop()
         clipboardSync = nil
@@ -612,7 +732,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         isEncoding = false
         encoderStats = EncoderStats()
         stats = CaptureStats()
-        publishScreens()
+        publishScreens()   // and KeepAwake lets go: no PC, not sharing
         Log.info(.capture, "Sharing stopped")
     }
 
@@ -656,6 +776,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
 
     private func publishScreens() {
         let controlling = sender.controllerDeviceId
+        let watching = sender.watchers
+        let connected = sender.connectedDevices
+        let numbers = sender.receiverNumbers()   // S5
         let list = streams.values.map { s -> ScreenInfo in
             let es = s.encoderStats()
             var showsMac = false
@@ -663,9 +786,85 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             return ScreenInfo(id: s.key, name: s.name, width: s.isRunning ? s.width : s.requestedSize.width,
                               height: s.isRunning ? s.height : s.requestedSize.height, fps: s.fps, showsMac: showsMac,
                               controls: s.target == controlling, away: s.target == controlling && sender.controllerAway,
+                              watchers: watching[s.target] ?? [], pcShows: connected[s.target]?.watching,
+                              delayMs: numbers[s.target]?.latencyMs, rttMs: numbers[s.target]?.rttMs,
+                              lossPercent: numbers[s.target]?.lossPercent,
+                              mayControl: connected[s.target] != nil && (pairingManager.permissions(for: s.target)?.control ?? false),
                               running: s.isRunning, encodedFps: es.encodedFps, mbps: es.outputBitrateMbps)
-        }.sorted { ($0.controls ? 0 : 1, $0.name) < ($1.controls ? 0 : 1, $1.name) }
+        }.sorted { ($0.controls ? 0 : 1, $0.id == WatchPolicy.macScreenKey ? 1 : 0, $0.name)
+                 < ($1.controls ? 0 : 1, $1.id == WatchPolicy.macScreenKey ? 1 : 0, $1.name) }
         if screens != list { screens = list }
+        updateKeepAwake()
+    }
+
+    // ── The hub (SCREENS.md S5; main thread) ────────────────────────────────
+
+    /// The Mac awake while PCs are connected (KeepAwake), as the switch says
+    private func updateKeepAwake() {
+        let wanted = KeepAwake.wanted(enabled: keepAwakeForPCs && isCapturing,
+                                      connectedPCs: sender.connectedDevices.count,
+                                      keptScreens: sender.displayKeptFor == nil ? 0 : 1,
+                                      screensShown: streams.values.filter(\.isRunning).count)
+        keepAwake.apply(wanted)
+        if keepingAwake != keepAwake.holding { keepingAwake = keepAwake.holding }
+    }
+
+    /// "Stop this screen": its PC is disconnected until its user connects
+    /// again; this Mac's own screen: the PCs that watch it show their own
+    func stopScreen(_ screen: ScreenInfo) {
+        if screen.id == WatchPolicy.macScreenKey {
+            sender.stopWatchers(of: WatchPolicy.macScreenKey)
+        } else if let target = stream(forKey: screen.id)?.target {
+            sender.stopScreen(deviceId: target)
+        }
+    }
+
+    /// "Give the mouse and keyboard to …"
+    func giveControl(to screen: ScreenInfo) {
+        guard let target = stream(forKey: screen.id)?.target, target != WatchPolicy.macScreenKey else { return }
+        sender.giveControl(to: target)
+    }
+
+    /// "Move the front window here": the front window of the app you work in, to this screen
+    @discardableResult
+    func moveFrontWindow(to screen: ScreenInfo) -> WindowMover.Outcome {
+        guard let stream = stream(forKey: screen.id), stream.isRunning, stream.displayID != 0 else { return .noWindow }
+        let outcome = WindowMover.moveFrontWindow(to: stream.displayID)
+        lastWindowMove = WindowMoveNote(screen: screen.name, outcome: outcome, id: (lastWindowMove?.id ?? 0) + 1)
+        return outcome
+    }
+
+    /// "Move the front window to this Mac's screen": back from a PC's screen
+    @discardableResult
+    func moveFrontWindowToMac() -> WindowMover.Outcome {
+        let outcome = WindowMover.moveFrontWindow(to: CGMainDisplayID())
+        lastWindowMove = WindowMoveNote(screen: "this Mac's screen", outcome: outcome, id: (lastWindowMove?.id ?? 0) + 1)
+        return outcome
+    }
+
+    /// What the last "Move the front window" did, for the window's line
+    @Published private(set) var lastWindowMove: WindowMoveNote?
+    struct WindowMoveNote: Equatable {
+        let screen: String
+        let outcome: WindowMover.Outcome
+        let id: Int
+    }
+
+    /// System Settings → Displays, to arrange the screens
+    func showDisplaySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// A screen by its key (main thread)
+    private func stream(forKey key: String) -> ScreenStream? { streams[key] }
+
+    /// Tests (the loopback's real mode): each screen's bitrate and its own PC's, by its PC's device ID
+    func bitrates() -> [String: (screen: Int, ownPC: Int)] {
+        var map: [String: (screen: Int, ownPC: Int)] = [:]
+        for s in streams.values { map[s.target] = (s.rates.bitrate, s.rates.ownerBitrate) }
+        return map
     }
 
     // ── Power (Phase 17) ────────────────────────────────────────────────────
@@ -706,6 +905,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     private func refreshDiagnostics() {
         let usage = processMetrics.sample()
         processUsage = usage
+        let battery = KeepAwake.onBattery()   // S5: the window's note
+        if battery != onBattery { onBattery = battery }
+        resumeAsleepScreens()   // S5: should the displays' wake have come before a capture's stop
         networkStats = sender.statsSnapshot()
         var slower = false
         for s in streams.values where s.isRunning {
@@ -752,13 +954,21 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             Log.info(.app, "System wake detected — forcing keyframes for stream recovery")
             for s in self.streams.values { s.requestKeyframe() }
         }
+        // S5: the displays woke (also after only they slept): stopped captures start again
+        let screensWakeObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Log.info(.app, "The displays are awake")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.resumeAsleepScreens() }
+        }
         let sleepObs = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil, queue: .main
         ) { _ in
             Log.info(.app, "System going to sleep")
         }
-        sleepWakeObservers = [wakeObs, sleepObs]
+        sleepWakeObservers = [wakeObs, sleepObs, screensWakeObs]
     }
 
     /// Remove sleep/wake observers

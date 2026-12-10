@@ -49,11 +49,13 @@ final class DelayRateController {
     private(set) var capacityBps = 0          // what arrived when the link was last full
     private var overuseStreak = 0             // overuse reports in a row
 
-    init(preset: QualityPreset) {
-        targetBps = preset.startBitrateBps
-        appliedBps = preset.startBitrateBps
+    /// startBps: where it starts (SCREENS.md S4: a watcher at the screen's
+    /// bitrate); nil = the preset's start bitrate
+    init(preset: QualityPreset, startBps: Int? = nil) {
         floorBps = preset.minBitrateBps / 4
         maxBps = preset.maxBitrateBps
+        targetBps = min(max(startBps ?? preset.startBitrateBps, floorBps), maxBps)
+        appliedBps = targetBps
     }
 
     func apply(_ preset: QualityPreset) -> Int? {

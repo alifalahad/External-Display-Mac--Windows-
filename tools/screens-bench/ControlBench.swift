@@ -41,7 +41,7 @@ func runWindowHost(_ args: [String]) {
     NSApp.finishLaunching()
     let primary = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens[0]
     let cocoa = NSRect(x: x, y: primary.frame.height - y - h, width: w, height: h)
-    let window = NSWindow(contentRect: cocoa, styleMask: [.titled], backing: .buffered, defer: false)
+    let window = NSWindow(contentRect: cocoa, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     window.title = title
     window.isReleasedWhenClosed = false
     window.setFrame(cocoa, display: true)

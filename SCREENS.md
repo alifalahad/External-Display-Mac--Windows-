@@ -74,9 +74,9 @@ Checked in the code after DEVICES.md D9 (commit 32e1e00).
 | 4 | The screen's identity | Every PC gets the same name ("External Display (Windows)") and serial number 0. macOS cannot tell the PCs apart, so it cannot remember where each PC's screen goes | S2 (done) |
 | 5 | Mirror or extend | One choice on the Mac (the *Display* picker), for the one PC that shows | S2 (done) |
 | 6 | Mouse and keyboard with several PCs | Only the PC that shows the display controls. Control cannot move while the other PCs keep their picture | S3 (done) |
-| 7 | Two PCs see the same screen | Not possible | S4 |
-| 8 | The Mac's window | Statistics for one stream. No list of screens | S5 |
-| 9 | PCs that only watch | The Mac may go to sleep: the app allows idle system sleep, and only forwarded input counts as activity | S5 |
+| 7 | Two PCs see the same screen | Not possible | S4 (done) |
+| 8 | The Mac's window | Statistics for one stream. No list of screens | S5 (done) |
+| 9 | PCs that only watch | The Mac may go to sleep: the app allows idle system sleep, and only forwarded input counts as activity | S5 (done) |
 | 10 | A PC with two monitors | One window, one stream | S6 |
 | 11 | *Remove* on the Mac | The virtual display stays, invisible, with any windows on it, until the app quits: `VirtualDisplayManager` keeps one reference too many (found in S1) | S2 (done) |
 
@@ -128,10 +128,10 @@ top of those:
 | S1 | Research: how many screens this Mac carries | **measured here: encoders and displays; capture, sleep and Wi-Fi to measure on your Mac and PCs** | the limits, measured | S–M | the Mac on mains power; both PCs for 20 min |
 | S2 | A screen for each PC | **done here, to test on the Mac and 2 PCs** | every PC its own screen, at its own size | L | 1 Mac, 2 PCs |
 | S3 | One PC controls, the others watch | **done here, to test on the Mac and 2 PCs** | control moves with F9; no fights over the pointer | M | 1 Mac, 2 PCs |
-| S4 | Watch another screen | to do | presentations, help, the Mac's own screen on a PC | M | 1 Mac, 2 PCs |
-| S5 | The Mac as a hub | to do | the list of screens, sending windows, staying awake | M | 1 Mac, 1–2 PCs |
-| S6 | Two monitors on one PC *(optional)* | to do | two screens for one PC | M | a PC with two monitors |
-| S7 | Reliability, security and the guide | to do | a 30-minute run with three PCs; the threat table | M | 2 PCs, an hour |
+| S4 | Watch another screen | **done here, to test on the Mac and 2 PCs** | presentations, help, the Mac's own screen on a PC | M | 1 Mac, 2 PCs |
+| S5 | The Mac as a hub | **done here, to test on the Mac and 2 PCs** | the list of screens, sending windows, staying awake | M | 1 Mac, 1–2 PCs |
+| S6 | Two monitors on one PC *(optional)* | **postponed** (2026-12-10: no PC with two monitors to test it yet) | two screens for one PC | M | a PC with two monitors |
+| S7 | Reliability, security and the guide | **done here, to test on the Mac and 2 PCs** | a 30-minute run with three PCs; the threat table | M | 2 PCs, an hour |
 
 Effort: S = one session, M = a few sessions, L = several sessions.
 
@@ -158,7 +158,9 @@ to measure on your Mac and PCs (below).** The numbers are in
 - **Never block the main thread** while a display comes or goes: macOS waits for every app's
   main thread to finish the change.
 - **Sleep:** virtual displays hold no power assertion. With PCs that only watch, the Mac should
-  sleep after about 3 minutes (this Mac's settings on mains power).
+  sleep after about 3 minutes (this Mac's settings on mains power). S5 measured the rest: while
+  this Mac's display sleeps the PCs' screens get no frames, and captures stop until started again
+  ([PERFORMANCE.md](docs/PERFORMANCE.md#this-macs-display-asleep-and-staying-awake-screensmd-s5)).
 - The loopback test with three receivers moves to S2: today's Mac app streams to one PC only.
 - The measuring tool: `tools/screens-bench.sh` (`displays`, `encode`, `soak`, `capture`).
 
@@ -350,10 +352,11 @@ myself. From the PCs, send the two `bench-*-summary.txt` files.
   typing from the PC in control landed only in the focused window; a held button and key let go;
   a PC's click focused the window on its own screen in 8 ms; a leaving PC's window back on the
   built-in display (S2's `WindowRescuer`, checked here for the first time).
-- **Not checked yet:** the app's real engine against the receivers
-  (`EXDP_REAL_CAPTURE=1 tests/integration/run-loopback.sh 20`: real virtual displays captured with
-  ScreenCaptureKit, the S2 part never seen working here). It is built and waits for Screen
-  Recording and Accessibility for "Loopback Mac".
+- **The app's real engine against the receivers** (`EXDP_REAL_CAPTURE=1
+  tests/integration/run-loopback.sh 20`, run in S5 on 2026-12-10: real virtual displays captured
+  with ScreenCaptureKit): in `s2-screens` and `s3-control` every check of behaviour passed (sizes,
+  control moves); the gap checks did not on battery (up to 450 ms), and F9 moved control in 61 ms
+  against 50. To be measured on mains power in S7.
 
 **Why.** Row 6. The Mac has one pointer and one keyboard focus, and the licence allows one
 controlling device at a time. Without rules, two people fight over the pointer.
@@ -388,6 +391,50 @@ frames show a gap over 100 ms during a handover.
 
 **Prompt:** `Start S4`
 
+**Status: done here, to test on the Mac and two PCs** (the checklist in
+[docs/TESTING.md](docs/TESTING.md#watching-another-screen-screensmd-s4)). What was built:
+- **The right to watch:** *May watch other screens* per PC in Paired PCs, off by default. Such a
+  PC gets SCREEN_LIST (HELLO feature bit 7): the other PCs' screens whose apps can tell their users
+  (a PC before S4 is never listed), and the Mac's own. **F6** on it shows "Screens on …" over the
+  picture: its own, the others (size, who has control, how many watch), the Mac's own, "Other
+  Macs…"; F6 again, the list of Macs as before. Keys and clicks go to the list meanwhile, never
+  to the Mac. Without the right (or on an older Mac, or one PC at a time) F6 is as before; a
+  WATCH_REQUEST anyway is refused and recorded.
+- **One encoder per screen, sent to every watcher** (`StreamSender`): the watcher's own channel
+  gets START_STREAM with the other screen's size, then that screen's frames from its next
+  keyframe, numbered and encrypted for it alone. Its keyframe requests, rate reports and (with
+  control) its input count for the screen it shows. Its own screen stays on the Mac meanwhile.
+  The Mac's own screen is captured only while someone watches it.
+- **The owner is told:** SCREEN_WATCHERS → "‘B’ is watching this screen" (and F2); the Mac's window
+  lists the watchers of every screen, its own too; both security records keep starts, ends and
+  refusals.
+- **The slowest watcher, within limits** (`ViewerRates`, `WatchPolicy`): the bitrate follows the
+  slowest PC that shows a screen, never below half of its own PC's; a watcher below that for 5 s
+  is told it is too slow and shows its own screen again. Keyframes at most one per 300 ms while
+  several PCs show a screen (`KeyframePacer`: a request in between waits, never dropped).
+- **Control while watching:** the PC in control works on the screen it shows; when that changes,
+  what it held is let go and the pointer and focus follow (as S3's handover).
+- **Tests:** Mac 149 (`WatchTests`, 8); Windows AppLogic 351, Network 153, Identity 69; the loopback
+  `s4-watch` (four PCs: refused and recorded without the right; three watchers of A's screen, their
+  picture 12–32 ms after asking; for 8 s B and C got every one of A's frames (480–481), gaps at most
+  34 ms, while D lost a fifth of its packets; A's screen at exactly half of A's bitrate meanwhile, D
+  sent back as too slow after 10 s, then A's bitrate again at once; B's input on A's screen while it
+  watched, then on its own; the Mac's own screen made for C and stopped after; A leaving ends C's
+  watching; A's own frames never more than 51 ms apart). The whole loopback suite: 37 of 38 at first,
+  the one failure a rounding slip in the new check itself (12,261 × 2 < 24,523 kbps, both cut to whole
+  kbps; the values were exactly half), fixed; then `s4-watch` and `s3-control` again on the final
+  code. The 32-bit receiver: `pair`, `paired`, `s2-screens`, `s3-control`, `s4-watch`, 5 of 5. Older
+  apps: the S3 Mac (52c45b3) with this PC, and the S3 PC with this Mac (`pair`, `paired`,
+  `s2-screens`, `s3-control`): all pass. The harness in real-capture mode (the app's whole engine)
+  builds.
+- **The app's real engine** (`EXDP_REAL_CAPTURE=1`, run in S5): in `s4-watch` every watcher got
+  every frame (453 in 8 s each), the lossy one was sent back after 13 s, this Mac's own screen was
+  made for C; the first picture of a watched screen came 172–350 ms after asking (12–32 ms with
+  synthetic frames), and the gap checks did not pass on battery (up to 190 ms). Not checked yet:
+  two real PCs.
+- **Limits:** a PC waiting for room on a full Mac cannot watch yet (it has no video channel); its
+  own screen keeps streaming to nobody while it watches (an instant switch back).
+
 **Why.** Row 7: a class, a meeting, or helping someone. The licence allows any number of
 devices to watch.
 
@@ -416,6 +463,52 @@ the refusal appears in *Security Events*.
 
 **Prompt:** `Start S5`
 
+**Status: done here, to test on the Mac and two PCs** (the checklist in
+[docs/TESTING.md](docs/TESTING.md#the-mac-as-a-hub-screensmd-s5)). What was built:
+- **The list of screens** in the Mac's window: per screen its size and frame rate, what the
+  encoder sends, its PC's delay, round trip and loss (QUALITY_REPORT, kept per PC), who has the
+  mouse and keyboard, who watches; above them "2 of 4 screens · encoder up to 47 % · this Mac and
+  its screen stay awake for its PCs". Each screen's ⋯ menu: *Move the front window here*, *Give the
+  mouse and keyboard to ‘…’*, *Show in Displays Settings*, *Stop this screen…* (asked first).
+- **Stop this screen:** the screen goes (its windows to the Mac's screen), the PC is told (ACCESS 3,
+  HELLO feature bit 8; ACCESS 2 to an older PC) and disconnected, and connects again only when its
+  user presses Enter; a PC before D6 is turned away for 2 minutes. In the security record.
+- **Send a window** (`WindowMover`, Accessibility): *Move the front window to ‘PC B’* in the menu
+  bar's External Display menu (the app you work in stays in front) and in the app's Screens menu:
+  to the middle of that screen's usable area, made smaller first if it does not fit; with this app
+  in front, the window of the app in front before.
+- **Stay awake** (`KeepAwake`, a switch, on by default): an IOKit assertion against idle system
+  sleep while a PC is connected or its screen is kept, and one against idle display sleep while a
+  PC shows a screen — measured: while this Mac's display sleeps the PCs' screens get no frames. On
+  battery the window says it drains it. Should the displays sleep anyway (the lock key, a hot
+  corner, the lid), each screen keeps its display and windows and its capture starts again when
+  they wake; before, the screen was made again, which failed while the displays slept and was given
+  up after five tries (found by this measurement).
+- **The lid** ([docs/INSTALL.md](docs/INSTALL.md)): a closed MacBook sleeps, PCs or not, unless a
+  real external display, power and a keyboard are connected.
+- **Found on the way, with the app's own engine:** removing one PC's virtual display can make macOS
+  stop another screen's capture; it now starts again after 0.25 s on the same display.
+- **Tests:** Mac 156 (`HubTests`, 7: the assertions taken and let go by name, where a sent window
+  goes, the list drawn at the window's minimum width, the encoder's load, the bytes); Windows
+  AppLogic 356, Network 154, Identity 70. `tools/screens-bench.sh windows` on this Mac's real
+  displays: a window to the middle of a PC's screen, a too-large one made smaller, the previous
+  app's window while this one is in front, back to this Mac's screen — 6 of 6.
+  `tools/screens-bench.sh sleep`: no frames while this Mac's display sleeps, none after the wake
+  until the capture is started again (then 57 FPS). The loopback `s5-hub` (stay awake by name,
+  every PC's numbers, Give …, Stop this screen for an S5 PC and an older one, Enter brings them
+  back, the assertion let go; others' gaps 39–45 ms) and `s5-awake` for 30 minutes on battery
+  without caffeinate (the assertion held at all 361 checks, never asleep, about 3,600 frames a
+  minute to each PC). The app's own engine (`EXDP_REAL_CAPTURE=1`): `s5-display-sleep` passed (both
+  pictures back 1.1 s after the displays woke, the same screens); in `s2-screens`, `s3-control`,
+  `s4-watch` and `s5-hub` every check of behaviour passed but the 100 ms gap checks did not (up to
+  450 ms with real capture, on battery) — to look at on mains power in S7. The whole loopback suite
+  (synthetic frames, 38 runs with `s4-watch` and `s5-hub`): 38 of 38. The 32-bit receiver (`pair`,
+  `paired`, S2–S5): 6 of 6 (`s5-hub` once more after the known Wine flake, in which one receiver gets
+  no video until it reconnects; 25–28 ms gaps on mains power). Older apps: the S3 Mac (52c45b3) with
+  this PC and the S3 PC with this Mac (`pair`, `paired`, `s2-screens`, `s3-control`): 4 of 4 each.
+- **Limits:** a PC waiting for room cannot watch yet (S4); while a PC shows a screen this Mac's
+  display stays on and so does not lock by itself (lock it by hand); a closed lid still sleeps the Mac.
+
 **Why.** Rows 8 and 9. With several screens, the Mac's window must show them all, and the Mac
 must stay awake for PCs that only watch.
 
@@ -439,6 +532,9 @@ matches what the PCs show. A window sent to a PC appears on that PC's screen.
 
 **Prompt:** `Start S6`
 
+**Status: postponed** (2026-12-10). It needs a PC with two monitors to test (a laptop with an
+external monitor counts); S7 went first.
+
 **Why.** Row 10 (from R19). A PC with two monitors should be two screens.
 
 **Build.** The PC opens one window per monitor it is told to use, each with its own stream. On
@@ -453,6 +549,39 @@ the other works without a jump.
 ## S7 — Reliability, security and the guide
 
 **Prompt:** `Start S7`
+
+**Status: done here, to test on the Mac and two PCs** (the end-to-end checklist in
+[docs/TESTING.md](docs/TESTING.md#several-pcs-at-once-end-to-end-screensmd-s7)). What was done:
+- **The long run** (`s7-soak`): three PCs that may all watch go round and round — F9, input,
+  watching another PC's screen and the Mac's own, a drop and its return, *Give the mouse and
+  keyboard*, *Stop this screen* and Enter, leaving and coming back — after one PC connects twice at
+  once (it must hold one screen). Each event belongs to one PC, whose own frames may pause; a pause
+  in another PC's frames counts when the Mac sent those frames 100 ms apart or more, or when that PC
+  alone paused; every test PC pausing at once while the Mac sent on time is the test's own process
+  (all test PCs share one Wine process). Memory, the Mac's and the receivers', must not grow.
+- **Found and fixed:** each connection wrote "last connected" to the pairings file on the network
+  queue, which sends every PC's video; a PC connecting again and again held the others' up 40–70 ms.
+  It is written on a queue of its own now.
+- **Results, 30 minutes each, on mains power:** 173 rounds and 866 events per run; one PC connected
+  twice at once held one screen; memory flat (the Mac 20 → 20–21 MB, the receivers 21–22 → 13 MB).
+  On a quiet Mac the Mac never sent any PC's frames 100 ms or more apart; one pause of 111–133 ms
+  hit all three test PCs at once, with the frames sent on time (the test process). With the Mac in
+  use and 2.2 GB swapped, one pause of the whole machine: frames encoded 140–170 ms late for two
+  screens at once, 440 ms at the test PCs.
+- **The other tests:** the whole loopback suite with the long run for 3 minutes, 39 of 39 (the long
+  run: 17 rounds, 86 events, no pause of another PC's making, memory flat); the 32-bit receiver
+  (`pair`, `paired`, S2–S5), 6 of 6 — its long run crashed inside Wine's 32-bit layer at a
+  reconnect (an address in no module, as `d9-attacks` does there), so it is left out of the 32-bit
+  default list; older apps (the S3 Mac and the S3 PC with these, `pair`, `paired`, `s2-screens`,
+  `s3-control`), 4 of 4 each; the Mac 156 tests.
+- **The threat table** ([docs/SECURITY.md](docs/SECURITY.md)): the five threats of this file mapped
+  to rows 9, 17–20 with their tests; "someone at the unattended Mac" is a stated limit.
+- **The guides:** INSTALL (several PCs in short), TROUBLESHOOTING (the Mac is full — corrected —
+  and "my PC's screen is missing"), PROTOCOL (which HELLO bit came with which step), ARCHITECTURE
+  (reliability), the README.
+- **Not done here:** two real PCs for an hour (the checklist), S6 (postponed), and the app's real
+  engine on mains power (S5's run on battery passed every check of behaviour but not the 100 ms
+  gap checks).
 
 **Build.**
 - **A long run:** the loopback modes of S2–S6 together, with three receivers for 30 minutes,

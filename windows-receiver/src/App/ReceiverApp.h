@@ -9,7 +9,9 @@
 //   the list of Macs ─(chosen, or an IP on the command line)→ session:
 //     Connecting → Pairing / Securing → WaitingForPicture → Streaming
 //   F6, a rejection on the Mac or a cancelled pairing end the session and
-//   bring the list back (DEVICES.md D1)
+//   bring the list back (DEVICES.md D1). On a Mac that lets this PC watch
+//   other screens, F6 first lists that Mac's screens over the picture
+//   (SCREENS.md S4); F6 again ends the session.
 //
 // Without a picture the window shows a status card instead of a console.
 // =============================================================================
@@ -94,6 +96,16 @@ private:
     std::string watchingNotice() const;
     /// F2's line: who has the Mac's mouse and keyboard
     std::string controlOverlayText() const;
+    // ── Watching another screen (SCREENS.md S4) ──
+    /// F6 in a session with a Mac that lets this PC watch: the list of its
+    /// screens (false: F6 means the list of Macs, as before)
+    bool openScreenList();
+    void closeScreenList();
+    void handleScreenListInput(const Window::ListInput& input);
+    void buildScreenRows();
+    void chooseScreenRow(int row);
+    /// What the Mac said about the screen this PC shows, and who watches its own
+    void updateWatch(int64_t nowUs);
     void showNotice(const std::string& text, int64_t nowUs);
     // ── When the PC cannot find the Mac (DEVICES.md D7) ──
     /// Paired Macs with remembered addresses, as list entries
@@ -261,6 +273,15 @@ private:
     uint32_t controlSerial_ = 0;
     int64_t controlSinceUs_ = 0;   // when it last changed: F9 counts from 0.75 s later
     bool askedForControl_ = false; // F9 sent: this PC's input switches on when control comes
+    // S4: F6's list of screens; what this PC shows; who watches its own
+    bool choosingScreen_ = false;  // the list is up: keys and clicks are for it, not the Mac
+    int screenHighlight_ = 0;
+    std::vector<ScreenRow> screenRows_;
+    std::vector<uint32_t> screenRowIds_;   // the Mac's numbers, per row (this PC's own: 0)
+    uint32_t watchSerial_ = 0;
+    StreamReceiver::Watch lastWatch_ = StreamReceiver::Watch::Own;   // what it showed: own or watching
+    uint32_t watchersSerial_ = 0;
+    int watchersCount_ = 0;
     std::atomic<bool> clipboardAllowed_{true};
     std::wstring notice_;                       // over the picture, top left, a few seconds
     int64_t noticeUntilUs_ = 0;

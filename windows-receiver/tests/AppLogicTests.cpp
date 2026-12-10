@@ -957,6 +957,95 @@ static void TestKeyframeGate() {
     CHECK(g.admit(3, true, true, t + 480'000));        // new numbering after reset: no gap check
 }
 
+/// SCREENS.md S4: F6's list of screens, the notices, F2's line
+static void TestWatchTexts() {
+    std::printf("Watching another screen (SCREENS.md S4): F6's list, notices, F2\n");
+    StatusInputs in;
+    in.phase = AppPhase::ChoosingScreen;
+    in.macName = "Studio";
+    ScreenRow own;
+    own.kind = ScreenRow::Kind::Own;
+    own.shown = true;
+    own.watchers = 1;
+    ScreenRow a;
+    a.kind = ScreenRow::Kind::Pc;
+    a.name = "PC A";
+    a.width = 1280;
+    a.height = 720;
+    a.controls = true;
+    a.watchers = 2;
+    ScreenRow mac;
+    mac.kind = ScreenRow::Kind::Mac;
+    mac.name = "Studio";
+    mac.width = 1440;
+    mac.height = 900;
+    ScreenRow others;
+    others.kind = ScreenRow::Kind::OtherMacs;
+    in.screenRows = { own, a, mac, others };
+    in.screenHighlighted = 1;
+    StatusStrings s = BuildStatus(in);
+    CHECK(s.title == "Screens on Studio");
+    CHECK(Contains(s.body, "Your own screen stays on Studio meanwhile"));
+    CHECK(!Contains(s.body, "mouse and keyboard"));
+    CHECK(Contains(s.footer, "F6 other Macs") && Contains(s.footer, "Enter show"));
+    CHECK(s.rows.size() == 4);
+    if (s.rows.size() == 4) {
+        CHECK(s.rows[0].key == "1" && s.rows[0].label == "This PC's own screen");
+        CHECK(s.rows[0].detail == "yours on Studio  ·  watched by 1 PC  ·  shown now");
+        CHECK(s.rows[1].label == "‘PC A’" && s.rows[1].highlighted && !s.rows[0].highlighted);
+        CHECK(s.rows[1].detail == "1280 × 720  ·  has the mouse and keyboard  ·  watched by 2 PCs");
+        CHECK(s.rows[2].label == "Studio (the Mac's own screen)" && s.rows[2].detail == "1440 × 900");
+        CHECK(s.rows[3].key == "4" && s.rows[3].label == "Other Macs…" &&
+              s.rows[3].detail == "ends the session with Studio");
+    }
+    in.controlsMac = true;
+    CHECK(Contains(BuildStatus(in).body, "they work on the screen it shows"));
+
+    using K = WatchNoticeKind;
+    CHECK(WatchStateNotice(K::Watching, "PC A", false, "Studio", false) ==
+          "Showing ‘PC A’'s screen. F6 = another screen or this PC's own.");
+    CHECK(WatchStateNotice(K::Watching, "PC A", false, "Studio", true) ==
+          "Showing ‘PC A’'s screen. F6 = another screen or this PC's own. This PC's mouse and keyboard work on it.");
+    CHECK(WatchStateNotice(K::Watching, "Studio", true, "Studio", false) ==
+          "Showing Studio's own screen. F6 = another screen or this PC's own.");
+    CHECK(WatchStateNotice(K::Own, "PC A", false, "Studio", false) == "This PC's own screen again.");
+    CHECK(WatchStateNotice(K::Refused, "", false, "Studio", false) == "Studio's user does not let this PC watch other screens.");
+    CHECK(WatchStateNotice(K::Refused, "", false, "", false) == "The Mac's user does not let this PC watch other screens.");
+    CHECK(WatchStateNotice(K::RefusedNow, "PC A", false, "Studio", false) ==
+          "Studio's user switched off watching for this PC: its own screen again.");
+    CHECK(WatchStateNotice(K::Gone, "PC A", false, "Studio", false) == "‘PC A’'s screen is gone: this PC's own screen again.");
+    CHECK(WatchStateNotice(K::TooSlow, "PC A", false, "Studio", false) ==
+          "This PC's connection is too slow for ‘PC A’'s screen: its own screen again.");
+    CHECK(WatchStateNotice(K::Unavailable, "", false, "Studio", false) == "That screen is not on Studio now.");
+
+    CHECK(WatchersNotice(0, {}) == "Nobody watches this screen now.");
+    CHECK(WatchersNotice(1, { "PC B" }) == "‘PC B’ is watching this screen.");
+    CHECK(WatchersNotice(2, { "PC B", "PC C" }) == "‘PC B’ and ‘PC C’ are watching this screen.");
+    CHECK(WatchersNotice(3, { "PC B", "PC C", "PC D" }) == "‘PC B’, ‘PC C’ and ‘PC D’ are watching this screen.");
+    CHECK(WatchersNotice(6, { "B", "C", "D", "E" }) == "‘B’, ‘C’, ‘D’, ‘E’ and 2 more are watching this screen.");
+
+    CHECK(WatchOverlayText(false, "", false, 0, {}) == "Showing: this PC's own screen");
+    CHECK(WatchOverlayText(true, "PC A", false, 2, { "PC B", "PC C" }) ==
+          "Showing: ‘PC A’'s screen\nWatched by: ‘PC B’, ‘PC C’");
+    CHECK(WatchOverlayText(true, "Studio", true, 5, { "B", "C", "D", "E" }) ==
+          "Showing: the Mac's own screen\nWatched by: ‘B’, ‘C’, ‘D’, ‘E’ and 1 more");
+
+    // S5: the Mac's user stopped this PC's screen
+    StatusInputs stopped;
+    stopped.phase = AppPhase::AccessRefused;
+    stopped.macName = "Studio";
+    stopped.stoppedByMac = true;
+    s = BuildStatus(stopped);
+    CHECK(s.title == "Studio stopped this PC's screen");
+    CHECK(Contains(s.body, "Its windows are on Studio's own screen now.") && Contains(s.body, "Press Enter to connect again"));
+    CHECK(Contains(s.footer, "Enter connect again"));
+    stopped.stoppedByMac = false;
+    CHECK(BuildStatus(stopped).title == "Studio did not allow this PC");   // D6 as before
+    stopped.macName.clear();
+    stopped.stoppedByMac = true;
+    CHECK(BuildStatus(stopped).title == "The Mac stopped this PC's screen");
+}
+
 int main() {
     TestVideoViewport();
     TestOptions();
@@ -971,6 +1060,7 @@ int main() {
     TestSameNamesAndKeptTexts();
     TestOwnScreenTexts();
     TestControlTexts();
+    TestWatchTexts();
     TestTypedAddresses();
     TestSearchHelp();
     TestWiden();

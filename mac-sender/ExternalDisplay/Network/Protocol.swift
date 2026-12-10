@@ -65,6 +65,10 @@ enum MessageType: UInt8 {
     case forgotten      = 0x97   // Mac → Win: the Mac removed this PC (D6)
     case controlRequest = 0x98   // Win → Mac: its user pressed F9: the mouse and keyboard, please (SCREENS.md S3)
     case controlState   = 0x99   // Mac → Win: who has the mouse and keyboard; what became of F9 (S3)
+    case screenList     = 0x9A   // Mac → Win: the screens this PC may watch (SCREENS.md S4)
+    case watchRequest   = 0x9B   // Win → Mac: show that screen here (0: this PC's own) (S4)
+    case watchState     = 0x9C   // Mac → Win: the screen this PC shows; what became of its request (S4)
+    case screenWatchers = 0x9D   // Mac → Win: the PCs that watch this PC's screen (S4)
     case disconnect     = 0xFF   // Both: clean shutdown
 
     // Data (UDP)
@@ -301,6 +305,13 @@ enum HandshakeExtension {
     /// HELLO: this PC asks for the Mac's mouse and keyboard with F9
     /// (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3)
     static let featureControl: UInt32 = 1 << 6
+    /// HELLO: this PC may watch other screens (SCREEN_LIST, WATCH_REQUEST,
+    /// WATCH_STATE) and shows who watches its own (SCREEN_WATCHERS; SCREENS.md S4).
+    /// Only a PC that says so has its screen listed for others: its user is told.
+    static let featureWatch: UInt32 = 1 << 7
+    /// HELLO: this PC reads ACCESS 3, "the Mac's user stopped this PC's
+    /// screen", and connects again only when its user asks (SCREENS.md S5)
+    static let featureHub: UInt32 = 1 << 8
 
     static let macIdSize = 16
     static let maxNameBytes = 63
@@ -759,6 +770,8 @@ struct AccessPayload: Equatable {
     enum State: UInt8 {
         case waiting = 1   // the Mac's user is asked whether this PC may connect
         case refused = 2   // they said no (or did not answer): the Mac closes the connection
+        case stopped = 3   // SCREENS.md S5, to a PC with HELLO feature bit 8: the Mac's user
+                           // stopped its screen; the Mac closes the connection, Enter connects again
     }
     var state: State
 
@@ -833,6 +846,173 @@ struct ControlStatePayload: Equatable {
         let base = data.startIndex
         return ControlStatePayload(state: state,
                                    otherName: data.subdata(in: base + 4..<base + 68).nullTerminatedUTF8String())
+    }
+}
+
+/// SCREEN_LIST payload (Mac → Windows, after authentication; SCREENS.md S4):
+/// the screens a PC may watch, to a PC with HELLO feature bit 7 that shows a
+/// screen, whenever the list changes. 4 bytes, then 76 per screen:
+///
+///   count(1) | flags(1: bit 0 = this PC may watch other screens) | reserved(2)
+///   per screen: id(4) | kind(1) | state(1) | watchers(1) | reserved(1) |
+///               width(2) | height(2) | name(64)
+///
+/// Not allowed: no screens. Ids are this Mac's numbers for its screens in
+/// this run (1: its own screen); WATCH_REQUEST names one. A newer kind or
+/// more bytes per screen are not known here: the list ends there.
+struct ScreenListPayload: Equatable {
+    static let headerSize = 4
+    static let entrySize = 76
+    static let maxEntries = 16
+    static let flagMayWatch: UInt8 = 1 << 0
+
+    struct Screen: Equatable {
+        enum Kind: UInt8 {
+            case pc  = 1   // the screen of the PC named
+            case mac = 2   // this Mac's own screen (name: the Mac's)
+        }
+        static let controls: UInt8 = 1 << 0   // its PC has the mouse and keyboard
+        static let watching: UInt8 = 1 << 1   // the PC this list goes to watches it now
+
+        var id: UInt32
+        var kind: Kind
+        var state: UInt8 = 0
+        var watchers: UInt8 = 0        // how many PCs watch it
+        var width: UInt16
+        var height: UInt16
+        var name: String
+    }
+
+    var mayWatch = false
+    var screens: [Screen] = []
+
+    func serialize() -> Data {
+        let listed = mayWatch ? Array(screens.prefix(Self.maxEntries)) : []
+        var data = Data([UInt8(listed.count), mayWatch ? Self.flagMayWatch : 0, 0, 0])
+        for screen in listed {
+            data.appendLE(screen.id)
+            data.append(contentsOf: [screen.kind.rawValue, screen.state, screen.watchers, 0])
+            data.appendLE(screen.width)
+            data.appendLE(screen.height)
+            data.append(HelloPayload.fixedField(screen.name, size: 64))
+        }
+        return data
+    }
+
+    static func deserialize(from data: Data) -> ScreenListPayload? {
+        guard data.count >= headerSize else { return nil }
+        let base = data.startIndex
+        let count = Int(data[base])
+        var list = ScreenListPayload(mayWatch: data[base + 1] & flagMayWatch != 0)
+        for i in 0..<min(count, maxEntries) {
+            let start = base + headerSize + i * entrySize
+            guard start + entrySize <= data.endIndex, let kind = Screen.Kind(rawValue: data[start + 4]) else { break }
+            var offset = start
+            let id: UInt32 = data.readLE(at: &offset)
+            offset = start + 8
+            let width: UInt16 = data.readLE(at: &offset)
+            let height: UInt16 = data.readLE(at: &offset)
+            list.screens.append(Screen(id: id, kind: kind, state: data[start + 5], watchers: data[start + 6],
+                                       width: width, height: height,
+                                       name: data.subdata(in: start + 12..<start + 76).nullTerminatedUTF8String()))
+        }
+        return list
+    }
+}
+
+/// WATCH_REQUEST payload (Windows → Mac, 8 bytes; SCREENS.md S4): show the
+/// screen with this id here (SCREEN_LIST), 0 = this PC's own screen again
+struct WatchRequestPayload: Equatable {
+    static let size = 8
+    var screenId: UInt32 = 0
+
+    func serialize() -> Data {
+        var data = Data()
+        data.appendLE(screenId)
+        data.appendLE(UInt32(0))
+        return data
+    }
+
+    static func deserialize(from data: Data) -> WatchRequestPayload? {
+        guard data.count >= size else { return nil }
+        var offset = data.startIndex
+        return WatchRequestPayload(screenId: data.readLE(at: &offset))
+    }
+}
+
+/// WATCH_STATE payload (Mac → Windows, 72 bytes; SCREENS.md S4): the screen
+/// this PC shows now, as the answer to each WATCH_REQUEST and whenever the
+/// Mac changes it. Its video follows with START_STREAM (the other screen's
+/// size) and a keyframe.
+///
+///   state(1) | kind(1) | reserved(2) | id(4) | name(64)
+struct WatchStatePayload: Equatable {
+    static let size = 72
+
+    enum State: UInt8 {
+        case own         = 1   // this PC shows its own screen
+        case watching    = 2   // it shows the screen named (kind, id)
+        case refused     = 3   // it may not watch other screens (the Mac's setting). With an id: it
+                               // watched that screen and shows its own again (switched off on the Mac)
+        case gone        = 4   // the screen it watched (id, name) went (its PC left): its own again
+        case tooSlow     = 5   // its connection is far slower than the others' for that screen: its own again
+        case unavailable = 6   // the answer: no such screen now, or one PC at a time; what it shows stays
+    }
+
+    var state: State = .own
+    var kind: ScreenListPayload.Screen.Kind = .pc
+    var screenId: UInt32 = 0
+    var name = ""
+
+    func serialize() -> Data {
+        var data = Data([state.rawValue, kind.rawValue, 0, 0])
+        data.appendLE(screenId)
+        data.append(HelloPayload.fixedField(name, size: 64))
+        return data
+    }
+
+    static func deserialize(from data: Data) -> WatchStatePayload? {
+        guard data.count >= size, let state = State(rawValue: data[data.startIndex]) else { return nil }
+        let base = data.startIndex
+        var offset = base + 4
+        return WatchStatePayload(state: state, kind: ScreenListPayload.Screen.Kind(rawValue: data[base + 1]) ?? .pc,
+                                 screenId: data.readLE(at: &offset),
+                                 name: data.subdata(in: base + 8..<base + 72).nullTerminatedUTF8String())
+    }
+}
+
+/// SCREEN_WATCHERS payload (Mac → Windows; SCREENS.md S4): who watches this
+/// PC's screen, whenever that changes. 4 bytes, then the first four names:
+///
+///   count(1: how many watch, 0 = nobody) | reserved(3) | names(64 each, at most 4)
+struct ScreenWatchersPayload: Equatable {
+    static let maxNames = 4
+    var count = 0
+    var names: [String] = []
+
+    init(names: [String]) {
+        count = min(names.count, 255)
+        self.names = Array(names.prefix(Self.maxNames))
+    }
+
+    func serialize() -> Data {
+        var data = Data([UInt8(count), 0, 0, 0])
+        for name in names { data.append(HelloPayload.fixedField(name, size: 64)) }
+        return data
+    }
+
+    static func deserialize(from data: Data) -> ScreenWatchersPayload? {
+        guard data.count >= 4 else { return nil }
+        let base = data.startIndex
+        var names: [String] = []
+        for i in 0..<min(Int(data[base]), maxNames) {
+            let start = base + 4 + i * 64
+            guard start + 64 <= data.endIndex else { break }
+            names.append(data.subdata(in: start..<start + 64).nullTerminatedUTF8String())
+        }
+        var payload = ScreenWatchersPayload(names: names)
+        payload.count = Int(data[base])
+        return payload
     }
 }
 

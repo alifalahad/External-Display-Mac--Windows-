@@ -33,20 +33,20 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 | Folder | Responsibility |
 |---|---|
 | `Capture/` | `ScreenCaptureEngine`: sharing on and off, a `ScreenStream` for each PC that gets a screen (SCREENS.md S2), the frame rates the shared encoder allows, preview, quality presets, diagnostics tick. `ScreenStream`: one screen's display, capture, encoder, bitrate governor, keyframes, pointer monitor and input mapping, and its recovery |
-| `Display/` | `VirtualDisplayManager`: creates and removes one virtual monitor (since S2 one per PC, each with its identity); `ScreenPlan` (S2): a PC's screen size, its identity, and the frame rate when screens share the encoder; `WindowRescuer` (S2): the windows of a screen that goes, moved to the Mac's main screen |
-| `Encoder/` | `VideoEncoder` (VideoToolbox), `H264Converter`, `FrameRate` and `EncoderLoad` (60 or 120 FPS, and whether the encoder keeps up), `DelayRateController` and `BitrateGovernor` (bitrate from the PC's delay reports), `AdaptiveQuality` (loss/RTT tiers), `QualityPreset`, `EncoderConfig` |
-| `Network/` | `Protocol` (wire format, handshake extensions, names; `MessageRules`: what may cross before the proof, D9), `LocalAddresses` (what a PC can type: D7), `ListeningPort` (the TCP port: the next free one when another program holds the usual one, and which program: D8), `StreamSender` (listener and Bonjour TXT record; one handshake, session and heartbeat per connection; the PC that shows the display, moving it, and keeping it for a PC that lost its connection: D8; "not this Mac" to a PC looking for another; S2: the PCs that show a screen, each with its own video channel, the ones that wait; S3: the PC that controls the Mac, F9 and the Mac's answer, its notice and Give back; encryption, video packets), `ControlPolicy` (S3: what F9 does, when control is free, who has it when the screens change), `ConnectionPolicy` (who may take the Mac's time, and what a proven PC gets: D4, D8; at most 1,024 addresses remembered: D9), `FrameParity` (parity packets, pacing) |
+| `Display/` | `VirtualDisplayManager`: creates and removes one virtual monitor (since S2 one per PC, each with its identity); `ScreenPlan` (S2): a PC's screen size, its identity, and the frame rate when screens share the encoder; `WindowRescuer` (S2): the windows of a screen that goes, moved to the Mac's main screen; `WindowMover` (S5: the front window to a PC's screen) |
+| `Encoder/` | `VideoEncoder` (VideoToolbox), `H264Converter`, `FrameRate` and `EncoderLoad` (60 or 120 FPS, and whether the encoder keeps up), `DelayRateController` and `BitrateGovernor` (bitrate from the PC's delay reports), `ViewerRates` and `KeyframePacer` (S4: one screen shown on several PCs: the slowest within limits, merged keyframes), `AdaptiveQuality` (loss/RTT tiers), `QualityPreset`, `EncoderConfig` |
+| `Network/` | `Protocol` (wire format, handshake extensions, names; `MessageRules`: what may cross before the proof, D9), `LocalAddresses` (what a PC can type: D7), `ListeningPort` (the TCP port: the next free one when another program holds the usual one, and which program: D8), `StreamSender` (listener and Bonjour TXT record; one handshake, session and heartbeat per connection; the PC that shows the display, moving it, and keeping it for a PC that lost its connection: D8; "not this Mac" to a PC looking for another; S2: the PCs that show a screen, each with its own video channel, the ones that wait; S3: the PC that controls the Mac, F9 and the Mac's answer, its notice and Give back; S4: the screens each PC may watch, what each one shows, its owner told; encryption, video packets, every screen's frames to every PC that shows it), `ControlPolicy` (S3: what F9 does, when control is free, who has it when the screens change), `WatchPolicy` (S4: which screens a PC may watch, a watch request's answer, the slowest watcher within limits), `ConnectionPolicy` (who may take the Mac's time, and what a proven PC gets: D4, D8; at most 1,024 addresses remembered: D9), `FrameParity` (parity packets, pacing) |
 | `Security/` | `SecureChannel` (key agreement, AES-GCM), `PairingManager` (pairings, approval, what each PC may do: `DevicePermissions`, D6), `PairingWindow` (when an unknown PC may pair, and the queue of new PCs: D5), `MacIdentity` (this Mac's ID and chosen name) |
-| `Input/`, `Clipboard/` | Injecting Windows input with CGEvent (`InputInjector`; since S3 it lets go of the keys and buttons a PC still holds when control moves); `ControlHandover` (S3): the pointer to the middle of the screen of the PC that gets control, the keyboard focus to the front window there (Accessibility); `PointerMonitor`; pasteboard sync |
+| `Input/`, `Clipboard/` | Injecting Windows input with CGEvent (`InputInjector`, one per screen: since S3 it lets go of the keys and buttons a PC still holds when control moves; since S4 the PC in control reaches the screen it shows); `ControlHandover` (S3): the pointer to the middle of the screen of the PC that gets control, the keyboard focus to the front window there (Accessibility); `PointerMonitor`; pasteboard sync |
 | `Performance/` | Clock, rolling statistics, process CPU and memory |
-| `App/`, `UI/` | Logging (`RotatingFile`: 5 MB, then `.1`, also while running: D9), `SecurityLog` (the short record of security events: D9), `AppInstance` (a second copy's folder, port and log), `SingleInstance` (one copy per data folder: a second start shows the first one's window, D8), `ConnectionNotifier` (a PC connected: D6); SwiftUI views (`PairedPCsView`: every PC and its permissions, D6) |
+| `App/`, `UI/` | Logging (`RotatingFile`: 5 MB, then `.1`, also while running: D9), `SecurityLog` (the short record of security events: D9), `AppInstance` (a second copy's folder, port and log), `SingleInstance` (one copy per data folder: a second start shows the first one's window, D8), `ConnectionNotifier` (a PC connected: D6), `KeepAwake` (S5: the power assertions while PCs are connected and show screens); SwiftUI views (`PairedPCsView`: every PC and its permissions, D6; `ScreensMenu`: the menu bar's and the Screens menu's "Move the front window to …", S5) |
 
 **Windows** (`windows-receiver/src/`)
 
 | Folder | Responsibility |
 |---|---|
-| `App/` | `ReceiverApp` (main loop, phases; a remembered Mac that does not answer: the next paired one, D8), `MacFinder` and `MacChooser` (the list of Macs; those that answer on this network first: D8), `MacAddress` (typed addresses, the PC's networks first, remembered addresses: D7), `NetworkInfo` (adapters, network profile, firewall rule: D7), `SingleInstance` (one receiver per Windows session: D8), `Options`, `Settings` (`receiver-settings.txt`), `StatusText`, `Window`, `Log` (5 MB, then `.1`, also while running: D9), `SecurityLog` (`security.log`, the short record of security events: D9), `CrashHandler` |
-| `Network/` | `Protocol.h` (with `AllowedBeforeProof` / `PlaintextAllowed`: D9), `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync, where the display is while this PC waits and taking it: D4; the Mac it looks for, addresses where another Mac answers skipped, DISCONNECT when its user ends the session: D8), `UdpPort` (the video port, exclusive, the next free one when another program holds it: D8), `HandshakeExtension` (who the Mac is: records after HELLO and KEY_EXCHANGE, names, IDs), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
+| `App/` | `ReceiverApp` (main loop, phases; a remembered Mac that does not answer: the next paired one, D8; F9 asks for the Mac's mouse and keyboard, S3; F6's list of the Mac's screens and the notices about watching, S4), `MacFinder` and `MacChooser` (the list of Macs; those that answer on this network first: D8), `MacAddress` (typed addresses, the PC's networks first, remembered addresses: D7), `NetworkInfo` (adapters, network profile, firewall rule: D7), `SingleInstance` (one receiver per Windows session: D8), `Options`, `Settings` (`receiver-settings.txt`), `StatusText`, `Window`, `Log` (5 MB, then `.1`, also while running: D9), `SecurityLog` (`security.log`, the short record of security events: D9), `CrashHandler` |
+| `Network/` | `Protocol.h` (with `AllowedBeforeProof` / `PlaintextAllowed`: D9), `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync, where the display is while this PC waits and taking it: D4; the Mac it looks for, addresses where another Mac answers skipped, DISCONNECT when its user ends the session: D8; who has the mouse and keyboard, S3; the screens it may watch, what it shows, who watches it, S4), `UdpPort` (the video port, exclusive, the next free one when another program holds it: D8), `HandshakeExtension` (who the Mac is: records after HELLO and KEY_EXCHANGE, names, IDs), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
 | `Security/` | `Crypto` (CNG wrappers, DPAPI), `SecureChannel` (key schedule, session ciphers), `ReplayWindow`, `PairingManager` (`pairings.dat`: every paired Mac, sealed with DPAPI; the device IDs), `PairingStore` (its records and versioned text, the update from `pairing.dat`), `PairingPolicy` (which key after KEY_EXCHANGE, when to ask), `PairingRecord` (the old one-pairing text) |
 | `Decoder/` | `H264Decoder` (Media Foundation; D3D11 hardware or software) |
 | `Renderer/` | `D3D11Renderer` (swap chain, NV12 shader, status card, overlay, frame statistics) |
@@ -190,3 +190,52 @@ network queue: the old PC's `InputInjector` lets go at once, before the new PC's
 on the main thread `ControlHandover` moves the pointer, and off it (an app that does not answer
 could take up to a second) gives the focus to the front window on the new PC's screen. Measured
 here with `tools/screens-bench.sh control`.
+
+## Watching (SCREENS.md S4)
+
+A PC the Mac lets watch may show another PC's screen, or the Mac's own, instead of its own.
+Nothing new is captured or encoded for it: each screen keeps its one `ScreenStream`, and
+`StreamSender.sendVideoFrame` sends every frame to each PC that shows that screen, over that PC's
+own channel, numbered and encrypted for it. When a PC switches, its channel gets START_STREAM with
+the other screen's size and then that screen's frames from its next keyframe (`needsKeyframe`).
+Everything the PC sends back counts for the screen it shows: keyframe requests, rate reports, and
+the input of the PC in control (`onInputEvent` gets the screen's key). The Mac's own screen is a
+`ScreenStream` like the others (key "mac", `onMacScreen`), made while somebody watches it.
+
+Each `ScreenStream` keeps `ViewerRates`: its own PC's bitrate from its governor (as before), and a
+delay controller per watcher fed by that watcher's RATE_FEEDBACK. The encoder gets the slowest,
+never below half of its own PC's (`WatchPolicy.bitrate`); a watcher below that for 5 s is reported
+to the sender, which sends that PC back to its own screen ("too slow"). Keyframes go through a
+`KeyframePacer`: at most one per 300 ms while several PCs show the screen, and a request in between
+is served at the end of the 300 ms, not dropped.
+
+## The hub (SCREENS.md S5)
+
+The Mac's window lists every screen (`ScreenCaptureEngine.screens`) with its encoder's numbers and
+its PC's (`StreamSender.receiverNumbers`, from each PC's QUALITY_REPORT), who controls, who
+watches, and the encoder's load (`ScreenPlan.load`: every screen at its frame rate against the
+measured budget). Its actions go to the sender (`stopScreen`, `giveControl`, `stopWatchers`) or
+stay on the Mac: `WindowMover` sends the front window of the app you work in to a screen through
+the Accessibility API — in the middle of the screen's usable area, made smaller first if it does
+not fit. Clicking this app's window or its Screens menu makes this app the front one, so
+`WindowMover` keeps track of the app that was in front before; the menu bar's External Display
+menu (`ScreensMenu`) never changes the front app.
+
+`KeepAwake` holds an IOKit assertion against idle system sleep while a PC is connected (or its
+screen is kept for it), and one against idle display sleep while a PC shows a screen: measured
+with `tools/screens-bench.sh sleep`, the PCs' screens get no frames while this Mac's display
+sleeps, and ScreenCaptureKit stops every capture then ("no capture source"). Should the displays
+sleep anyway (the lock key, a hot corner, a closed lid), `ScreenCaptureEngine` keeps each screen
+and its windows and starts its capture again when the displays wake (`ScreenStream.resumeCapture`);
+before S5 it made each screen again, which failed while the displays slept and gave the screen up
+after five tries. A capture stopped while the displays are awake (seen when another PC's screen is
+removed) starts again after 0.25 s on the same display; only a screen whose display is gone is
+made again.
+
+## Reliability (SCREENS.md S7)
+
+The network queue sends every PC's video, so nothing slow may run on it. The long run (`s7-soak`)
+found a disk write there: each connection's "last connected" (and a renamed PC's name) went to the
+pairings file on the network queue, and a PC connecting again and again held up the others' video
+for 40–70 ms. Those writes now go to a serial queue of their own (`pairingSaves`). The security
+record already wrote on its own queue.

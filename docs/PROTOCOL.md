@@ -53,10 +53,14 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x93 | DISPLAY_STATE | Mac → PC | 68 bytes: where the display is while this PC waits ([below](#more-than-one-pc-devicesmd-d4)); from S2 on also who uses the mouse and keyboard while this PC shows a screen of its own, and that the Mac is full ([below](#a-screen-for-each-pc-screensmd-s2)). From D4 on | yes |
 | 0x94 | TAKE_DISPLAY | PC → Mac | — : move the display here (the user pressed Enter). From D4 on | yes |
 | 0x95 | PERMISSIONS | Mac → PC | 8 bytes: flags u32 (bit 0 mouse and keyboard, bit 1 clipboard), reserved u32 ([below](#what-each-pc-may-do-devicesmd-d6)). From D6 on | yes |
-| 0x96 | ACCESS | Mac → PC | 4 bytes: state u8 (1 = the Mac's user is asked whether this PC may connect, 2 = not allowed: the connection closes), 3 reserved. From D6 on | yes |
+| 0x96 | ACCESS | Mac → PC | 4 bytes: state u8 (1 = the Mac's user is asked whether this PC may connect, 2 = not allowed: the connection closes, 3 = the Mac's user stopped this PC's screen: the connection closes, only to a PC with feature bit 8, SCREENS.md S5), 3 reserved. From D6 on | yes |
 | 0x97 | FORGOTTEN | Mac → PC | — : the Mac removed this PC (the connection closes). From D6 on | yes |
 | 0x98 | CONTROL_REQUEST | PC → Mac | — : this PC's user pressed F9: the Mac's mouse and keyboard, please ([below](#one-pc-controls-the-others-watch-screensmd-s3)). From SCREENS.md S3 on, only to a Mac that sent CONTROL_STATE | yes |
 | 0x99 | CONTROL_STATE | Mac → PC | 68 bytes: who has the Mac's mouse and keyboard, and what became of F9 ([below](#one-pc-controls-the-others-watch-screensmd-s3)). From S3 on, only to a PC with feature bit 6 that shows a screen | yes |
+| 0x9A | SCREEN_LIST | Mac → PC | 4 + 76 per screen: the screens this PC may show instead of its own ([below](#watching-another-screen-screensmd-s4)). From SCREENS.md S4 on, only to a PC with feature bit 7 that shows a screen | yes |
+| 0x9B | WATCH_REQUEST | PC → Mac | 8 bytes: show that screen here, 0 = this PC's own. Only to a Mac that sent SCREEN_LIST | yes |
+| 0x9C | WATCH_STATE | Mac → PC | 72 bytes: the screen this PC shows, and what became of its request | yes |
+| 0x9D | SCREEN_WATCHERS | Mac → PC | 4 + 64 per name: who watches this PC's screen | yes |
 | 0x40 | VIDEO_FRAME | Mac → PC (UDP) | one encrypted datagram: the whole frame | yes |
 | 0x41 | VIDEO_FRAGMENT | Mac → PC (UDP) | encrypted: fragment header (frame no. u32, index u16, total u16) + data | yes |
 | 0x42 | VIDEO_PARITY | Mac → PC (UDP) | encrypted: parity header (below) + XOR of a group of fragments. Only when asked for (RECEIVER_CAPS bit 1) | yes |
@@ -121,7 +125,7 @@ length, or text that is not UTF-8 make the extension invalid, and the handshake 
 | Type | Name | In | Value |
 |---|---|---|---|
 | 0x01 | app version | HELLO, KEY_EXCHANGE | UTF-8, 1–32 bytes, e.g. "0.2.0" |
-| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8); bit 5 = it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7 and 8 (SCREENS.md S2); bit 6 = it asks for the Mac's mouse and keyboard with F9 (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3) |
+| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8); bit 5 = it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7 and 8 (SCREENS.md S2); bit 6 = it asks for the Mac's mouse and keyboard with F9 (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3); bit 7 = it may watch other screens (SCREEN_LIST, WATCH_REQUEST, WATCH_STATE) and shows who watches its own (SCREEN_WATCHERS; SCREENS.md S4); bit 8 = it reads ACCESS 3, "the Mac's user stopped this PC's screen", and connects again only when its user asks (SCREENS.md S5) |
 | 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
 | 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
 | 0x05 | wanted Mac | HELLO | 16 bytes: the ID of the Mac this PC is looking for (from its list or its records; none for a typed address). From D8 on ([below](#several-devices-devicesmd-d8)) |
@@ -460,6 +464,20 @@ exclusively (no other program can share it, as SO_REUSEADDR allowed before D8), 
 one of ten from 9877, then any; HELLO's UDP port field tells the Mac, as it always has. Each
 side logs which program holds its usual port.
 
+### Several PCs at once (SCREENS.md): what each step adds
+
+Every step is told apart by a HELLO feature bit; a Mac treats a PC without it exactly as before,
+and a PC that has it, talking to a Mac from before the step, simply never gets the new messages.
+
+| Bit | Step | The PC… | Messages |
+|---|---|---|---|
+| 5 | S2, a screen for each PC | says its screen's size, reads "own screen" and "full" | RECEIVER_CAPS bytes 8–19, DISPLAY_STATE 7 and 8 |
+| 6 | S3, one PC controls | asks for control with F9 | CONTROL_REQUEST, CONTROL_STATE |
+| 7 | S4, watch another screen | may watch other screens; its own may be watched | SCREEN_LIST, WATCH_REQUEST, WATCH_STATE, SCREEN_WATCHERS |
+| 8 | S5, the Mac as a hub | hears that its screen was stopped on the Mac | ACCESS 3 |
+
+S6 (two monitors on one PC) is not built yet; S7 adds nothing on the wire.
+
 ### A screen for each PC (SCREENS.md S2)
 
 A Mac from S2 on shows up to four PCs at once, each on a screen of its own (or, as the Mac's
@@ -548,6 +566,99 @@ a CONTROL_STATE goes by that. A state the PC does not know is ignored.
 | before S2 | S3 | as with an S2 Mac: "view only" (D6 and newer) while another PC controls |
 | S3 | S2 | no CONTROL_STATE: F9 says "the Mac's app is older"; as with S2 otherwise |
 | S3 | any, one PC at a time | CONTROL_STATE from an S3 Mac (state 1, or 6 when view only); F9 changes nothing: Enter moves the display (D4) |
+
+### Watching another screen (SCREENS.md S4)
+
+A PC that shows a screen of its own may show another PC's screen, or the Mac's own, instead, if
+the Mac's user allows it (Paired PCs, *May watch other screens*, off by default). Its own screen
+stays on the Mac meanwhile, with its windows.
+
+- **The list.** The Mac sends SCREEN_LIST to every PC with feature bit 7 that shows a screen,
+  whenever that PC's list changes (and within a second of any change). Without the right it says
+  so, with no screens. The screens listed: those of the other PCs that show their own screen and
+  have feature bit 7 (their users are told who watches: a PC before S4 cannot be told, so its
+  screen is never listed), not a PC set to show the Mac's screen, and the Mac's own screen (id 1;
+  its window says who watches). Ids are the Mac's numbers for its screens in this run.
+- **Asking.** WATCH_REQUEST names an id from the list, or 0 for the PC's own screen. The Mac
+  answers every request with WATCH_STATE. Without the right: state 3, and the refusal goes to the
+  Mac's security record. A number it does not know, a PC that shows no screen of its own (it waits
+  for room), or one PC at a time: state 6, and nothing changes.
+- **The picture.** The PC's video channel then carries the other screen: START_STREAM with that
+  screen's size first, then that screen's frames from its next keyframe (the Mac asks the screen
+  for one at once). The frame numbering, packet sequence and encryption stay the PC's own: every
+  frame is encrypted for each PC that shows it, with that PC's key. The pointer (CURSOR_SHAPE,
+  CURSOR_POSITION) and SENDER_STATS follow the screen shown.
+- **Who is told.** The screen's PC gets SCREEN_WATCHERS whenever its watchers change, and both
+  Macs and PCs record starts, ends and refusals in their security records.
+- **Control while watching.** The input of the PC that has control lands on the screen it shows.
+  When that screen changes, the keys and buttons it held are let go on the old one, and the
+  pointer and the keyboard focus go to the new one (as when control moves, S3).
+- **Rates and keyframes.** KEYFRAME_REQ, RATE_FEEDBACK and QUALITY_REPORT count for the screen
+  the PC shows. A screen's bitrate follows the slowest PC that shows it, but never goes below half
+  of its own PC's (without its own PC: the fastest watcher's). A watcher below that for 5 s in a
+  row is too slow (state 5): it shows its own screen again. Keyframes: at most one per 300 ms
+  while several PCs show a screen; one asked for sooner comes at the end of the 300 ms.
+- **The end.** The screen's PC leaves for good (or is forgotten, or did not come back in time):
+  state 4 to its watchers. While its PC reconnects (D8) its screen is kept and still streams to
+  them. The right switched off on the Mac: state 3 with the id it watched. Every time a watcher
+  shows its own screen again it first gets START_STREAM with its own size.
+
+SCREEN_LIST (only to a PC with feature bit 7 that shows a screen):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | count: screens that follow (at most 16; 0 without the right) |
+| 1 | 1 | flags: bit 0 = this PC may watch other screens |
+| 2 | 2 | reserved (0) |
+| 4 + 76 n | 4 | id (little-endian): the Mac's number for the screen; 1 = the Mac's own |
+| +4 | 1 | kind: 1 = the screen of the PC named, 2 = the Mac's own screen (name: the Mac's). A kind the PC does not know ends the list there |
+| +5 | 1 | state: bit 0 = its PC has the mouse and keyboard, bit 1 = this PC watches it now |
+| +6 | 1 | how many PCs watch it |
+| +7 | 1 | reserved (0) |
+| +8 | 2 + 2 | width, height (little-endian, points) |
+| +12 | 64 | name, UTF-8, NUL-padded |
+
+WATCH_REQUEST (8 bytes): id (u32, little-endian; 0 = this PC's own screen), 4 reserved bytes.
+
+WATCH_STATE (72 bytes, the answer to each WATCH_REQUEST and whenever the Mac changes what the PC shows):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | state: 1 = this PC shows its own screen, 2 = it shows the screen named, 3 = it may not watch other screens (with an id: it watched that screen until the Mac's user switched the right off), 4 = the screen it watched went: its own again, 5 = too slow for that screen: its own again, 6 = no such screen now, or one PC at a time: nothing changed |
+| 1 | 1 | kind of the screen named (as in SCREEN_LIST) |
+| 2 | 2 | reserved (0) |
+| 4 | 4 | its id (u32, little-endian) |
+| 8 | 64 | its name, UTF-8, NUL-padded |
+
+SCREEN_WATCHERS: count (1 byte: how many PCs watch this PC's screen, 0 = nobody), 3 reserved
+bytes, then the first four names (64 bytes each, UTF-8, NUL-padded).
+
+| PC | Mac | What happens |
+|---|---|---|
+| S4 | S4 | as above |
+| before S4 (no bit 7) | S4 | no list: F6 is the list of Macs; its screen is not listed for others (its user could not be told) |
+| S4 | before S4 | no SCREEN_LIST: F6 is the list of Macs, as before |
+| S4 | S4, one PC at a time | a list without screens ("may not"): F6 is the list of Macs |
+
+### The Mac as a hub (SCREENS.md S5)
+
+*Stop this screen* in the Mac's list of screens ends a PC's session from the Mac: its screen goes
+at once (not kept: its windows come to the Mac's screen) and the connection closes. A PC with
+feature bit 8 first gets ACCESS 3 and shows "… stopped this PC's screen"; one with D6 and no bit 8
+gets ACCESS 2 ("not allowed"), the nearest state it knows. Either way it connects again only when
+its user presses Enter (as after D6's *Not now*), and then as any time before. A PC before D6
+cannot be told: a connection from it within 2 minutes is closed after its proof, as it would retry
+at once by itself.
+
+| PC | Mac | What happens |
+|---|---|---|
+| S5 | S5 | ACCESS 3, "stopped", Enter connects again |
+| D6–S4 (no bit 8) | S5 | ACCESS 2, "not allowed", Enter connects again |
+| before D6 | S5 | closed; turned away after its proof for 2 minutes |
+| S5 | before S5 | nothing new: the Mac has no *Stop this screen* |
+
+*Give the mouse and keyboard to …* moves control as CONTROL_STATE describes (S3), with "given on
+this Mac" in the Mac's security record. Nothing else in S5 crosses the network.
 
 ## Encryption (AES-256-GCM)
 

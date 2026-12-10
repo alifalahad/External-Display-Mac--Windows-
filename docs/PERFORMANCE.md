@@ -194,6 +194,70 @@ VideoToolbox encoder (1280×720 synthetic frames at 60 FPS), and the real C++ `S
 | Network (localhost + Wine) | avg 2.2 ms, p95 2.7 ms |
 | Clock sync | RTT ≈ 0.7–1.4 ms, offset error bound ±0.25 ms |
 
+### Watching another screen (SCREENS.md S4)
+
+A PC that watches another screen costs no capture and no encoding: the screen's one encoder
+serves every PC that shows it. Each watcher costs one more copy of that screen's stream on the
+network (and one more encryption of each packet, a few µs). The limits are rules, not
+measurements: the bitrate follows the slowest PC that shows a screen but never goes below half
+of what its own PC's link carries (without its own PC: the fastest watcher's); a watcher below
+that for 5 s goes back to its own screen; keyframes at most every 300 ms while several PCs show a
+screen. The Mac's own screen is captured and encoded only while somebody watches it, and counts
+against the encoder's budget like any screen (S1).
+
+In the loopback test (`s4-watch`, 2026-12-05, this Mac, localhost, four runs with the 64- and the
+32-bit receiver): three PCs watched a 1280×720 screen. A watcher showed it 12–32 ms after asking.
+In 8 s the screen's PC and the two good watchers each got all 480–481 frames, with no gap over
+34 ms, while the third lost a fifth of its packets. The screen's bitrate stayed at exactly half of
+its own PC's (about 12.3 of 24.5 Mbps) until the lossy watcher was sent back after 10 s, then went
+back to its own PC's at once.
+
+### This Mac's display asleep, and staying awake (SCREENS.md S5)
+
+Measured 2026-12-10 on the development MacBook Air (M2, on battery) with
+`tools/screens-bench.sh sleep`: one virtual display with a page scrolling on it, captured as the
+app does, while `pmset displaysleepnow` put the displays to sleep (`sleep-20261210-191047`,
+`sleep-20261210-191219`):
+
+| Phase | Frames a second |
+|---|---|
+| before | 55–56 |
+| this Mac's display asleep (the PC's screen too) | 0 — ScreenCaptureKit stops the capture: "Failed to find any displays or windows to capture" (-3815) |
+| after the wake | 0 — the stopped capture does not start again by itself |
+| after starting the capture again | 57 |
+
+So while a PC shows a screen the app keeps this Mac's display on (an assertion against idle
+display sleep, besides the one against idle system sleep while a PC is connected), and a capture
+stopped while the displays slept starts again when they wake, on the same screen.
+
+The Mac's sleep settings here: system sleep after 1 minute and the display after 10 minutes on
+battery (3 on mains), the lock 5 minutes after the display turns off. Before S5, PCs that only
+watched lost their pictures when the display slept, and the Mac slept a minute later.
+
+With S5, two PCs that only watched for 30 minutes (loopback `s5-awake`, 2026-12-10, on battery,
+without caffeinate): the Mac held its assertion at all 361 checks (every 5 s), never slept, and sent
+each PC 3,390–3,600 frames every minute (the lowest while the window and sleep benches ran beside
+it; the longest pause 0.9 s). With the app's own engine (`s5-display-sleep`): while the displays
+slept, no frames; 1.1 s after they woke, both PCs' pictures were back on the same screens.
+
+The app's engine also showed that removing one PC's virtual display can make macOS stop another
+screen's capture ("no capture source") while that display stays. That capture is started again
+after 0.25 s on the same display (before S5 the screen was made again, its windows moved).
+
+### Three PCs for 30 minutes (SCREENS.md S7)
+
+Loopback `s7-soak`, 2026-12-10, this Mac on mains power, synthetic frames: three receivers go round
+and round through every S2–S5 event (173 rounds, 866 events in 30 minutes; about 86,000–98,000
+frames per PC).
+
+| Run | Memory, the Mac (after round 2 → end) | Memory, the 3 receivers | The Mac held up a frame 100 ms or more | Pauses over 100 ms at the PCs |
+|---|---|---|---|---|
+| The Mac in use, 2.2 GB swapped | 20 → 21 MB | 21 → 13 MB | once: two screens encoded 140–170 ms late at the same moment (the machine) | 3 (440, 439, 109 ms) |
+| A quiet Mac | 20 → 20 MB | 22 → 13 MB | never | 1 moment, all three PCs at once (111–133 ms), frames sent on time: the test process |
+
+Before the run found it, a PC connecting again and again held every other PC's video up 40–70 ms:
+the pairings file was written on the network queue.
+
 ### Mac sender optimizations (Phase 16)
 
 Same synthetic 60 FPS stream (~22 Mbps), measured before/after on an M2:

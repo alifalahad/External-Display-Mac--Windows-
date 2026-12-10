@@ -29,6 +29,7 @@ enum class AppPhase {
     RemovedByMac,        // the Mac removed this PC: pair again? (D6)
     PairedMacs,          // F8: every Mac this PC paired with, Del forgets one (D6)
     ForgettingMac,       // telling a Mac to remove this PC too (D6)
+    ChoosingScreen,      // F6 in a session: the screens of this Mac this PC may show (SCREENS.md S4)
 };
 
 /// Why a Mac would be paired again (D3)
@@ -72,6 +73,22 @@ struct NetworkFacts {
     Firewall firewall = Firewall::Unknown;   // this app, inbound, for the current profile
 };
 
+/// One row of F6's list of screens (SCREENS.md S4)
+struct ScreenRow {
+    enum class Kind {
+        Own,         // this PC's own screen
+        Pc,          // another PC's screen (name)
+        Mac,         // the Mac's own screen (name: the Mac's)
+        OtherMacs,   // the list of Macs (ends this session)
+    };
+    Kind kind = Kind::Pc;
+    std::string name;
+    uint32_t width = 0, height = 0;
+    bool controls = false;     // its PC has the Mac's mouse and keyboard
+    int watchers = 0;          // other PCs that watch it (not this one)
+    bool shown = false;        // shown here now
+};
+
 /// One Mac in the list (MacChooser)
 struct MacListRow {
     FoundMac mac;
@@ -98,6 +115,10 @@ struct StatusInputs {
     bool macBusy = false;                 // Connecting, Securing: the Mac is pairing with another PC (D4)
     std::vector<PairedMacRow> pairedRows; // PairedMacs (D6)
     int pairedHighlighted = -1;
+    std::vector<ScreenRow> screenRows;    // ChoosingScreen (S4)
+    int screenHighlighted = 0;
+    bool controlsMac = false;             // ChoosingScreen: this PC has the Mac's mouse and keyboard
+    bool stoppedByMac = false;            // AccessRefused: the Mac's user stopped this PC's screen (S5)
     double secondsInPhase = 0;
     std::string note;                     // last message worth showing (may be empty)
     std::string rendererNote;             // e.g. "software rendering" (may be empty)
@@ -155,6 +176,24 @@ enum class ControlNoticeKind {
     OlderMac,   // F9 on a Mac whose app is from before S3
 };
 std::string ControlStateNotice(ControlNoticeKind kind, const std::string& otherPc, const std::string& macName);
+
+/// SCREENS.md S4: what this PC shows, as the Mac said (WATCH_STATE)
+enum class WatchNoticeKind {
+    Watching,      // it shows `screen` (macScreen: the Mac's own)
+    Own,           // its own screen again (its user chose it)
+    Refused,       // the Mac does not let it watch other screens
+    RefusedNow,    // it did, and the Mac's user switched that off: its own again
+    Gone,          // the screen it watched went (its PC left): its own again
+    TooSlow,       // its connection is too slow for that screen: its own again
+    Unavailable,   // no such screen now (or one PC at a time)
+};
+std::string WatchStateNotice(WatchNoticeKind kind, const std::string& screen, bool macScreen, const std::string& macName,
+                             bool controls);
+/// Who watches this PC's screen (SCREEN_WATCHERS): count, and the first names
+std::string WatchersNotice(int count, const std::vector<std::string>& names);
+/// F2's line: what this PC shows, and who watches its screen
+std::string WatchOverlayText(bool watching, const std::string& screen, bool macScreen, int watcherCount,
+                             const std::vector<std::string>& watcherNames);
 
 /// D8: "‘Office PC’", or "another PC named ‘Office PC’ (3f2a)" when the Mac
 /// names a PC as this one is named (it tags it when two share a name)

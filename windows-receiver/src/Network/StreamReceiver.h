@@ -186,6 +186,58 @@ public:
     /// Off: HELLO without feature bit 6, as a PC before S3 (tests). Call before connect().
     void setControlRequests(bool on) { m_controlRequests = on; }
 
+    // ── Watching another screen (SCREENS.md S4) ──
+    struct ScreenChoice {
+        uint32_t id = 0;            // the Mac's number for it (requestWatch)
+        bool macScreen = false;     // the Mac's own screen (name: the Mac's)
+        bool controls = false;      // its PC has the Mac's mouse and keyboard
+        bool watching = false;      // this PC watches it now
+        int watchers = 0;           // how many PCs watch it
+        uint32_t width = 0, height = 0;
+        std::string name;
+    };
+    struct ScreensInfo {
+        bool known = false;         // the Mac sent a list in this connection (a Mac before S4 never does)
+        bool mayWatch = false;      // the Mac lets this PC watch other screens
+        std::vector<ScreenChoice> screens;   // the other screens it may show, the Mac's own last
+        uint32_t serial = 0;
+    };
+    /// The screens this PC may show instead of its own (SCREEN_LIST). Any thread.
+    ScreensInfo screens() const;
+
+    enum class Watch {
+        Own,          // this PC shows its own screen
+        Watching,     // it shows `name`'s screen (id; macScreen: the Mac's own)
+        Refused,      // the Mac does not let it watch (with watchedBefore: it did, and shows its own again)
+        Gone,         // the screen it watched went (its PC left): its own again
+        TooSlow,      // its connection is far slower than the others' for that screen: its own again
+        Unavailable,  // the answer to a request: no such screen now, or one PC at a time; nothing changed
+    };
+    struct WatchInfo {
+        Watch state = Watch::Own;
+        bool watchedBefore = false; // Refused: it was watching `name` until now
+        bool macScreen = false;
+        uint32_t id = 0;
+        std::string name;
+        uint32_t serial = 0;        // changes with every WATCH_STATE and connection
+    };
+    /// What the Mac said last about the screen this PC shows (WATCH_STATE). Any thread.
+    WatchInfo watch() const;
+    /// Show that screen here (WATCH_REQUEST); 0 = this PC's own again. Only in
+    /// an encrypted session with a Mac that sent a list; false otherwise. The
+    /// answer comes as WATCH_STATE, the picture with START_STREAM. Any thread.
+    bool requestWatch(uint32_t screenId);
+
+    struct WatchersInfo {
+        int count = 0;              // how many PCs watch this PC's screen
+        std::vector<std::string> names;   // the first four
+        uint32_t serial = 0;
+    };
+    /// Who watches this PC's screen (SCREEN_WATCHERS). Any thread.
+    WatchersInfo watchers() const;
+    /// Off: HELLO without feature bit 7, as a PC before S4 (tests). Call before connect().
+    void setWatchScreens(bool on) { m_watchScreens = on; }
+
     /// The Mac turned the last attempt away as busy (another PC pairs first):
     /// this PC tries again every 2 s, keeping its place in the Mac's queue.
     /// Cleared once the Mac goes on with this PC. Any thread.
@@ -211,6 +263,10 @@ public:
     bool accessWaiting() const { return m_accessWaiting.load(); }
     /// They said no: nothing is tried until Enter (retryPairing)
     bool accessRefused() const { return m_accessRefused.load(); }
+    /// SCREENS.md S5: the refusal was "the Mac's user stopped this PC's screen"
+    bool stoppedByMac() const { return m_stoppedByMac.load(); }
+    /// Off: HELLO without feature bit 8, as a PC before S5 (tests). Call before connect().
+    void setHubAware(bool on) { m_hubAware = on; }
     /// The Mac removed this PC (FORGOTTEN, after its proof): this PC forgot
     /// that pairing too. Enter pairs again (retryPairing).
     bool removedByMac() const { return m_removedByMac.load(); }
@@ -530,6 +586,8 @@ private:
     std::atomic<uint32_t> m_rights{exdp::PERM_CONTROL | exdp::PERM_CLIPBOARD};
     std::atomic<bool> m_accessWaiting{false};
     std::atomic<bool> m_accessRefused{false};
+    std::atomic<bool> m_stoppedByMac{false};   // S5: ACCESS 3
+    bool m_hubAware = true;                    // S5: HELLO feature bit 8
     std::atomic<bool> m_removedByMac{false};
     bool m_goodbyeOnly = false;                 // set before connect()
     std::atomic<Goodbye> m_goodbye{Goodbye::Pending};
@@ -570,10 +628,17 @@ private:
     std::atomic<uint32_t> m_pixelsWide{0}, m_pixelsHigh{0}, m_scalePercent{0};   // S2
     bool m_ownScreen = true;                 // S2: HELLO feature bit 5
     bool m_controlRequests = true;           // S3: HELLO feature bit 6
+    bool m_watchScreens = true;              // S4: HELLO feature bit 7
     mutable std::mutex m_controlMutex;
     std::string m_controllingPc;             // S2: DISPLAY_STATE 7 (m_controlMutex)
     ControlInfo m_control;                   // S3: CONTROL_STATE (m_controlMutex)
+    ScreensInfo m_screens;                   // S4: SCREEN_LIST (m_controlMutex)
+    WatchInfo m_watch;                       // S4: WATCH_STATE (m_controlMutex)
+    WatchersInfo m_watchers;                 // S4: SCREEN_WATCHERS (m_controlMutex)
     void handleControlState(const std::vector<uint8_t>& payload);
+    void handleScreenList(const std::vector<uint8_t>& payload);
+    void handleWatchState(const std::vector<uint8_t>& payload);
+    void handleScreenWatchers(const std::vector<uint8_t>& payload);
     void sendReceiverCaps();
 
     std::mutex m_sendMutex;   // TCP sends come from network, UI and UDP threads

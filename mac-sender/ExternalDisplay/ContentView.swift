@@ -3,6 +3,10 @@
 // =============================================================================
 // Start/stop sharing, the screens the PCs show (SCREENS.md S2: a screen for
 // each PC, or one PC at a time), a preview, and real-time statistics.
+// SCREENS.md S5: the list of screens is the hub — each screen's numbers, who
+// has the mouse and keyboard, who watches, the encoder's load, and per screen
+// Move the front window here, Give the mouse and keyboard, Show in Displays
+// settings, Stop this screen; and whether the Mac stays awake for its PCs.
 // =============================================================================
 
 import SwiftUI
@@ -25,6 +29,7 @@ struct ContentView: View {
     ]
     @State private var editingName = false     // "Name shown on PCs" (DEVICES.md D2)
     @State private var nameDraft = ""
+    @State private var stopping: ScreenInfo?   // S5: "Stop this screen?" asked
 
     var body: some View {
         VStack(spacing: 0) {
@@ -134,6 +139,17 @@ struct ContentView: View {
                 .font(.caption)
                 .fixedSize()
                 .help("The preview copies frames from the GPU; leave it off to save CPU and battery")
+
+            Toggle("Keep the Mac awake for its PCs", isOn: $engine.keepAwakeForPCs)   // SCREENS.md S5
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .fixedSize()
+                .help("While a PC is connected, this Mac does not go to sleep when idle, also when the PCs only "
+                      + "watch" + (KeepAwake.screensStopWhenDisplaySleeps ? ", and its own screen stays on while a PC "
+                                   + "shows a screen (the PCs' screens stop while it sleeps). This Mac then does not lock "
+                                   + "by itself: lock it (⌃⌘Q) when you leave it." : ".")
+                      + " Closing the lid still puts a MacBook to sleep.")
 
             Spacer(minLength: 8)
 
@@ -270,46 +286,81 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
+                hubSummary   // S5
                 ForEach(engine.screens) { screen in
-                    screenRow(screen)
+                    ScreenRowView(screen: screen,
+                                  moveHere: { engine.moveFrontWindow(to: screen) },
+                                  giveControl: { engine.giveControl(to: screen) },
+                                  showSettings: { engine.showDisplaySettings() },
+                                  stop: { stopping = screen })
                 }
+                if let move = engine.lastWindowMove { windowMoveLine(move) }
                 Text("Arrange the screens in System Settings → Displays. One PC uses the mouse and keyboard; "
-                     + "the others watch, and F9 on one of them asks for them.")
+                     + "the others watch, and F9 on one of them asks for them. F6 on a PC that may watch other "
+                     + "screens (Paired PCs) shows another PC's screen or this Mac's. Each screen's ⋯ menu, and "
+                     + "this app's menu in the menu bar, move the front window there.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+        }
+        .confirmationDialog(stopping.map { $0.id == WatchPolicy.macScreenKey ? "Stop showing this Mac's screen?"
+                                                                             : "Stop ‘\($0.name)’'s screen?" } ?? "",
+                            isPresented: Binding(get: { stopping != nil }, set: { if !$0 { stopping = nil } })) {
+            Button("Stop", role: .destructive) {
+                if let screen = stopping { engine.stopScreen(screen) }
+                stopping = nil
+            }
+            Button("Cancel", role: .cancel) { stopping = nil }
+        } message: {
+            Text(stopping?.id == WatchPolicy.macScreenKey
+                 ? "The PCs that watch it show their own screens again."
+                 : "Its windows come to this Mac's screen, and the PC is disconnected until its user connects again (Enter).")
+        }
+    }
+
+    /// S5: "2 of 4 screens · encoder up to 47 % · this Mac stays awake for its PCs"
+    private var hubSummary: some View {
+        let pcScreens = engine.screens.filter { $0.id != WatchPolicy.macScreenKey }.count
+        let load = ScreenPlan.load(screens: engine.screens.map { ($0.width, $0.height, $0.fps) })
+        var parts = ["\(pcScreens) of \(engine.screenForEachPC ? ScreenPlan.maxScreens : 1) screen"
+                     + (engine.screenForEachPC && ScreenPlan.maxScreens != 1 ? "s" : ""),
+                     "encoder up to \(Int((load * 100).rounded())) %"]
+        if engine.keepingAwake.display {
+            parts.append("this Mac and its screen stay awake for its PCs")
+        } else if engine.keepingAwake.system {
+            parts.append("this Mac stays awake for its PCs")
+        } else if !engine.keepAwakeForPCs {
+            parts.append("this Mac may sleep when idle (Keep awake is off)")
+        }
+        return HStack(spacing: 6) {
+            Text(verbatim: parts.joined(separator: " · "))
+                .font(.caption)
+                .foregroundStyle(load > 1 ? Color.orange : .secondary)
+                .help("The encoder carries every screen at its frame rate: up to 100 % without slowing down (measured on "
+                      + "an M2). Keep the Mac awake: while a PC is connected the Mac does not sleep when idle.")
+            if engine.onBattery && engine.keepingAwake.system {
+                Label("On battery: staying awake drains it", systemImage: "battery.25")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
     }
 
-    private func screenRow(_ screen: ScreenInfo) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: screen.controls ? "cursorarrow.rays" : "eye")
-                .foregroundStyle(screen.controls ? Color.blue : .secondary)
-                .frame(width: 18)
-            Text(verbatim: "‘\(screen.name)’")
-                .font(.caption)
-                .lineLimit(1)
-            Text(verbatim: "\(screen.width)×\(screen.height)" + (screen.showsMac ? " · this Mac's screen" : "")
-                           + " · \(screen.fps) FPS")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-            if screen.running {
-                Text(String(format: "%.0f FPS out · %.1f Mbps", screen.encodedFps, screen.mbps))
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("starting…")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Text(screen.away ? "mouse and keyboard, kept while it reconnects"
-                 : screen.controls ? "mouse and keyboard" : "watching")
-                .font(.caption2)
-                .foregroundStyle(screen.controls ? Color.blue : .secondary)
-                .help(screen.away ? "Its PC lost its connection. F9 on another PC takes the mouse and keyboard."
-                      : screen.controls ? "This PC's mouse and keyboard reach the Mac" : "F9 on this PC asks for the mouse and keyboard")
+    /// S5: what the last "Move the front window" did
+    private func windowMoveLine(_ move: ScreenCaptureEngine.WindowMoveNote) -> some View {
+        let text: String
+        switch move.outcome {
+        case .moved(let app): text = "Moved \(app)'s front window to ‘\(move.screen)’."
+        case .noWindow: text = "No window to move: click the window you want first, then choose Move again."
+        case .notAllowed: text = "Moving windows needs Accessibility for this app (System Settings → Privacy & Security)."
+        case .refused(let app): text = "\(app) did not let its window move (a full-screen window, or a fixed one)."
         }
+        let moved: Bool
+        if case .moved = move.outcome { moved = true } else { moved = false }
+        return Label(text, systemImage: moved ? "macwindow.on.rectangle" : "exclamationmark.triangle")
+            .font(.caption)
+            .foregroundStyle(moved ? Color.secondary : Color.orange)
+            .id(move.id)
     }
 
     /// The size picker shows the engine's default size

@@ -68,6 +68,10 @@ enum class MessageType : uint8_t {
     Forgotten     = 0x97,   // Mac → Win: the Mac removed this PC (D6)
     ControlRequest = 0x98,  // Win → Mac: this PC's user pressed F9: the mouse and keyboard, please (SCREENS.md S3)
     ControlState  = 0x99,   // Mac → Win: who has the mouse and keyboard; what became of F9 (S3)
+    ScreenList    = 0x9A,   // Mac → Win: the screens this PC may watch (SCREENS.md S4)
+    WatchRequest  = 0x9B,   // Win → Mac: show that screen here (0: this PC's own) (S4)
+    WatchState    = 0x9C,   // Mac → Win: the screen this PC shows; what became of its request (S4)
+    ScreenWatchers = 0x9D,  // Mac → Win: the PCs that watch this PC's screen (S4)
     Disconnect    = 0xFF,
 
     // Data (UDP)
@@ -380,9 +384,80 @@ struct ControlStatePayload {
 };
 static_assert(sizeof(ControlStatePayload) == 68, "ControlStatePayload must be 68 bytes");
 
+// ── Watching another screen (SCREENS.md S4) ─────────────────────────────────
+
+/// SCREEN_LIST (Mac → Windows, after authentication): this header, then
+/// `count` ScreenListEntry. Sent to a PC with HELLO feature bit 7 that shows a
+/// screen, whenever its list changes. Without SCREEN_LIST_MAY_WATCH: no screens.
+struct ScreenListHeader {
+    uint8_t count = 0;
+    uint8_t flags = 0;            // SCREEN_LIST_MAY_WATCH
+    uint8_t reserved[2] = {};
+};
+static_assert(sizeof(ScreenListHeader) == 4, "ScreenListHeader must be 4 bytes");
+constexpr uint8_t SCREEN_LIST_MAY_WATCH = 1u << 0;   // this PC may watch other screens
+constexpr size_t SCREEN_LIST_MAX = 16;
+
+enum ScreenKind : uint8_t {
+    SCREEN_KIND_PC  = 1,   // the screen of the PC named
+    SCREEN_KIND_MAC = 2,   // the Mac's own screen (name: the Mac's)
+};
+constexpr uint8_t SCREEN_STATE_CONTROLS = 1u << 0;   // its PC has the mouse and keyboard
+constexpr uint8_t SCREEN_STATE_WATCHING = 1u << 1;   // this PC watches it now
+
+struct ScreenListEntry {
+    uint32_t id = 0;              // the Mac's number for it (WATCH_REQUEST); 1: the Mac's own
+    uint8_t  kind = 0;            // ScreenKind; a newer kind ends the list here
+    uint8_t  state = 0;           // SCREEN_STATE_*
+    uint8_t  watchers = 0;        // how many PCs watch it
+    uint8_t  reserved = 0;
+    uint16_t width = 0, height = 0;
+    char     name[64] = {};       // UTF-8, NUL-padded
+};
+static_assert(sizeof(ScreenListEntry) == 76, "ScreenListEntry must be 76 bytes");
+
+/// WATCH_REQUEST (Windows → Mac, 8 bytes): show that screen here; 0 = this PC's own
+struct WatchRequestPayload {
+    uint32_t screenId = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(WatchRequestPayload) == 8, "WatchRequestPayload must be 8 bytes");
+
+enum WatchStateKind : uint8_t {
+    WATCH_OWN         = 1,   // this PC shows its own screen
+    WATCH_WATCHING    = 2,   // it shows the screen named (kind, id)
+    WATCH_REFUSED     = 3,   // it may not watch other screens; with an id: it watched that one and shows its own again
+    WATCH_GONE        = 4,   // the screen it watched went (its PC left): its own again
+    WATCH_TOO_SLOW    = 5,   // its connection is far slower than the others' for that screen: its own again
+    WATCH_UNAVAILABLE = 6,   // the answer: no such screen now, or one PC at a time; what it shows stays
+};
+
+/// WATCH_STATE (Mac → Windows, 72 bytes): the answer to each WATCH_REQUEST,
+/// and whenever the Mac changes what this PC shows. START_STREAM with that
+/// screen's size and a keyframe follow.
+struct WatchStatePayload {
+    uint8_t  state = 0;           // WatchStateKind
+    uint8_t  kind = 0;            // ScreenKind of the screen named
+    uint8_t  reserved[2] = {};
+    uint32_t screenId = 0;
+    char     name[64] = {};
+};
+static_assert(sizeof(WatchStatePayload) == 72, "WatchStatePayload must be 72 bytes");
+
+/// SCREEN_WATCHERS (Mac → Windows): who watches this PC's screen. This header,
+/// then min(count, 4) names of 64 bytes.
+struct ScreenWatchersHeader {
+    uint8_t count = 0;            // how many PCs watch it; 0: nobody
+    uint8_t reserved[3] = {};
+};
+static_assert(sizeof(ScreenWatchersHeader) == 4, "ScreenWatchersHeader must be 4 bytes");
+constexpr size_t SCREEN_WATCHERS_NAMES = 4;
+
 enum AccessState : uint8_t {
     ACCESS_WAITING = 1,   // the Mac's user is asked whether this PC may connect
     ACCESS_REFUSED = 2,   // they said no (or did not answer): the Mac closes the connection
+    ACCESS_STOPPED = 3,   // SCREENS.md S5, to a PC with HELLO feature bit 8: the Mac's user stopped
+                          // this PC's screen; the Mac closes the connection, Enter connects again
 };
 
 /// ACCESS payload (Mac → Windows, 4 bytes, only after authentication)

@@ -12,6 +12,9 @@
 #   tools/screens-bench.sh soak N WxH FPS MIN   N encoders for MIN minutes
 #   tools/screens-bench.sh capture N WxH SEC    N screens captured and encoded
 #   tools/screens-bench.sh control              S3: pointer, focus and typing follow control
+#   tools/screens-bench.sh peek                 S5: are Screen Recording and Accessibility allowed?
+#   tools/screens-bench.sh windows              S5: the front window to a PC's screen
+#   tools/screens-bench.sh sleep                S5: a PC's screen while this Mac's display sleeps
 #
 # capture runs as an app of its own, so macOS asks for Screen Recording for
 # "Screens Bench" (System Settings → Privacy & Security → Screen & System Audio
@@ -38,7 +41,7 @@ APP_FILES=(Encoder/VideoEncoder.swift Encoder/EncoderConfig.swift Encoder/FrameR
            Encoder/QualityPreset.swift Performance/HostClock.swift Performance/RollingWindow.swift
            Performance/ProcessMetrics.swift Display/VirtualDisplayManager.swift Display/ScreenPlan.swift
            Display/WindowRescuer.swift Input/ControlHandover.swift Input/InputInjector.swift Input/PointerMonitor.swift
-           Network/Protocol.swift)
+           Network/Protocol.swift Display/WindowMover.swift App/KeepAwake.swift)
 
 FORCE=0
 ARGS=()
@@ -46,7 +49,7 @@ for arg in "$@"; do
     if [ "$arg" = "--build" ]; then FORCE=1; else ARGS+=("$arg"); fi
 done
 if [ ${#ARGS[@]} -eq 0 ]; then
-    sed -n '10,14p' "$0" | sed 's/^# *//'
+    sed -n '10,17p' "$0" | sed 's/^# *//'
     exit 1
 fi
 MODE="${ARGS[0]}"
@@ -109,13 +112,25 @@ case "$MODE" in
         echo "Results: $OUT"
         echo "Every second: $CSV"
         ;;
-    control)
+    control|windows)
         echo "Starting Screens Bench as an app (results: $OUT); do not use the Mac for about 15 s…"
-        open -W -n "$APP" --args control --out="$OUT"
+        open -W -n "$APP" --args "$MODE" --out="$OUT"
         cat "$OUT"
         echo
         echo "Results: $OUT"
         grep -q '^PASSED' "$OUT"
+        ;;
+    peek)
+        # As an app: its own permissions, not the terminal's; asks for nothing
+        open -W -n --stdout "$OUT" "$APP" --args peek
+        cat "$OUT"
+        ;;
+    sleep)
+        echo "Starting Screens Bench as an app (results: $OUT); this Mac's screen goes dark for 15 s…"
+        open -W -n "$APP" --args "${ARGS[@]}" --out="$OUT"
+        cat "$OUT"
+        echo
+        echo "Results: $OUT"
         ;;
     displays)
         "$BIN" "${ARGS[@]}" --out="$OUT"

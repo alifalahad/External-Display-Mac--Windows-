@@ -33,15 +33,18 @@ struct DevicePermissions: Codable, Equatable {
     var askBeforeTakingDisplay = false // the Mac asks before the display moves to it (D4)
     var showsMacScreen = false         // it shows this Mac's own screen, not one of its own (SCREENS.md S2)
     var askBeforeTakingControl = false // F9 on it: the Mac asks before the mouse and keyboard move to it (SCREENS.md S3)
+    var watchesOthers = false          // it may watch the other PCs' screens and this Mac's own (SCREENS.md S4)
 
     init(control: Bool = true, clipboard: Bool = true, connectsOnItsOwn: Bool = true,
-         askBeforeTakingDisplay: Bool = false, showsMacScreen: Bool = false, askBeforeTakingControl: Bool = false) {
+         askBeforeTakingDisplay: Bool = false, showsMacScreen: Bool = false, askBeforeTakingControl: Bool = false,
+         watchesOthers: Bool = false) {
         self.control = control
         self.clipboard = clipboard
         self.connectsOnItsOwn = connectsOnItsOwn
         self.askBeforeTakingDisplay = askBeforeTakingDisplay
         self.showsMacScreen = showsMacScreen
         self.askBeforeTakingControl = askBeforeTakingControl
+        self.watchesOthers = watchesOthers
     }
 
     /// A key a later version adds is missing in this one's file: its default
@@ -56,6 +59,7 @@ struct DevicePermissions: Codable, Equatable {
         showsMacScreen = try c.decodeIfPresent(Bool.self, forKey: .showsMacScreen) ?? defaults.showsMacScreen
         askBeforeTakingControl = try c.decodeIfPresent(Bool.self, forKey: .askBeforeTakingControl)
             ?? defaults.askBeforeTakingControl
+        watchesOthers = try c.decodeIfPresent(Bool.self, forKey: .watchesOthers) ?? defaults.watchesOthers
     }
 
     /// "mouse and keyboard, clipboard" / "view only" — for notices and the log
@@ -63,6 +67,7 @@ struct DevicePermissions: Codable, Equatable {
         var parts: [String] = [!control ? "view only"
                                : askBeforeTakingControl ? "mouse and keyboard (F9 asks first)" : "mouse and keyboard"]
         if clipboard { parts.append("clipboard") }
+        if watchesOthers { parts.append("may watch other screens") }
         return parts.joined(separator: ", ")
     }
 }

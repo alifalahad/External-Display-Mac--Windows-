@@ -214,6 +214,13 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             break;
 
         case AppPhase::AccessRefused:
+            if (in.stoppedByMac) {   // SCREENS.md S5
+                s.title = (in.macName.empty() ? std::string("The Mac") : in.macName) + " stopped this PC's screen";
+                s.body = WithNote("Its windows are on " + mac + "'s own screen now.\n\n"
+                                  "Press Enter to connect again, or F6 to choose another Mac.", in.note);
+                s.footer = "Enter connect again  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
+                break;
+            }
             s.title = (in.macName.empty() ? std::string("The Mac") : in.macName) + " did not allow this PC";
             s.body = WithNote("Press Enter to ask again, or F6 to choose another Mac.", in.note);
             s.footer = "Enter ask again  ·  F6 choose a Mac  ·  F11 full screen  ·  Esc quit";
@@ -240,6 +247,50 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                 row.label = in.pairedRows[i].label;
                 row.detail = in.pairedRows[i].detail;
                 row.highlighted = static_cast<int>(i) == in.pairedHighlighted;
+                s.rows.push_back(row);
+            }
+            break;
+        }
+
+        case AppPhase::ChoosingScreen: {   // SCREENS.md S4
+            s.title = "Screens on " + mac;
+            s.body = "Show another screen here, or this PC's own. Your own screen stays on " + mac +
+                     " meanwhile, with its windows.";
+            if (in.controlsMac) s.body += "\nThis PC has the mouse and keyboard: they work on the screen it shows.";
+            s.body = WithNote(s.body, in.note);
+            s.footer = "↑ ↓ choose  ·  Enter show  ·  F6 other Macs  ·  F11 full screen  ·  Esc quit";
+            for (size_t i = 0; i < in.screenRows.size(); i++) {
+                const ScreenRow& r = in.screenRows[i];
+                StatusRowText row;
+                row.key = i < 9 ? std::to_string(i + 1) : std::string();
+                std::string detail;
+                auto add = [&detail](const std::string& part) { detail += (detail.empty() ? "" : "  ·  ") + part; };
+                switch (r.kind) {
+                    case ScreenRow::Kind::Own:
+                        row.label = "This PC's own screen";
+                        add("yours on " + mac);
+                        break;
+                    case ScreenRow::Kind::Pc:
+                        row.label = "‘" + r.name + "’";
+                        break;
+                    case ScreenRow::Kind::Mac:
+                        row.label = (r.name.empty() ? std::string("The Mac") : r.name) + " (the Mac's own screen)";
+                        break;
+                    case ScreenRow::Kind::OtherMacs:
+                        row.label = "Other Macs…";
+                        add("ends the session with " + mac);
+                        break;
+                }
+                if (r.kind == ScreenRow::Kind::Pc || r.kind == ScreenRow::Kind::Mac) {
+                    if (r.width && r.height) add(std::to_string(r.width) + " × " + std::to_string(r.height));
+                    if (r.controls) add("has the mouse and keyboard");
+                }
+                if (r.watchers > 0) {
+                    add("watched by " + std::to_string(r.watchers) + (r.watchers == 1 ? " PC" : " PCs"));
+                }
+                if (r.shown) add("shown now");
+                row.detail = detail;
+                row.highlighted = static_cast<int>(i) == in.screenHighlighted;
                 s.rows.push_back(row);
             }
             break;
@@ -350,6 +401,59 @@ std::string ControlStateNotice(ControlNoticeKind kind, const std::string& otherP
             return Mac + "'s app is older: update it to move the mouse and keyboard with F9.";
     }
     return std::string();
+}
+
+std::string WatchStateNotice(WatchNoticeKind kind, const std::string& screen, bool macScreen, const std::string& macName,
+                             bool controls) {
+    const std::string mac = macName.empty() ? std::string("the Mac") : macName;
+    const std::string Mac = macName.empty() ? std::string("The Mac") : macName;   // at the start of a sentence
+    const std::string what = macScreen ? mac + "'s own screen" : "‘" + screen + "’'s screen";
+    switch (kind) {
+        case WatchNoticeKind::Watching:
+            return "Showing " + what + ". F6 = another screen or this PC's own." +
+                   (controls ? " This PC's mouse and keyboard work on it." : "");
+        case WatchNoticeKind::Own:
+            return "This PC's own screen again.";
+        case WatchNoticeKind::Refused:
+            return Mac + "'s user does not let this PC watch other screens.";
+        case WatchNoticeKind::RefusedNow:
+            return Mac + "'s user switched off watching for this PC: its own screen again.";
+        case WatchNoticeKind::Gone:
+            return (macScreen ? Mac + "'s own screen" : "‘" + screen + "’'s screen") +
+                   " is gone: this PC's own screen again.";
+        case WatchNoticeKind::TooSlow:
+            return "This PC's connection is too slow for " + what + ": its own screen again.";
+        case WatchNoticeKind::Unavailable:
+            return "That screen is not on " + mac + " now.";
+    }
+    return std::string();
+}
+
+std::string WatchersNotice(int count, const std::vector<std::string>& names) {
+    if (count <= 0 || names.empty()) return "Nobody watches this screen now.";
+    std::vector<std::string> quoted;
+    for (const std::string& name : names) quoted.push_back("‘" + name + "’");
+    const int more = count - static_cast<int>(quoted.size());
+    std::string list;
+    for (size_t i = 0; i < quoted.size(); i++) {
+        const bool last = i + 1 == quoted.size() && more <= 0;
+        list += (i == 0 ? "" : last ? " and " : ", ") + quoted[i];
+    }
+    if (more > 0) list += " and " + std::to_string(more) + " more";
+    return list + (count == 1 ? " is" : " are") + " watching this screen.";
+}
+
+std::string WatchOverlayText(bool watching, const std::string& screen, bool macScreen, int watcherCount,
+                             const std::vector<std::string>& watcherNames) {
+    std::string text = "Showing: " + (!watching ? std::string("this PC's own screen")
+                                      : macScreen ? "the Mac's own screen" : "‘" + screen + "’'s screen");
+    if (watcherCount > 0) {
+        text += "\nWatched by: ";
+        for (size_t i = 0; i < watcherNames.size(); i++) text += (i ? ", ‘" : "‘") + watcherNames[i] + "’";
+        const int more = watcherCount - static_cast<int>(watcherNames.size());
+        if (more > 0) text += " and " + std::to_string(more) + " more";
+    }
+    return text;
 }
 
 std::wstring WidenUtf8(const std::string& utf8) {

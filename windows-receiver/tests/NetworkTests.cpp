@@ -457,6 +457,59 @@ static void TestDeviceRightsMessages() {
     CHECK(sizeof(a) == sizeof(refused));
     std::memcpy(&a, refused, sizeof(a));
     CHECK(a.state == exdp::ACCESS_REFUSED && exdp::ACCESS_WAITING == 1);
+    const uint8_t stopped[4] = { 3, 0, 0, 0 };   // SCREENS.md S5: the Mac's user stopped this PC's screen
+    std::memcpy(&a, stopped, sizeof(a));
+    CHECK(a.state == exdp::ACCESS_STOPPED);
+}
+
+/// SCREENS.md S4: the Mac's bytes (WatchTests.swift makes the same)
+static void TestWatchMessages() {
+    std::printf("SCREEN_LIST, WATCH_REQUEST, WATCH_STATE, SCREEN_WATCHERS: watching another screen (S4)\n");
+    CHECK(static_cast<uint8_t>(exdp::MessageType::ScreenList) == 0x9A);
+    CHECK(static_cast<uint8_t>(exdp::MessageType::WatchRequest) == 0x9B);
+    CHECK(static_cast<uint8_t>(exdp::MessageType::WatchState) == 0x9C);
+    CHECK(static_cast<uint8_t>(exdp::MessageType::ScreenWatchers) == 0x9D);
+    for (uint8_t type : { 0x9A, 0x9B, 0x9C, 0x9D }) CHECK(!exdp::AllowedBeforeProof(type));   // only in the proven session
+    CHECK(!exdp::PlaintextAllowed(exdp::MessageType::WatchRequest));
+    CHECK(exdp::WATCH_OWN == 1 && exdp::WATCH_WATCHING == 2 && exdp::WATCH_REFUSED == 3 && exdp::WATCH_GONE == 4 &&
+          exdp::WATCH_TOO_SLOW == 5 && exdp::WATCH_UNAVAILABLE == 6);
+    // Two screens: 'PC A' (1280×720, has the mouse and keyboard, 3 watch it), the Mac's own (this PC watches it)
+    const uint8_t start[16] = { 2, 1, 0, 0, 2, 0, 0, 0, 1, 1, 3, 0, 0x00, 0x05, 0xD0, 0x02 };
+    std::vector<uint8_t> wire(start, start + 16);
+    for (char c : std::string("PC A")) wire.push_back(static_cast<uint8_t>(c));
+    wire.resize(4 + 76, 0);
+    const uint8_t second[12] = { 1, 0, 0, 0, 2, 2, 1, 0, 0xA0, 0x05, 0x84, 0x03 };
+    wire.insert(wire.end(), second, second + 12);
+    for (char c : std::string("Studio")) wire.push_back(static_cast<uint8_t>(c));
+    wire.resize(4 + 2 * 76, 0);
+    exdp::ScreenListHeader header;
+    std::memcpy(&header, wire.data(), sizeof(header));
+    CHECK(header.count == 2 && (header.flags & exdp::SCREEN_LIST_MAY_WATCH));
+    exdp::ScreenListEntry a, mac;
+    std::memcpy(&a, wire.data() + 4, sizeof(a));
+    std::memcpy(&mac, wire.data() + 4 + 76, sizeof(mac));
+    CHECK(a.id == 2 && a.kind == exdp::SCREEN_KIND_PC && (a.state & exdp::SCREEN_STATE_CONTROLS) && a.watchers == 3);
+    CHECK(a.width == 1280 && a.height == 720 && std::string(a.name) == "PC A");
+    CHECK(mac.id == 1 && mac.kind == exdp::SCREEN_KIND_MAC && (mac.state & exdp::SCREEN_STATE_WATCHING));
+    CHECK(mac.width == 1440 && mac.height == 900 && std::string(mac.name) == "Studio");
+    // WATCH_REQUEST for screen 7; WATCH_STATE "watching the Mac's own screen, #1"
+    exdp::WatchRequestPayload request;
+    request.screenId = 7;
+    uint8_t requestBytes[8];
+    std::memcpy(requestBytes, &request, sizeof(request));
+    CHECK(sizeof(request) == 8 && requestBytes[0] == 7 && requestBytes[1] == 0 && requestBytes[4] == 0);
+    std::vector<uint8_t> state = { 2, 2, 0, 0, 1, 0, 0, 0 };
+    for (char c : std::string("Studio")) state.push_back(static_cast<uint8_t>(c));
+    state.resize(72, 0);
+    exdp::WatchStatePayload w;
+    std::memcpy(&w, state.data(), sizeof(w));
+    CHECK(w.state == exdp::WATCH_WATCHING && w.kind == exdp::SCREEN_KIND_MAC && w.screenId == 1 &&
+          std::string(w.name) == "Studio");
+    // SCREEN_WATCHERS: five watch, the first four are named
+    exdp::ScreenWatchersHeader watchers;
+    const uint8_t five[4] = { 5, 0, 0, 0 };
+    std::memcpy(&watchers, five, sizeof(watchers));
+    CHECK(watchers.count == 5 && exdp::SCREEN_WATCHERS_NAMES == 4);
 }
 
 int main() {
@@ -464,6 +517,7 @@ int main() {
     TestDeviceRightsMessages();
     TestOwnScreenStates();
     TestControlStates();
+    TestWatchMessages();
     TestReferenceVectors();
     TestAssembly();
     TestRepair();

@@ -128,6 +128,47 @@
 #                             once by C then; C leaves: B gets it; B view only:
 #                             A gets it, B's F9 refused; no gap over 100 ms in
 #                             anyone's frames
+# Watching another screen (SCREENS.md S4):
+#   s4-watch                  up to 4 screens, four PCs: B without the right is
+#                             refused (in the security record); B, C and D may
+#                             watch and watch A's screen (its size, then its
+#                             frames; A told who watches); B and C get every
+#                             frame A gets for 8 s, no gap over 100 ms; D at
+#                             20 % loss lowers the bitrate at most to half of
+#                             A's, is too slow and shows its own screen again;
+#                             B takes control while watching: its input lands on
+#                             A's screen, then on its own; C watches the Mac's
+#                             own screen (made while watched); A leaves: C's
+#                             watching ends ("gone")
+# The Mac as a hub (SCREENS.md S5):
+#   s5-hub                    three PCs (C before S5): the Mac holds its power
+#                             assertion while PCs are connected and lists each
+#                             PC's numbers; "Give the mouse and keyboard" to C;
+#                             "Stop this screen" for B: told, disconnected, does
+#                             not come back by itself, Enter brings it back; the
+#                             same for C, which hears "not allowed"; no gap over
+#                             100 ms for the others; all leave: assertion let go
+#   s5-awake                  two PCs only watch for EXDP_AWAKE_MINUTES (default
+#                             2; SCREENS.md asks for 30): the assertion held all
+#                             the time, the Mac never slept, frames all along.
+#                             Not in the default list; run it without caffeinate
+# Reliability (SCREENS.md S7):
+#   s7-soak                   three PCs that may all watch, round and round for
+#                             EXDP_SOAK_MINUTES (default 3; SCREENS.md asks for
+#                             30 on mains power): F9, input, watching a PC's and
+#                             the Mac's screen, a drop and return, Give, Stop
+#                             this screen and Enter, leaving and coming back; a
+#                             PC connected twice at once gets one screen; no
+#                             PC's events pause another's frames over 100 ms
+#                             and the Mac holds up none (every test PC pausing
+#                             at once with the frames sent on time is the test's
+#                             own Wine process: listed, not counted); memory
+#                             (the Mac's and the receivers') does not grow.
+#                             Not in the 32-bit default list (as d9-attacks)
+#   s5-display-sleep          real mode only (below): two PCs' screens; this
+#                             Mac's displays sleep 8 s (pmset displaysleepnow)
+#                             and wake: both pictures back within 3 s, on the
+#                             same screens; both power assertions held meanwhile
 # The app's own engine (EXDP_REAL_CAPTURE=1; runs s2-screens and s3-control
 # unless EXDP_MODES says otherwise): the harness is built with every file of the
 # Mac app except its windows, as "Loopback Mac.app" (signed with this Mac's
@@ -200,7 +241,7 @@ for f in Network/Protocol.swift Network/FrameParity.swift Security/PairingManage
          Encoder/QualityPreset.swift Encoder/FrameRate.swift Performance/HostClock.swift Performance/RollingWindow.swift \
          Performance/ProcessMetrics.swift App/Log.swift App/AppInstance.swift Network/ConnectionPolicy.swift \
          Security/PairingWindow.swift Network/ListeningPort.swift App/SecurityLog.swift Display/ScreenPlan.swift \
-         Network/ControlPolicy.swift; do
+         Network/ControlPolicy.swift Network/WatchPolicy.swift Encoder/ViewerRates.swift App/KeepAwake.swift; do
     if [ -f "$MAC/$f" ]; then cp "$MAC/$f" "$WORK/mac/"; fi   # an old version has fewer files
 done
 sed -i '' -e 's/tcpPort: UInt16 = 9876/tcpPort: UInt16 = 19876/' -e 's/udpPort: UInt16 = 9877/udpPort: UInt16 = 19877/' "$WORK/mac/Protocol.swift"
@@ -219,7 +260,8 @@ cp "$HARNESS_SRC" "$WORK/mac/main.swift"   # top-level code needs main.swift
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 xcrun swiftc -sdk "$SDK" -swift-version 5 -O $([ "$REAL" = 1 ] && echo "-D REAL_CAPTURE") -o "$WORK/harness" "$WORK"/mac/*.swift
 if [ "$REAL" = 1 ]; then
-    APP="$WORK/Loopback Mac.app"
+    # In one place for every run (git ignores .build): macOS keeps what it allowed for this copy
+    APP="$ROOT/tests/integration/.build/Loopback Mac.app"
     rm -rf "${APP:?}"; mkdir -p "$APP/Contents/MacOS"
     cp "$WORK/harness" "$APP/Contents/MacOS/harness"
     cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -248,11 +290,23 @@ PLIST
     xcrun swiftc -sdk "$SDK" -swift-version 5 -O -o "$WORK/screen-content" "$ROOT/tests/integration/ScreenContent.swift"
     # Screen Recording and Accessibility, asked for once
     rm -f "$WORK/permissions.txt"
-    open -W -n --stdout "$WORK/permissions.txt" --stderr /dev/null "$APP" --args --check-permissions
-    if ! grep -q "screen-recording=1 accessibility=1" "$WORK/permissions.txt" 2>/dev/null; then
+    # It asks, and stays open until Accessibility is switched on (at most 10 minutes): an app that
+    # quits at once is not listed in System Settings. Screen Recording counts from its next start.
+    permitted() { grep -q "screen-recording=1 accessibility=1" "$WORK/permissions.txt" 2>/dev/null; }
+    rm -f "$WORK/permissions.txt"
+    echo "Loopback Mac asks for Screen Recording and Accessibility; waiting up to 10 minutes for them…"
+    open -W -n --stdout "$WORK/permissions.txt" --stderr /dev/null "$APP" --args --check-permissions --wait
+    for _ in $(seq 1 20); do [ -s "$WORK/permissions.txt" ] && break; sleep 0.25; done
+    if ! permitted; then
+        rm -f "$WORK/permissions.txt"
+        open -W -n --stdout "$WORK/permissions.txt" --stderr /dev/null "$APP" --args --peek-permissions
+        for _ in $(seq 1 20); do [ -s "$WORK/permissions.txt" ] && break; sleep 0.25; done
+    fi
+    if ! permitted; then
         echo "Loopback Mac needs Screen Recording and Accessibility ($(cat "$WORK/permissions.txt" 2>/dev/null)):"
         echo "  System Settings → Privacy & Security → Screen & System Audio Recording → Loopback Mac on"
         echo "  System Settings → Privacy & Security → Accessibility → Loopback Mac on"
+        echo "  (on a macOS that lists them together: Device Control and Data Access → Loopback Mac on)"
         echo "Then run this again."
         exit 2
     fi
@@ -272,7 +326,7 @@ build_client() {   # <source folder> <client source> <exe>
         if [ -f "$1/$f" ]; then sources+=("$1/$f"); fi   # an old version has fewer files
     done
     "$ARCH-w64-mingw32-g++" -std=c++17 -O2 -g -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 \
-        -Wno-unknown-pragmas -I"$1" "$2" "${sources[@]}" -o "$3" -static -lws2_32 -lbcrypt -lcrypt32 -liphlpapi
+        -Wno-unknown-pragmas -I"$1" "$2" "${sources[@]}" -o "$3" -static -lws2_32 -lbcrypt -lcrypt32 -liphlpapi -lpsapi
 }
 build_client "$WORK/src" "$CLIENT_SRC" "$WORK/client.exe"
 # D4: an old receiver beside this one (its own folder and UDP port 19882)
@@ -313,20 +367,27 @@ D8_RUNS="d8-ports d8-two-by-two"
 D9_RUNS="d9-attacks"
 S2_RUNS="s2-screens s2-full"
 S3_RUNS="s3-control"
+S4_RUNS="s4-watch"
+S5_RUNS="s5-hub"
+S7_RUNS="s7-soak"
 # Not by default for the 32-bit receiver: under Wine (WoW64 on Rosetta) Wine
 # itself crashes in about half of these runs, inside its 32-bit layer (a page
 # fault at an address in no module, never in this code), during the relay steps.
 # EXDP_MODES=d9-attacks still runs it there.
 [ "$ARCH" = i686 ] && D9_RUNS=""
+# The same for the long run: it reconnects dozens of times, and the 32-bit receiver under Wine
+# (WoW64 on Rosetta) crashed in Wine's own exception handling at a reconnect, an address in no
+# module (2026-12-10, EXDP_WINEDEBUG=+seh). EXDP_MODES=s7-soak still runs it there.
+[ "$ARCH" = i686 ] && S7_RUNS=""
 D5_RUNS="d5-pairing"
 [ -n "${EXDP_OLD_PC_REF:-}" ] && D5_RUNS="$D5_RUNS d5-old-closed"
 FRESH_PC=("$WORK/pairings.dat" "$WORK/pairing.dat" "$WORK/device_id.dat")   # D3 file, 0.1.0/D2 file, device ID
 if [ "$REAL" = 1 ]; then
-    EXDP_MODES="${EXDP_MODES:-s2-screens s3-control}"
+    EXDP_MODES="${EXDP_MODES:-s2-screens s3-control s4-watch s5-hub s5-display-sleep}"
     "$WORK/screen-content" > "$WORK/screen-content.log" 2>&1 &
     CONTENT=$!
 fi
-for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS $S3_RUNS}; do
+for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS $S3_RUNS $S4_RUNS $S5_RUNS $S7_RUNS}; do
     run=$((run + 1))
     echo; echo "=== Run: $name ==="
     rm -f "$WORK/code.txt"
@@ -491,12 +552,17 @@ PY
                    EXDP_PC_D_DIR="$(win "$WORK/pc9-f")" EXDP_PC_E_DIR="$(win "$WORK/pc9-e")" \
                    EXDP_PC_SECURITY_LOG_WIN="$(win "$WORK/pc9-security.log")" \
                    EXDP_SECRETS_FILE_WIN="$(win "$WORK/secrets.txt")" ;;
-        s2-screens|s2-full|s3-control)
+        s2-screens|s2-full|s3-control|s4-watch|s5-hub|s5-awake|s5-display-sleep|s7-soak)
             rm -rf "$WORK/pairings-$name" "$WORK"/pc-s2-?
             for pc in a b c d; do mkdir -p "$WORK/pc-s2-$pc"; done
             rm -f "$WORK/open-pairing" "$WORK/mac-command" "$WORK/mac-command.done" "$WORK/mac-report"
             macdir="$WORK/pairings-$name"; duration=70
             [ "$name" = s3-control ] && duration=100 && export EXDP_CONTROL_FREE_AFTER=3
+            [ "$name" = s4-watch ] && duration=130
+            [ "$name" = s5-hub ] && duration=90
+            [ "$name" = s5-awake ] && duration=$(( ${EXDP_AWAKE_MINUTES:-2} * 60 + 60 ))
+            [ "$name" = s5-display-sleep ] && duration=60
+            [ "$name" = s7-soak ] && duration=$(( ${EXDP_SOAK_MINUTES:-3} * 60 + 150 ))
             unset EXDP_PAIRING   # a fresh Mac: open until the first PC pairs; then "Pair a new PC…"
             export EXDP_MAX_SCREENS=$([ "$name" = s2-full ] && echo 2 || echo 4) EXDP_KEEP_SECONDS=20 \
                    EXDP_PAIRING_SECONDS=30 EXDP_OPEN_PAIRING_FILE="$WORK/open-pairing" \
@@ -528,7 +594,7 @@ PY
         envargs=(--env "CFFIXED_USER_HOME=$WORK/home" --env "HOME=$WORK/home" --env "EXDP_CONTENT=moving")
         while IFS= read -r line; do envargs+=(--env "$line"); done < <(env | grep '^EXDP_')
         open -W -n --stdout "$WORK/harness-$run-$name.log" --stderr "$WORK/harness-$run-$name.log" "${envargs[@]}" \
-            "$WORK/Loopback Mac.app" --args $((duration + 25)) "$WORK/code.txt" "$macdir" &
+            "$APP" --args $((duration + 25)) "$WORK/code.txt" "$macdir" &
         HARNESS=$!
     else
     # Started directly (not in a subshell) so that kill reaches the harness itself

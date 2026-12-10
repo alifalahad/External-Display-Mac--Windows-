@@ -133,12 +133,20 @@ void ReceiverApp::handleListInput() {
             if (options_.testPattern) continue;
             if (chooser_) {
                 chooser_->key(MacChooser::Key::Other);   // already the list: only stops a countdown
+            } else if (!choosingScreen_ && openScreenList()) {
+                // S4: a Mac that lets this PC watch: its screens first, F6 again for the Macs
+                LOG_INFO("Main") << "F6: the screens of " << macName_;
             } else {
+                closeScreenList();
                 LOG_INFO("Main") << "F6: back to the list of Macs";
                 endSession();
                 setNote("");
                 startChoosing(false);
             }
+            continue;
+        }
+        if (choosingScreen_) {   // S4: F6's list of screens
+            handleScreenListInput(input);
             continue;
         }
         if (!chooser_) {
@@ -564,7 +572,7 @@ void ReceiverApp::updateRights(int64_t nowUs) {
             if (mayControl && input_->isEnabled()) resumeInput_ = true;   // watching: back on once this PC has control
             input_->setEnabled(false);
         }
-        window_.SetInputCapture(control ? input_.get() : nullptr);
+        window_.SetInputCapture(control && !choosingScreen_ ? input_.get() : nullptr);   // S4: not while F6's list is up
         if (changed && control && (resumeInput_ || askedForControl_) && input_) {
             // S2: the PC that controlled the Mac left; S3: also this PC's F9
             resumeInput_ = false;
@@ -645,6 +653,175 @@ std::string ReceiverApp::controlOverlayText() const {
         case StreamReceiver::Control::Nobody:  return "nobody (F9 takes)";
         default:   // a Mac before S3
             return watchingPc_.empty() ? std::string("this PC") : "‘" + watchingPc_ + "’";
+    }
+}
+
+// ── Watching another screen (SCREENS.md S4) ───────────────────────────────
+
+bool ReceiverApp::openScreenList() {
+    if (!receiver_ || !receiver_->isSecure() || receiver_->getState() != StreamReceiver::State::Streaming) return false;
+    const AppPhase phase = currentPhase();
+    if (phase != AppPhase::Streaming && phase != AppPhase::WaitingForPicture) return false;
+    const StreamReceiver::ScreensInfo list = receiver_->screens();
+    if (!list.known || !list.mayWatch) return false;   // as before S4: F6 is the list of Macs
+    choosingScreen_ = true;
+    window_.SetInputCapture(nullptr);   // keys and clicks are for the list now, not the Mac
+    buildScreenRows();
+    screenHighlight_ = 0;
+    for (size_t i = 0; i < screenRows_.size(); i++) {
+        if (screenRows_[i].shown) screenHighlight_ = static_cast<int>(i);   // Enter keeps what is shown
+    }
+    lastStatusUs_ = 0;
+    forceRender_ = true;
+    return true;
+}
+
+void ReceiverApp::closeScreenList() {
+    if (!choosingScreen_) return;
+    choosingScreen_ = false;
+    window_.SetInputCapture(controlAllowed_.load() ? input_.get() : nullptr);
+    lastStatusUs_ = 0;
+    forceRender_ = true;
+}
+
+void ReceiverApp::buildScreenRows() {
+    screenRows_.clear();
+    screenRowIds_.clear();
+    if (!receiver_) return;
+    const StreamReceiver::ScreensInfo list = receiver_->screens();
+    const StreamReceiver::WatchInfo shown = receiver_->watch();
+    const bool watching = shown.state == StreamReceiver::Watch::Watching;
+    ScreenRow own;
+    own.kind = ScreenRow::Kind::Own;
+    own.shown = !watching;
+    own.watchers = receiver_->watchers().count;
+    screenRows_.push_back(own);
+    screenRowIds_.push_back(0);
+    for (const StreamReceiver::ScreenChoice& screen : list.screens) {
+        ScreenRow row;
+        row.kind = screen.macScreen ? ScreenRow::Kind::Mac : ScreenRow::Kind::Pc;
+        row.name = screen.name;
+        row.width = screen.width;
+        row.height = screen.height;
+        row.controls = screen.controls;
+        row.shown = watching && shown.id == screen.id;
+        row.watchers = (std::max)(0, screen.watchers - (row.shown ? 1 : 0));   // the others
+        screenRows_.push_back(row);
+        screenRowIds_.push_back(screen.id);
+    }
+    ScreenRow others;
+    others.kind = ScreenRow::Kind::OtherMacs;
+    screenRows_.push_back(others);
+    screenRowIds_.push_back(0);
+    const int last = static_cast<int>(screenRows_.size()) - 1;
+    screenHighlight_ = (std::min)((std::max)(0, screenHighlight_), last);
+}
+
+void ReceiverApp::handleScreenListInput(const Window::ListInput& input) {
+    using Kind = Window::ListInput::Kind;
+    const int count = static_cast<int>(screenRows_.size());
+    auto move = [&](int to) { screenHighlight_ = (std::min)((std::max)(0, to), count - 1); };
+    switch (input.kind) {
+        case Kind::Key:
+            if (input.key >= '1' && input.key <= '9') {
+                chooseScreenRow(static_cast<int>(input.key - '1'));
+            } else if (input.key >= VK_NUMPAD1 && input.key <= VK_NUMPAD9) {
+                chooseScreenRow(static_cast<int>(input.key - VK_NUMPAD1));
+            } else if (input.key == VK_RETURN) {
+                chooseScreenRow(screenHighlight_);
+            } else if (input.key == VK_UP || input.key == VK_PRIOR) {
+                move(input.key == VK_UP ? screenHighlight_ - 1 : 0);
+            } else if (input.key == VK_DOWN || input.key == VK_NEXT) {
+                move(input.key == VK_DOWN ? screenHighlight_ + 1 : count - 1);
+            } else if (input.key == VK_HOME || input.key == VK_END) {
+                move(input.key == VK_HOME ? 0 : count - 1);
+            }
+            break;
+        case Kind::Move: {
+            const int row = statusRowAt(input.x, input.y);
+            if (row >= 0) move(row);
+            break;
+        }
+        case Kind::Click: {
+            const int row = statusRowAt(input.x, input.y);
+            if (row >= 0) chooseScreenRow(row);
+            break;
+        }
+        case Kind::Wheel:
+            move(screenHighlight_ - input.steps);
+            break;
+        case Kind::ChooseMac:
+            break;
+    }
+    lastStatusUs_ = 0;
+    forceRender_ = true;
+}
+
+void ReceiverApp::chooseScreenRow(int row) {
+    if (!receiver_ || row < 0 || row >= static_cast<int>(screenRows_.size())) return;
+    const ScreenRow chosen = screenRows_[static_cast<size_t>(row)];
+    const uint32_t id = screenRowIds_[static_cast<size_t>(row)];
+    closeScreenList();
+    switch (chosen.kind) {
+        case ScreenRow::Kind::Own:
+            if (!chosen.shown) receiver_->requestWatch(0);
+            break;
+        case ScreenRow::Kind::Pc:
+        case ScreenRow::Kind::Mac:
+            if (!chosen.shown) receiver_->requestWatch(id);
+            break;
+        case ScreenRow::Kind::OtherMacs:
+            LOG_INFO("Main") << "F6: back to the list of Macs";
+            endSession();
+            setNote("");
+            startChoosing(false);
+            break;
+    }
+}
+
+void ReceiverApp::updateWatch(int64_t nowUs) {
+    if (!receiver_) return;
+    using Watch = StreamReceiver::Watch;
+    const StreamReceiver::WatchInfo w = receiver_->watch();
+    if (w.serial != watchSerial_) {
+        const bool wasWatching = watchSerial_ != 0 && lastWatch_ == Watch::Watching;
+        watchSerial_ = w.serial;
+        bool say = true;
+        WatchNoticeKind kind = WatchNoticeKind::Own;
+        switch (w.state) {
+            case Watch::Own:         kind = WatchNoticeKind::Own; say = wasWatching; break;
+            case Watch::Watching:    kind = WatchNoticeKind::Watching; break;
+            case Watch::Refused:     kind = w.watchedBefore ? WatchNoticeKind::RefusedNow : WatchNoticeKind::Refused; break;
+            case Watch::Gone:        kind = WatchNoticeKind::Gone; break;
+            case Watch::TooSlow:     kind = WatchNoticeKind::TooSlow; break;
+            case Watch::Unavailable: kind = WatchNoticeKind::Unavailable; break;
+        }
+        if (w.state != Watch::Unavailable && (w.state != Watch::Refused || w.watchedBefore)) {
+            lastWatch_ = w.state == Watch::Watching ? Watch::Watching : Watch::Own;
+        }
+        if (say) {
+            const std::string text = WatchStateNotice(kind, w.name, w.macScreen, macName_, controlAllowed_.load());
+            LOG_INFO("Main") << text;
+            showNotice(text, nowUs);
+        }
+        lastStatusUs_ = 0;   // the list, if it is up, shows what is shown now
+    }
+    const StreamReceiver::WatchersInfo watchers = receiver_->watchers();
+    if (watchers.serial != watchersSerial_) {
+        watchersSerial_ = watchers.serial;
+        const int before = watchersCount_;
+        watchersCount_ = watchers.count;
+        if (watchers.count > 0 || before > 0) {   // the owner is told
+            const std::string text = WatchersNotice(watchers.count, watchers.names);
+            LOG_INFO("Main") << text;
+            showNotice(text, nowUs);
+        }
+        lastStatusUs_ = 0;
+    }
+    // The list goes with the picture (the connection dropped), or with the right to watch
+    if (choosingScreen_ && (!receiver_->isSecure() || receiver_->getState() != StreamReceiver::State::Streaming ||
+                            !receiver_->screens().mayWatch)) {
+        closeScreenList();
     }
 }
 
@@ -753,6 +930,13 @@ std::string ReceiverApp::endSession() {
     controlOther_.clear();
     controlSinceUs_ = 0;
     askedForControl_ = false;
+    choosingScreen_ = false;   // S4: input_ is gone; the next Mac sends its own list
+    screenRows_.clear();
+    screenRowIds_.clear();
+    watchSerial_ = 0;
+    lastWatch_ = StreamReceiver::Watch::Own;
+    watchersSerial_ = 0;
+    watchersCount_ = 0;
     clipboardAllowed_.store(true);
     elsewhereSinceUs_ = 0;
     macName_.clear();
@@ -1119,6 +1303,7 @@ void ReceiverApp::run() {
         updateGoodbye(PipelineClock::NowUs());   // D6
         updateRights(PipelineClock::NowUs());
         handleControlKey(PipelineClock::NowUs());   // S3: F9
+        updateWatch(PipelineClock::NowUs());        // S4: what this PC shows, who watches its screen
         if (clipboard_) clipboard_->poll();
         if (input_) input_->flushPendingMove();
         decodePending();
@@ -1283,6 +1468,7 @@ AppPhase ReceiverApp::currentPhase() const {
         if (codeSent_) return AppPhase::WaitingForApproval;
         return receiver_->isAwaitingCode() ? AppPhase::Pairing : AppPhase::Securing;
     }
+    if (choosingScreen_) return AppPhase::ChoosingScreen;   // S4: F6's list of screens, over the picture
     // D4: connected, while another PC shows the display (the Mac said so)
     if (receiver_->accessWaiting()) return AppPhase::AwaitingAccess;   // D6: the Mac's user is asked
     if (receiver_->displayElsewhere().where != StreamReceiver::DisplayWhere::Here) return AppPhase::DisplayElsewhere;
@@ -1306,8 +1492,8 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
             note_.clear();
         }
         if (phase != AppPhase::WaitingForApproval) codeSent_ = false;   // approved, or the connection dropped
-        // D6: the picture appears on a view-only PC: say so once
-        if (phase == AppPhase::Streaming && !controlAllowed_.load()) {
+        // D6: the picture appears on a view-only PC: say so once (not each time F6's list closes)
+        if (phase == AppPhase::Streaming && !controlAllowed_.load() && lastPhase_ != AppPhase::ChoosingScreen) {
             showNotice(watchingNotice(), nowUs);
         }
         lastPhase_ = phase;
@@ -1325,7 +1511,7 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
     }
     // The list follows every key, click and Mac at once; the other texts
     // change by the second
-    const bool live = phase == AppPhase::Choosing;
+    const bool live = phase == AppPhase::Choosing || phase == AppPhase::ChoosingScreen;
     if (!showStatus_ || (!live && nowUs - lastStatusUs_ < 1'000'000)) return;
 
     StatusInputs in;
@@ -1340,6 +1526,12 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         in.firstVisible = chooser_->firstVisible();
         in.visibleRows = MacChooser::kVisibleRows;
         in.countdownLeft = chooser_->countdownLeft(nowUs / 1e6);
+    }
+    if (phase == AppPhase::ChoosingScreen) {   // S4: as the Mac says it now
+        buildScreenRows();
+        in.screenRows = screenRows_;
+        in.screenHighlighted = screenHighlight_;
+        in.controlsMac = controlAllowed_.load();
     }
     if (phase == AppPhase::ConfirmForget) in.macName = MacDisplayName(forgetMac_);
     if (phase == AppPhase::ForgettingMac) in.macName = MacDisplayName(goodbyeMac_);   // D6
@@ -1375,6 +1567,7 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         if (!question.macName.empty()) in.macName = question.macName;
     }
     in.macBusy = receiver_ && receiver_->macBusy();   // D4: shown while connecting again
+    in.stoppedByMac = receiver_ && receiver_->stoppedByMac();   // S5
     if (phase == AppPhase::DisplayElsewhere && receiver_) {
         const StreamReceiver::DisplayElsewhere where = receiver_->displayElsewhere();
         in.elsewhere = where.where == StreamReceiver::DisplayWhere::MovedTo ? ElsewhereWhy::MovedTo
@@ -1571,6 +1764,12 @@ void ReceiverApp::updateOverlay(int64_t nowUs) {
                  localPointerWanted_ && renderer_->CanDrawPointer() ? L"drawn here" : L"in the video",
                  renderer_->PresentsImmediately() ? L"at once" : L"on refresh");
         in.connection = std::wstring(line) + L"\nMouse and keyboard: " + WidenUtf8(controlOverlayText());   // S3
+        if (receiver_->screens().known) {   // S4
+            const StreamReceiver::WatchInfo shown = receiver_->watch();
+            const StreamReceiver::WatchersInfo watchers = receiver_->watchers();
+            in.connection += L"\n" + WidenUtf8(WatchOverlayText(shown.state == StreamReceiver::Watch::Watching, shown.name,
+                                                                 shown.macScreen, watchers.count, watchers.names));
+        }
     } else {
         in.connection = options_.testPattern ? L"Test pattern (no Mac connection)" : L"Looking for a Mac";
     }

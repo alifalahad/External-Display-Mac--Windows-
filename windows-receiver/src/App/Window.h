@@ -4,7 +4,8 @@
 // =============================================================================
 // Creates a borderless popup window covering the entire primary monitor.
 // Supports F11 to toggle between fullscreen and windowed mode.
-// F2 to toggle stats overlay. F6 back to the list of Macs. ESC to exit.
+// F2 to toggle stats overlay. F6 the Mac's screens (SCREENS.md S4) or the list of
+// Macs. ESC to exit.
 // Aspect ratio locking: when a video aspect ratio is set, window resize
 // is constrained to maintain that ratio.
 // =============================================================================
