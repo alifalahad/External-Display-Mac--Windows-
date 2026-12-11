@@ -30,6 +30,7 @@ enum class AppPhase {
     PairedMacs,          // F8: every Mac this PC paired with, Del forgets one (D6)
     ForgettingMac,       // telling a Mac to remove this PC too (D6)
     ChoosingScreen,      // F6 in a session: the screens of this Mac this PC may show (SCREENS.md S4)
+    ConfirmQuit,         // Esc: quit, or stay? (over whatever was shown)
 };
 
 /// Why a Mac would be paired again (D3)

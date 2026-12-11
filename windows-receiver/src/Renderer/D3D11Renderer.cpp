@@ -9,6 +9,7 @@
 #include "App/Utf8.h"
 #include "Input/VideoViewport.h"
 
+#include <initializer_list>
 #include <d3dcompiler.h>
 #include <d3d10.h>     // ID3D10Multithread (required by Media Foundation on a shared device)
 #include <dxgi1_2.h>
@@ -421,47 +422,61 @@ void D3D11Renderer::CreateD2DResources() {
     );
     ThrowIfFailed(hr, "CreateTextFormat (stats)");
 
+    // Windows 11's own text faces when they are there (Windows 10: Segoe UI)
+    ComPtr<IDWriteFontCollection> fonts;
+    dwriteFactory_->GetSystemFontCollection(&fonts);
+    auto pick = [&fonts](std::initializer_list<const wchar_t*> families) -> const wchar_t* {
+        for (const wchar_t* family : families) {
+            UINT32 index = 0;
+            BOOL exists = FALSE;
+            if (fonts && SUCCEEDED(fonts->FindFamilyName(family, &index, &exists)) && exists) return family;
+        }
+        return L"Segoe UI";
+    };
+    const wchar_t* face = pick({ L"Segoe UI Variable Text", L"Segoe UI Variable" });
+    const wchar_t* titleFace = pick({ L"Segoe UI Variable Display", L"Segoe UI Variable" });
     hr = dwriteFactory_->CreateTextFormat(
-        L"Segoe UI",
+        face,
         nullptr,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
-        16.0f,
+        13.0f,
         L"en-us",
         &titleTextFormat_
     );
     ThrowIfFailed(hr, "CreateTextFormat (title)");
 
     // Status card: centered title, body and key hints
-    auto centered = [this](float size, DWRITE_FONT_WEIGHT weight, ComPtr<IDWriteTextFormat>& out,
-                           const char* what) {
-        HRESULT r = dwriteFactory_->CreateTextFormat(L"Segoe UI", nullptr, weight,
+    auto centered = [this](const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
+                           ComPtr<IDWriteTextFormat>& out, const char* what) {
+        HRESULT r = dwriteFactory_->CreateTextFormat(family, nullptr, weight,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &out);
         ThrowIfFailed(r, what);
         out->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     };
-    centered(30.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, statusTitleFormat_, "CreateTextFormat (status title)");
-    centered(19.0f, DWRITE_FONT_WEIGHT_NORMAL, statusBodyFormat_, "CreateTextFormat (status body)");
-    centered(14.0f, DWRITE_FONT_WEIGHT_NORMAL, statusFooterFormat_, "CreateTextFormat (status footer)");
+    centered(titleFace, 26.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, statusTitleFormat_, "CreateTextFormat (status title)");
+    centered(face, 16.0f, DWRITE_FONT_WEIGHT_NORMAL, statusBodyFormat_, "CreateTextFormat (status body)");
+    centered(face, 13.0f, DWRITE_FONT_WEIGHT_NORMAL, statusFooterFormat_, "CreateTextFormat (status footer)");
+    centered(face, 15.0f, DWRITE_FONT_WEIGHT_NORMAL, noticeFormat_, "CreateTextFormat (notice)");
 
     // The list of Macs (DEVICES.md D1): one line per row, centred in its
     // height; a name too long for the row ends in "…"
-    auto rowFormat = [this](float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT alignment,
-                            ComPtr<IDWriteTextFormat>& out, const char* what) {
-        HRESULT r = dwriteFactory_->CreateTextFormat(L"Segoe UI", nullptr, weight,
+    auto rowFormat = [this, face](float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT alignment,
+                                  ComPtr<IDWriteTextFormat>& out, const char* what) {
+        HRESULT r = dwriteFactory_->CreateTextFormat(face, nullptr, weight,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &out);
         ThrowIfFailed(r, what);
         out->SetTextAlignment(alignment);
         out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     };
-    rowFormat(18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, statusRowFormat_,
+    rowFormat(16.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, statusRowFormat_,
               "CreateTextFormat (list name)");
-    rowFormat(15.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, statusRowDetailFormat_,
+    rowFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, statusRowDetailFormat_,
               "CreateTextFormat (list detail)");
-    rowFormat(15.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, statusRowKeyFormat_,
+    rowFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, statusRowKeyFormat_,
               "CreateTextFormat (list number)");
     if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(statusRowFormat_.Get(), &statusRowEllipsis_))) {
         const DWRITE_TRIMMING trimming{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
@@ -518,7 +533,7 @@ void D3D11Renderer::Resize(int width, int height) {
 // =============================================================================
 
 void D3D11Renderer::Render(float time, float frameCount, const std::wstring* overlayText,
-                           const StatusCard* status, const PointerSprite* pointer) {
+                           const StatusCard* status, const PointerSprite* pointer, const std::wstring* notice) {
     if (deviceLost_ || !rtv_) return;  // owner recreates the renderer
 
     // ── 1. Update constant buffer ───────────────────────────────────────────
@@ -587,7 +602,8 @@ void D3D11Renderer::Render(float time, float frameCount, const std::wstring* ove
     // ── 4. Direct2D: status card and diagnostics overlay ───────────────────
     statusRowRects_.clear();   // DrawStatusCard records the rows it draws
     const bool wantOverlay = overlayText && !overlayText->empty();
-    if ((wantOverlay || status) && d2dContext_) {
+    const bool wantNotice = notice && !notice->empty();
+    if ((wantOverlay || wantNotice || status) && d2dContext_) {
         ComPtr<IDXGISurface> surface;
         hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&surface));
         ComPtr<ID2D1Bitmap1> d2dTarget;
@@ -608,6 +624,7 @@ void D3D11Renderer::Render(float time, float frameCount, const std::wstring* ove
             d2dContext_->SetTransform(D2D1::Matrix3x2F::Scale(uiScale_, uiScale_));
             if (status) DrawStatusCard(*status, showVideo);
             if (wantOverlay) DrawOverlay(*overlayText);
+            if (wantNotice) DrawNotice(*notice);
             d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
             d2dContext_->EndDraw();
             d2dContext_->SetTarget(nullptr);
@@ -774,17 +791,18 @@ void D3D11Renderer::DrawPointer(const PointerSprite& pointer) {
 // =============================================================================
 
 void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
-    ComPtr<ID2D1SolidColorBrush> titleBrush, bodyBrush, footerBrush, cardBrush, accentBrush;
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.97f), &titleBrush);
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.80f, 0.83f, 0.88f, 1.0f), &bodyBrush);
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.55f, 0.58f, 0.64f, 1.0f), &footerBrush);
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.12f, 0.13f, 0.16f, overVideo ? 0.88f : 1.0f), &cardBrush);
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.2f, 0.7f, 1.0f, 1.0f), &accentBrush);
+    // As Windows 11's dark dialogs: neutral greys, a thin border, no accent lines
+    ComPtr<ID2D1SolidColorBrush> titleBrush, bodyBrush, footerBrush, cardBrush, borderBrush;
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &titleBrush);
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.78f), &bodyBrush);
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.50f), &footerBrush);
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.125f, 0.125f, 0.13f, overVideo ? 0.94f : 1.0f), &cardBrush);
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), &borderBrush);
 
     // In 100 % units: the transform scales them to the screen
     const float w = width_ / uiScale_, h = height_ / uiScale_;
-    const float cardWidth = (std::min)(640.0f, w - 40.0f);
-    const float padding = 28.0f;
+    const float cardWidth = (std::min)(560.0f, w - 40.0f);
+    const float padding = 32.0f;
 
     // Measure the body so the card fits it
     ComPtr<IDWriteTextLayout> body;
@@ -797,7 +815,7 @@ void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
         body->GetMetrics(&m);
         bodyHeight = m.height;
     }
-    const float titleHeight = 44.0f;
+    const float titleHeight = 40.0f;
     // The list of Macs under the body (DEVICES.md D1); its rows get lower
     // when the window is too short for them
     const float rowCount = static_cast<float>(status.rows.size());
@@ -811,12 +829,10 @@ void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
     const float cardHeight = fixedHeight + rowHeight * rowCount;
     const float left = (w - cardWidth) / 2.0f, top = (h - cardHeight) / 2.0f;
 
-    d2dContext_->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(left, top, left + cardWidth, top + cardHeight), 14.0f, 14.0f),
-        cardBrush.Get());
-    d2dContext_->FillRectangle(D2D1::RectF(left + padding, top + padding + titleHeight + 2,
-                                           left + padding + 48.0f, top + padding + titleHeight + 4),
-                               accentBrush.Get());
+    const D2D1_ROUNDED_RECT card =
+        D2D1::RoundedRect(D2D1::RectF(left, top, left + cardWidth, top + cardHeight), 10.0f, 10.0f);
+    d2dContext_->FillRoundedRectangle(card, cardBrush.Get());
+    d2dContext_->DrawRoundedRectangle(card, borderBrush.Get(), 1.0f);
     d2dContext_->DrawText(status.title.c_str(), (UINT32)status.title.size(), statusTitleFormat_.Get(),
                           D2D1::RectF(left + padding, top + padding, left + cardWidth - padding,
                                       top + padding + titleHeight),
@@ -829,7 +845,7 @@ void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
     // The list: number, name (cut with "…"), address on the right
     ComPtr<ID2D1SolidColorBrush> highlightBrush;
     if (!status.rows.empty()) {
-        d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.2f, 0.7f, 1.0f, 0.20f), &highlightBrush);
+        d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &highlightBrush);
     }
     const float rowLeft = left + 16.0f, rowRight = left + cardWidth - 16.0f;
     const float keyWidth = 28.0f, inset = 12.0f;
@@ -841,16 +857,14 @@ void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
                                               rect.right * uiScale_, rect.bottom * uiScale_));
         if (row.highlighted && highlightBrush) {
             d2dContext_->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(rect.left, rect.top + 2.0f, rect.right, rect.bottom - 2.0f), 8.0f, 8.0f),
+                D2D1::RoundedRect(D2D1::RectF(rect.left, rect.top + 2.0f, rect.right, rect.bottom - 2.0f), 6.0f, 6.0f),
                 highlightBrush.Get());
-            d2dContext_->FillRectangle(D2D1::RectF(rect.left, rect.top + 9.0f, rect.left + 3.0f, rect.bottom - 9.0f),
-                                       accentBrush.Get());
         }
         ID2D1SolidColorBrush* nameBrush = row.highlighted ? titleBrush.Get() : bodyBrush.Get();
         if (!row.key.empty()) {
             d2dContext_->DrawText(row.key.c_str(), (UINT32)row.key.size(), statusRowKeyFormat_.Get(),
                                   D2D1::RectF(rect.left + inset, rect.top, rect.left + inset + keyWidth, rect.bottom),
-                                  row.highlighted ? accentBrush.Get() : footerBrush.Get());
+                                  row.highlighted ? titleBrush.Get() : footerBrush.Get());
         }
         // The address first: the name gets the room that is left
         float detailWidth = 0;
@@ -890,24 +904,50 @@ void D3D11Renderer::DrawOverlay(const std::wstring& text) {
     float panelWidth  = (std::max)(metrics.widthIncludingTrailingWhitespace, 400.0f) + 2 * padding;
     float panelHeight = metrics.height + titleHeight + 2 * padding;
 
-    ComPtr<ID2D1SolidColorBrush> textBrush, bgBrush, accentBrush;
+    ComPtr<ID2D1SolidColorBrush> textBrush, bgBrush, dimBrush;
     d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f), &textBrush);
     d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.70f), &bgBrush);
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.2f, 0.7f, 1.0f, 0.95f), &accentBrush);
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f), &dimBrush);
 
     d2dContext_->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(margin, margin, margin + panelWidth, margin + panelHeight), 6.0f, 6.0f),
+        D2D1::RoundedRect(D2D1::RectF(margin, margin, margin + panelWidth, margin + panelHeight), 8.0f, 8.0f),
         bgBrush.Get());
-    const wchar_t* title = L"Diagnostics   F2 hide · F11 fullscreen · Esc quit";
+    const wchar_t* title = L"Diagnostics  ·  F2 hides them";
     d2dContext_->DrawText(title, static_cast<UINT32>(wcslen(title)), titleTextFormat_.Get(),
-                          D2D1::RectF(margin + padding, margin + 6, margin + panelWidth - padding,
+                          D2D1::RectF(margin + padding, margin + 7, margin + panelWidth - padding,
                                       margin + titleHeight + 4),
-                          accentBrush.Get());
-    d2dContext_->DrawLine(D2D1::Point2F(margin + padding, margin + titleHeight + 6),
-                          D2D1::Point2F(margin + panelWidth - padding, margin + titleHeight + 6),
-                          accentBrush.Get(), 0.5f);
+                          dimBrush.Get());
     d2dContext_->DrawTextLayout(D2D1::Point2F(margin + padding, margin + titleHeight + padding),
                                 layout.Get(), textBrush.Get());
+}
+
+void D3D11Renderer::DrawNotice(const std::wstring& text) {
+    // A small dark panel at the top centre, as wide as the text (at most two
+    // thirds of the screen)
+    const float w = width_ / uiScale_, h = height_ / uiScale_;
+    const float padX = 18.0f, padY = 10.0f, top = 18.0f;
+    const float maxText = (std::max)(200.0f, w * 2.0f / 3.0f - 2 * padX);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwriteFactory_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), noticeFormat_.Get(),
+                                                maxText, h, &layout))) {
+        return;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    layout->GetMetrics(&metrics);
+    const float textWidth = (std::min)(maxText, metrics.widthIncludingTrailingWhitespace + 1.0f);
+    layout->SetMaxWidth(textWidth);   // centred lines within the panel
+    layout->GetMetrics(&metrics);
+    const float panelW = textWidth + 2 * padX, panelH = metrics.height + 2 * padY;
+    const float left = (w - panelW) / 2.0f;
+    ComPtr<ID2D1SolidColorBrush> textBrush, bgBrush, borderBrush;
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f), &textBrush);
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.13f, 0.13f, 0.14f, 0.92f), &bgBrush);
+    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &borderBrush);
+    const D2D1_ROUNDED_RECT panel =
+        D2D1::RoundedRect(D2D1::RectF(left, top, left + panelW, top + panelH), 8.0f, 8.0f);
+    d2dContext_->FillRoundedRectangle(panel, bgBrush.Get());
+    d2dContext_->DrawRoundedRectangle(panel, borderBrush.Get(), 1.0f);
+    d2dContext_->DrawTextLayout(D2D1::Point2F(left + padX, top + padY), layout.Get(), textBrush.Get());
 }
 
 // =============================================================================

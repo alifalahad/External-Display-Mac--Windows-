@@ -7,6 +7,7 @@
 // Portable except the last part: builds with MSVC and with clang/gcc anywhere.
 // =============================================================================
 
+#include "Input/EdgePush.h"
 #include "Input/Pointer.h"
 #include "Network/Protocol.h"
 
@@ -321,8 +322,23 @@ static void TestWindowsCursor() {
 }
 #endif
 
+/// The mouse pushed against an edge the pointer cannot pass (the Mac's Dock)
+static void TestEdgePush() {
+    std::printf("Edges: a push where the pointer is stuck goes to the Mac\n");
+    // Full screen on one monitor: stuck at every edge
+    EdgePush p = FindEdgePush(960, 1079, 1920, 1080, 3, 40, true, true, true, true);
+    CHECK(p.x == 0 && p.y == 40 && p.any());                                             // pushing down at the bottom
+    CHECK(!FindEdgePush(960, 500, 1920, 1080, 0, 40, true, true, true, true).any());      // in the middle: moves
+    CHECK(!FindEdgePush(960, 1079, 1920, 1080, 0, -5, true, true, true, true).any());     // up again: no push
+    CHECK(!FindEdgePush(960, 1079, 1920, 1080, 0, 40, true, true, true, false).any());    // another monitor below
+    p = FindEdgePush(0, 1079, 1920, 1080, -7, 9, true, true, true, true);                // the corner
+    CHECK(p.x == -7 && p.y == 9);
+    CHECK(FindEdgePush(1919, 0, 1920, 1080, 5, -2, true, true, true, true).y == -2);      // the top right corner
+}
+
 int main() {
     TestWireLayout();
+    TestEdgePush();
     TestHostileInput();
     TestResample();
     TestPlacement();

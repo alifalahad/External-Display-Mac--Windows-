@@ -5,7 +5,7 @@
 // Creates a borderless popup window covering the entire primary monitor.
 // Supports F11 to toggle between fullscreen and windowed mode.
 // F2 to toggle stats overlay. F6 the Mac's screens (SCREENS.md S4) or the list of
-// Macs. F10 the second screen (S6). ESC to exit.
+// Macs. F10 the second screen (S6). ESC asks whether to exit; Alt+F4 exits.
 // SCREENS.md S6: the second screen is a window of its own on another monitor
 // (Role::SecondScreen): closing it is a request the app handles, and it never
 // ends the message loop.
@@ -101,9 +101,11 @@ public:
     bool TakePairedMacsRequest() { bool r = pairedMacsRequested_; pairedMacsRequested_ = false; return r; }
     /// F9: ask the Mac for its mouse and keyboard (SCREENS.md S3); never sent to the Mac as a key
     bool TakeControlRequest()    { bool r = controlRequested_; controlRequested_ = false; return r; }
+    /// Esc: the app asks before it quits (its own key: never sent to the Mac)
+    bool TakeEscapeRequest()     { bool r = escapeRequested_; escapeRequested_ = false; return r; }
     /// F10: the second screen on or off (SCREENS.md S6); never sent to the Mac as a key
     bool TakeSecondScreenToggle() { bool r = secondScreenToggle_; secondScreenToggle_ = false; return r; }
-    /// SecondScreen: Esc or Alt+F4 in it. The window stays: the app decides.
+    /// SecondScreen: Alt+F4 in it (or the taskbar). The window stays: the app decides.
     bool TakeCloseRequest()      { bool r = closeRequested_; closeRequested_ = false; return r; }
     Role GetRole() const         { return role_; }
     /// S6: onto that monitor — full screen over it, or windowed in its middle
@@ -129,13 +131,16 @@ private:
     RECT WindowedRectOn(const RECT& monitor) const;
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    /// The mouse itself moved (raw input), also when the pointer is stuck at an
+    /// edge of the screen: a push there goes to the Mac (the Dock; EdgePush.h)
+    void OnRawMouse(int dx, int dy);
 
     HWND hwnd_       = nullptr;
     int  width_      = 0;
     int  height_     = 0;
     bool fullscreen_ = true;
     bool resized_    = false;
-    bool showStats_  = true;
+    bool showStats_  = false;   // F2: the diagnostics
     bool resumed_    = false;
 
     void AddListInput(const ListInput& input);
@@ -154,6 +159,7 @@ private:
     bool controlRequested_ = false;
     bool secondScreenToggle_ = false;
     bool closeRequested_ = false;
+    bool escapeRequested_ = false;
     Role role_ = Role::Main;
     const wchar_t* className_ = kClassName;
 

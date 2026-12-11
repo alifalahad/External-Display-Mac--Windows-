@@ -71,8 +71,10 @@ public:
     // Render one frame: video (or test pattern when there is neither video nor
     // a status card), optional status card, optional diagnostics text,
     // optional pointer on top. Presents with VSync. Call WaitForFrameSlot() first.
+    /// notice: a short message over everything, top centre (ReceiverApp::showNotice)
     void Render(float time, float frameCount, const std::wstring* overlayText = nullptr,
-                const StatusCard* status = nullptr, const PointerSprite* pointer = nullptr);
+                const StatusCard* status = nullptr, const PointerSprite* pointer = nullptr,
+                const std::wstring* notice = nullptr);
 
     // ── Display path (docs/SMOOTHNESS.md, step 3) ──
     // Status card and overlay size: DPI / 96. Returns true when it changed.
@@ -178,6 +180,7 @@ private:
     ComPtr<IDWriteFactory>         dwriteFactory_;
     ComPtr<IDWriteTextFormat>      statsTextFormat_;
     ComPtr<IDWriteTextFormat>      titleTextFormat_;
+    ComPtr<IDWriteTextFormat>      noticeFormat_;            // the notice over the picture
     ComPtr<IDWriteTextFormat>      statusTitleFormat_;
     ComPtr<IDWriteTextFormat>      statusBodyFormat_;
     ComPtr<IDWriteTextFormat>      statusFooterFormat_;
@@ -188,6 +191,7 @@ private:
     std::vector<D2D1_RECT_F>       statusRowRects_;          // as drawn, window pixels
     void DrawStatusCard(const StatusCard& status, bool overVideo);
     void DrawOverlay(const std::wstring& text);
+    void DrawNotice(const std::wstring& text);
     ComPtr<ID2D1SolidColorBrush>   textBrush_;
     ComPtr<ID2D1SolidColorBrush>   bgBrush_;
     ComPtr<ID2D1SolidColorBrush>   accentBrush_;

@@ -146,6 +146,18 @@ void ReceiverApp::handleListInput() {
     // the new list, and without a list everything is dropped
     for (const Window::ListInput& input : window_.TakeListInput()) {
         using Kind = Window::ListInput::Kind;
+        if (confirmingQuit_) {   // Esc's question: Enter or a click on Quit; anything else stays
+            if (input.kind == Kind::Key) {
+                answerQuit(input.key == VK_RETURN);
+            } else if (input.kind == Kind::Click) {
+                const int row = statusRowAt(input.x, input.y);
+                if (row == 0) answerQuit(true);
+                else if (row == 1) answerQuit(false);
+            } else if (input.kind == Kind::ChooseMac) {
+                answerQuit(false);
+            }
+            continue;
+        }
         if (input.kind == Kind::ChooseMac) {   // F6
             if (options_.testPattern) continue;
             if (isSecondScreen()) {   // S6: its own list of screens; the Macs are the first screen's
@@ -603,7 +615,7 @@ void ReceiverApp::updateRights(int64_t nowUs) {
             if (mayControl && input_->isEnabled()) resumeInput_ = true;   // watching: back on once this PC has control
             input_->setEnabled(false);
         }
-        window_.SetInputCapture(control && !choosingScreen_ ? input_.get() : nullptr);   // S4: not while F6's list is up
+        refreshInputCapture();   // S4: not while F6's list is up
         if (changed && control && (resumeInput_ || askedForControl_) && input_) {
             // S2: the PC that controlled the Mac left; S3: also this PC's F9
             resumeInput_ = false;
@@ -696,7 +708,7 @@ bool ReceiverApp::openScreenList() {
     const StreamReceiver::ScreensInfo list = receiver_->screens();
     if (!list.known || !list.mayWatch) return false;   // as before S4: F6 is the list of Macs
     choosingScreen_ = true;
-    window_.SetInputCapture(nullptr);   // keys and clicks are for the list now, not the Mac
+    refreshInputCapture();   // keys and clicks are for the list now, not the Mac
     buildScreenRows();
     screenHighlight_ = 0;
     for (size_t i = 0; i < screenRows_.size(); i++) {
@@ -710,7 +722,7 @@ bool ReceiverApp::openScreenList() {
 void ReceiverApp::closeScreenList() {
     if (!choosingScreen_) return;
     choosingScreen_ = false;
-    window_.SetInputCapture(controlAllowed_.load() ? input_.get() : nullptr);
+    refreshInputCapture();
     lastStatusUs_ = 0;
     forceRender_ = true;
 }
@@ -965,6 +977,7 @@ std::string ReceiverApp::endSession() {
     controlSinceUs_ = 0;
     askedForControl_ = false;
     choosingScreen_ = false;   // S4: input_ is gone; the next Mac sends its own list
+    confirmingQuit_ = false;
     screenRows_.clear();
     screenRowIds_.clear();
     watchSerial_ = 0;
@@ -1121,7 +1134,7 @@ void ReceiverApp::connectTo(const FoundMac& mac, const std::string& label) {
     input_->setSendCallback([this](const exdp::InputEventPayload& evt) {
         if (receiver_) receiver_->sendInputEvent(evt);
     });
-    window_.SetInputCapture(input_.get());
+    refreshInputCapture();
 
     if (!isSecondScreen()) {   // S6: one PC, one clipboard: the first screen's connection carries it
         clipboard_ = std::make_unique<ClipboardSync>();
@@ -1352,6 +1365,7 @@ bool ReceiverApp::step() {
     }
 
     handleStreamRestart();
+    handleQuitQuestion();   // Esc
     updateFinding();
     handleRenameRequest();
     handlePairingPrompt();
@@ -1512,6 +1526,7 @@ void ReceiverApp::setNote(const std::string& note) {
 }
 
 AppPhase ReceiverApp::currentPhase() const {
+    if (confirmingQuit_) return AppPhase::ConfirmQuit;   // Esc: over whatever is shown
     if (!receiver_) {
         if (goodbye_) return AppPhase::ForgettingMac;   // D6
         if (chooser_ && forgetPending_) return AppPhase::ConfirmForget;
@@ -1563,7 +1578,8 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         }
         if (phase != AppPhase::WaitingForApproval) codeSent_ = false;   // approved, or the connection dropped
         // D6: the picture appears on a view-only PC: say so once (not each time F6's list closes)
-        if (phase == AppPhase::Streaming && !controlAllowed_.load() && lastPhase_ != AppPhase::ChoosingScreen) {
+        if (phase == AppPhase::Streaming && !controlAllowed_.load() && lastPhase_ != AppPhase::ChoosingScreen &&
+            lastPhase_ != AppPhase::ConfirmQuit) {
             showNotice(watchingNotice(), nowUs);
         }
         lastPhase_ = phase;
@@ -1581,7 +1597,8 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
     }
     // The list follows every key, click and Mac at once; the other texts
     // change by the second
-    const bool live = phase == AppPhase::Choosing || phase == AppPhase::ChoosingScreen;
+    const bool live = phase == AppPhase::Choosing || phase == AppPhase::ChoosingScreen ||
+                      phase == AppPhase::ConfirmQuit;
     if (!showStatus_ || (!live && nowUs - lastStatusUs_ < 1'000'000)) return;
 
     StatusInputs in;
@@ -1636,7 +1653,7 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
                                                                                          : PairAgainWhy::MacForgotUs;
         if (!question.macName.empty()) in.macName = question.macName;
     }
-    in.secondScreen = isSecondScreen();               // S6
+    in.secondScreen = isSecondScreen() || (phase == AppPhase::ConfirmQuit && secondApp_ != nullptr);   // S6
     in.macBusy = receiver_ && receiver_->macBusy();   // D4: shown while connecting again
     in.stoppedByMac = receiver_ && receiver_->stoppedByMac();   // S5
     if (phase == AppPhase::DisplayElsewhere && receiver_) {
@@ -1871,23 +1888,13 @@ void ReceiverApp::renderIfNeeded(int64_t& nowUs) {
     waitingForSlot_ = false;
     decodePending();
 
-    // A notice shows above the diagnostics too (F2 is on at the start): what
-    // F9, F10 or the Mac just did must be seen
-    std::wstring noticeAndStats;
-    const std::wstring* overlay = window_.ShowStats() ? &overlayText_ : nullptr;
-    if (noticeUntilUs_ > nowUs) {
-        if (overlay) {
-            noticeAndStats = notice_ + L"\n\n" + overlayText_;
-            overlay = &noticeAndStats;
-        } else {
-            overlay = &notice_;
-        }
-    }
     float elapsed = std::chrono::duration<float>(std::chrono::high_resolution_clock::now() - startTime_).count();
     const int64_t renderStartUs = PipelineClock::NowUs();
-    renderer_->Render(elapsed, static_cast<float>(frameCounter_), overlay,
+    renderer_->Render(elapsed, static_cast<float>(frameCounter_),
+                      window_.ShowStats() ? &overlayText_ : nullptr,
                       showStatus_ ? &status_ : nullptr,
-                      spriteShown_ ? &sprite_ : nullptr);
+                      spriteShown_ ? &sprite_ : nullptr,
+                      noticeUntilUs_ > nowUs ? &notice_ : nullptr);   // top centre, also over the diagnostics
     nowUs = PipelineClock::NowUs();
     metrics_.onRender((nowUs - renderStartUs) / 1000.0);
     frameCounter_++;
@@ -2101,8 +2108,10 @@ void ReceiverApp::updateSecondScreen(int64_t nowUs) {
     // F10, on either screen
     bool toggled = window_.TakeSecondScreenToggle();
     if (secondWindow_ && secondWindow_->TakeSecondScreenToggle()) toggled = true;
-    // Esc or Alt+F4 on the second screen end the receiver, as on the first
-    if (secondWindow_ && secondWindow_->TakeCloseRequest()) PostMessageW(window_.GetHandle(), WM_CLOSE, 0, 0);
+    // Alt+F4 on the second screen, or Quit after Esc there, end the receiver
+    if ((secondWindow_ && secondWindow_->TakeCloseRequest()) || (secondApp_ && secondApp_->quitRequested_)) {
+        PostMessageW(window_.GetHandle(), WM_CLOSE, 0, 0);
+    }
     if (options_.testPattern) return;
     if (toggled) {
         settings_.secondScreen = !settings_.secondScreen;
@@ -2281,6 +2290,35 @@ void ReceiverApp::syncInputAcrossScreens() {
     input_->setEnabled(on);
     secondApp_->input_->setEnabled(on);
     secondInputWasOn_ = on;
+}
+
+void ReceiverApp::refreshInputCapture() {
+    window_.SetInputCapture(input_ && controlAllowed_.load() && !choosingScreen_ && !confirmingQuit_ ? input_.get()
+                                                                                                   : nullptr);
+}
+
+void ReceiverApp::handleQuitQuestion() {
+    if (!window_.TakeEscapeRequest()) return;
+    if (options_.testPattern || options_.benchSeconds > 0) {   // a test run: no question
+        PostMessageW(window_.GetHandle(), WM_CLOSE, 0, 0);
+        return;
+    }
+    confirmingQuit_ = !confirmingQuit_;   // Esc again: stay
+    refreshInputCapture();
+    lastStatusUs_ = 0;
+    forceRender_ = true;
+    if (confirmingQuit_) LOG_DEBUG("Main") << "Esc: asking whether to quit";
+}
+
+void ReceiverApp::answerQuit(bool quit) {
+    confirmingQuit_ = false;
+    refreshInputCapture();
+    lastStatusUs_ = 0;
+    forceRender_ = true;
+    if (!quit) return;
+    LOG_INFO("Main") << "Quit (Esc, then Enter or a click)";
+    quitRequested_ = true;
+    if (!isSecondScreen()) PostMessageW(window_.GetHandle(), WM_CLOSE, 0, 0);   // else the first screen closes
 }
 
 bool ReceiverApp::secondScreenFailed(std::string& why) const {

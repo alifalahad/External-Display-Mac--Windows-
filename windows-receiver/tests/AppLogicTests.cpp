@@ -809,7 +809,7 @@ static void TestStatusTexts() {
     in.phase = AppPhase::WaitingForApproval;
     CHECK(Contains(BuildStatus(in).body, "Click Pair") && Contains(BuildStatus(in).footer, "F6"));
     in.phase = AppPhase::WaitingForPicture;
-    CHECK(Contains(BuildStatus(in).body, "Start Capture") && Contains(BuildStatus(in).footer, "F6"));
+    CHECK(Contains(BuildStatus(in).body, "click Start in the Mac app") && Contains(BuildStatus(in).footer, "F6"));
     in.phase = AppPhase::Disconnected;
     CHECK(Contains(BuildStatus(in).body, "Esc") && Contains(BuildStatus(in).body, "F6"));
     in.phase = AppPhase::Streaming;
@@ -973,6 +973,13 @@ static void TestSecondMonitor() {
     in.phase = AppPhase::Streaming;
     card = BuildStatus(in);
     CHECK(card.title.empty());                      // the picture: no card
+    in.phase = AppPhase::ConfirmQuit;               // Esc asks first, on both monitors
+    card = BuildStatus(in);
+    CHECK(card.title == "Quit External Display?" && card.rows.size() == 2 && card.rows[0].highlighted);
+    CHECK(card.rows[0].detail == "Enter" && card.rows[1].detail == "Esc" && Contains(card.body, "Both"));
+    in.secondScreen = false;
+    card = BuildStatus(in);
+    CHECK(card.title == "Quit External Display?" && !Contains(card.body, "Both"));
     in.phase = AppPhase::Connecting;
     in.secondScreen = false;                        // the first screen as before
     card = BuildStatus(in);

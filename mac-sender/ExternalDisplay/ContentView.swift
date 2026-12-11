@@ -1,12 +1,15 @@
 // =============================================================================
 // ContentView.swift — Main UI for the Mac sender
 // =============================================================================
-// Start/stop sharing, the screens the PCs show (SCREENS.md S2: a screen for
-// each PC, or one PC at a time), a preview, and real-time statistics.
-// SCREENS.md S5: the list of screens is the hub — each screen's numbers, who
-// has the mouse and keyboard, who watches, the encoder's load, and per screen
-// Move the front window here, Give the mouse and keyboard, Show in Displays
-// settings, Stop this screen; and whether the Mac stays awake for its PCs.
+// Like any Mac app: a toolbar (Start/Stop, Paired PCs, Settings), the everyday
+// switches in the Settings window (⌘,; SettingsView), and one status line at
+// the bottom with Details on demand. Above them, only when there is something
+// to say: pairing, questions, who moved what. In the middle the screens the
+// PCs show (SCREENS.md S2: a screen for each PC, or one PC at a time) and a
+// preview. SCREENS.md S5: the list of screens is the hub — each screen's
+// numbers, who has the mouse and keyboard, who watches, and per screen Move
+// the front window here, Mirror this Mac's screen, Give the mouse and
+// keyboard, Show in Displays settings, Stop this screen.
 // =============================================================================
 
 import SwiftUI
@@ -15,61 +18,37 @@ import ScreenCaptureKit
 struct ContentView: View {
     @ObservedObject var engine: ScreenCaptureEngine         // owned by the app (D6: two windows)
     @Environment(\.openWindow) private var openWindow
-    @AppStorage("diagnosticsLogging") private var diagnosticsLogging = false
-
-    // The size of a PC's screen when its app does not say one (and of the
-    // screen with one PC at a time)
-    private let resolutionPresets: [(String, Int, Int)] = [
-        ("1920×1080 (Full HD)", 1920, 1080),
-        ("1536×864", 1536, 864),
-        ("1366×768", 1366, 768),
-        ("2560×1440 (QHD)", 2560, 1440),
-        ("2560×1600", 2560, 1600),
-        ("1920×1200", 1920, 1200),
-    ]
-    @State private var editingName = false     // "Name shown on PCs" (DEVICES.md D2)
-    @State private var nameDraft = ""
+    @State private var showDetails = false
     @State private var stopping: ScreenInfo?   // S5: "Stop this screen?" asked
 
     var body: some View {
         VStack(spacing: 0) {
-            // ── Toolbar ─────────────────────────────────────────────────────
-            toolbar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.ultraThinMaterial)
+            events
+
+            screensSection
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
 
             Divider()
 
-            // ── The screens the PCs show (SCREENS.md S2) ────────────────────
-            screensBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Color(nsColor: .controlBackgroundColor))
-
-            Divider()
-
-            // ── Preview ─────────────────────────────────────────────────────
             preview
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
-            // ── Quality, privacy and diagnostics controls ───────────────────
-            controlsBar
-                .padding(.horizontal, 16)
+            if showDetails {
+                detailsPanel
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                Divider()
+            }
+            statusBar
+                .padding(.horizontal, 20)
                 .padding(.vertical, 8)
-                .background(Color(nsColor: .controlBackgroundColor))
-
-            Divider()
-
-            // ── Stats Bar ───────────────────────────────────────────────────
-            statsBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial)
         }
-        .frame(minWidth: 800, minHeight: 600)
+        .frame(minWidth: 720, minHeight: 520)
+        .navigationTitle(AppInstance.number == 1 ? "External Display" : "External Display — copy \(AppInstance.number)")
+        .toolbar { toolbarContent }
         .task {
             await engine.refreshDisplays()
         }
@@ -80,229 +59,168 @@ struct ContentView: View {
         }
     }
 
-    // ── Controls (Phase 18) ─────────────────────────────────────────────────
+    // ── Toolbar ─────────────────────────────────────────────────────────────
 
-    /// Two rows: the quality, then sharing and devices. In one row, at the
-    /// window's minimum width SwiftUI squeezed the texts to a letter per line.
-    private var controlsBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            qualityRow
-            devicesRow
-        }
-    }
-
-    private var qualityRow: some View {
-        HStack(spacing: 14) {
-            Text("Quality")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Picker("Quality", selection: $engine.qualityPreset) {
-                ForEach(QualityPreset.allCases) { preset in
-                    Text(preset.rawValue).tag(preset)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 320)
-            .help("Adaptive quality follows the network, up to this preset's limit")
-            Text(engine.qualityPreset.summary)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
-            if engine.isCapturing {
-                // What runs now, and why (docs/SMOOTHNESS.md, step 7)
-                Text("now " + engine.frameRateNote)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help("120 FPS needs the High preset, a PC screen at 120 Hz or more, and an encoder that keeps up at this size")
-            }
-
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var devicesRow: some View {
-        HStack(spacing: 14) {
-            Toggle("Share clipboard", isOn: $engine.shareClipboard)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.caption)
-                .fixedSize()
-                .help("Copy and paste between the Mac and the PC (text). Off: nothing is shared either way")
-
-            Toggle("Preview while streaming", isOn: $engine.previewWhileStreaming)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.caption)
-                .fixedSize()
-                .help("The preview copies frames from the GPU; leave it off to save CPU and battery")
-
-            Toggle("Keep the Mac awake for its PCs", isOn: $engine.keepAwakeForPCs)   // SCREENS.md S5
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.caption)
-                .fixedSize()
-                .help("While a PC is connected, this Mac does not go to sleep when idle, also when the PCs only "
-                      + "watch" + (KeepAwake.screensStopWhenDisplaySleeps ? ", and its own screen stays on while a PC "
-                                   + "shows a screen (the PCs' screens stop while it sleeps). This Mac then does not lock "
-                                   + "by itself: lock it (⌃⌘Q) when you leave it." : ".")
-                      + " Closing the lid still puts a MacBook to sleep.")
-
-            Spacer(minLength: 8)
-
+    @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
             Button {
-                nameDraft = engine.identity.chosenName.isEmpty ? engine.identity.computerName
-                                                               : engine.identity.chosenName
-                editingName = true
-            } label: {
-                Label(engine.identity.name, systemImage: "laptopcomputer")
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .buttonStyle(.borderless)
-            .frame(maxWidth: 220, alignment: .trailing)   // a long name gives way, never the other controls
-            .help("The name PCs show for this Mac. Click to change it.")
-            .popover(isPresented: $editingName, arrowEdge: .top) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Name shown on PCs")
-                        .font(.headline)
-                    TextField(engine.identity.computerName, text: $nameDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 280)
-                        .onSubmit {
-                            engine.setMacName(nameDraft)
-                            editingName = false
-                        }
-                    Text("Empty: the computer's name. PCs tell two Macs with the same name apart by "
-                         + "this Mac's ID, \(engine.identity.shortTag)….")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(width: 280, alignment: .leading)
-                    HStack {
-                        Spacer()
-                        Button("Cancel") { editingName = false }
-                        Button("Save") {
-                            engine.setMacName(nameDraft)
-                            editingName = false
-                        }
-                        .keyboardShortcut(.defaultAction)
+                Task {
+                    if engine.isCapturing {
+                        engine.stopCapture()
+                    } else {
+                        await engine.startCapture()
                     }
                 }
-                .padding(14)
-            }
-
-            // DEVICES.md D5: unknown PCs pair only after this
-            Button {
-                if engine.sender.pairingStatus.open {
-                    engine.sender.closePairing()
-                } else {
-                    engine.sender.openPairing()
-                }
             } label: {
-                if engine.sender.pairingStatus.open {
-                    Label("Pairing open", systemImage: "antenna.radiowaves.left.and.right")
-                        .font(.caption)
-                } else {
-                    Label("Pair a new PC…", systemImage: "plus.circle")
-                        .font(.caption)
-                }
+                Label(engine.isCapturing ? "Stop" : "Start",
+                      systemImage: engine.isCapturing ? "stop.fill" : "play.fill")
+                    .labelStyle(.titleAndIcon)
             }
-            .buttonStyle(.borderless)
-            .fixedSize()
-            .help(engine.sender.pairingStatus.open
-                  ? "A new PC may pair now. Click to close pairing."
-                  : "Let a new PC pair: open for 2 minutes, or until one PC is paired")
-
+            .disabled(!engine.isCapturing && engine.availableDisplays.isEmpty)
+            .help(engine.isCapturing ? "Stop sharing: the PCs disconnect and their screens go"
+                                     : "Share this Mac: PCs connect, pair, and get screens")
+        }
+        ToolbarItem(placement: .automatic) {
+            // DEVICES.md D5: unknown PCs pair only after "Pair a new PC…"
             Menu {
+                Button(engine.sender.pairingStatus.open ? "Close Pairing" : "Pair a New PC…") {
+                    if engine.sender.pairingStatus.open {
+                        engine.sender.closePairing()
+                    } else {
+                        engine.sender.openPairing()
+                    }
+                }
                 Button("Paired PCs…") { openWindow(id: PairedPCsView.windowId) }
-                Button("Pair a new PC…") { engine.sender.openPairing() }
                 Divider()
                 Button("Security Events…") { SecurityLog.show() }
             } label: {
-                Label("Paired PCs (\(engine.pairingManager.pairedDevices.count))", systemImage: "lock.laptopcomputer")
-                    .font(.caption)
+                Label("PCs (\(engine.pairingManager.pairedDevices.count))", systemImage: "laptopcomputer")
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Receivers that may connect without a new pairing, and what each may do")
+            .help("The PCs that may connect, and what each may do")
+        }
+        ToolbarItem(placement: .automatic) {
+            settingsButton
+        }
+    }
 
-            Menu {
-                Toggle("Diagnostics logging (more detail)", isOn: $diagnosticsLogging)
-                Button("Show Log in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Log.filePath)])
-                }
-                Button("Show Security Events") { SecurityLog.show() }
+    /// ⌘, opens the same window
+    @ViewBuilder private var settingsButton: some View {
+        if #available(macOS 14.0, *) {
+            SettingsLink {
+                Label("Settings", systemImage: "gearshape")
+            }
+            .help("Quality, clipboard, staying awake, this Mac's name")
+        } else {
+            Button {
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             } label: {
-                Image(systemName: "doc.text.magnifyingglass")
+                Label("Settings", systemImage: "gearshape")
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Logs: \(Log.filePath)")
-            .onChange(of: diagnosticsLogging) { enabled in
-                Log.diagnosticsEnabled = enabled
+            .help("Quality, clipboard, staying awake, this Mac's name")
+        }
+    }
+
+    // ── What needs an answer or just happened ───────────────────────────────
+
+    /// Nothing to say: nothing shown
+    private var events: some View {
+        VStack(spacing: 0) {
+            // The usual port is held by another program (DEVICES.md D8)
+            if let note = engine.sender.portNote {
+                eventRow { statusLine(icon: "exclamationmark.triangle", tint: .orange, text: note) { EmptyView() } }
             }
+            // The PC that showed the display lost its connection (D8)
+            if let kept = engine.sender.displayKeptFor {
+                eventRow {
+                    statusLine(icon: "arrow.triangle.2.circlepath", tint: .secondary,
+                               text: "‘\(kept)’ lost its connection. The display is kept for it for up to "
+                                     + "\(Int(ConnectionPolicy.keepForSeconds)) s, so that it comes back there.") { EmptyView() }
+                }
+            }
+            // A pairing request (protocol v2)
+            if let request = engine.pairingManager.request {
+                eventRow {
+                    PairingRequestView(request: request,
+                                       onPair: { engine.pairingManager.approve() },
+                                       onNotMine: { engine.pairingManager.reject() })
+                        .padding(.vertical, 6)
+                }
+            }
+            // Pairing open, closed after failures, or an unknown PC (DEVICES.md D5)
+            if hasPairingStatus {
+                eventRow { pairingStatusRow }
+            }
+            // May this PC connect / take the display; who connected (DEVICES.md D6)
+            if let question = engine.sender.question {
+                eventRow { questionRow(question) }
+            }
+            if let notice = engine.sender.deviceNotice {
+                eventRow {
+                    statusLine(icon: "person.crop.circle.badge.checkmark", tint: .secondary,
+                               text: notice.text + " " + notice.at.formatted(date: .omitted, time: .shortened)) {
+                        Button("Paired PCs…") { openWindow(id: PairedPCsView.windowId) }
+                        Button {
+                            engine.sender.dismissDeviceNotice()
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Hide this line")
+                    }
+                }
+            }
+            // The display moved to another PC (DEVICES.md D4)
+            if let handoff = engine.sender.handoff {
+                eventRow { handoffNotice(handoff) }
+            }
+            // The mouse and keyboard moved to another PC (SCREENS.md S3)
+            if let notice = engine.sender.controlNotice {
+                eventRow { controlNotice(notice) }
+            }
+        }
+    }
+
+    /// One message, with a line under it
+    private func eventRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            content()
+                .padding(.horizontal, 20)
+                .padding(.vertical, 6)
+            Divider()
         }
     }
 
     // ── Screens (SCREENS.md S2) ─────────────────────────────────────────────
 
-    private var screensBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
-                Image(systemName: engine.screens.isEmpty ? "rectangle.on.rectangle" : "display.2")
-                    .font(.title3)
-                    .foregroundStyle(engine.screens.isEmpty ? .secondary : Color.green)
+    private var screensSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
                 Picker("Screens", selection: $engine.screenForEachPC) {
                     Text("A screen for each PC").tag(true)
                     Text("One PC at a time").tag(false)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 330)
+                .fixedSize()
                 .help("A screen for each PC: every PC that connects gets a screen of its own, up to "
                       + "\(ScreenPlan.maxScreens). One PC at a time: the others wait (Enter on a PC moves the "
                       + "display there). Changing it reconnects the PCs.")
-                Spacer(minLength: 8)
-                Picker("Size:", selection: sizeSelection) {
-                    ForEach(0..<resolutionPresets.count, id: \.self) { i in
-                        Text(resolutionPresets[i].0).tag(i)
-                    }
-                }
-                .frame(maxWidth: 260)
-                .help(engine.screenForEachPC
-                      ? "For a PC whose app does not say its screen's size. A PC that says it gets its own size."
-                      : "The size of the screen the PCs show")
+                Spacer(minLength: 12)
+                if !engine.screens.isEmpty { hubSummary }   // S5
             }
-            if engine.screens.isEmpty {
-                Text(verbatim: engine.isCapturing
-                     ? "No PC shows a screen yet. On a PC, start the receiver and choose ‘\(engine.identity.name)’."
-                     : "Press Start: then every PC that connects gets "
-                       + (engine.screenForEachPC ? "a screen of its own." : "the screen, one PC at a time."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                hubSummary   // S5
+            if !engine.screens.isEmpty {
                 ForEach(engine.screens) { screen in
                     ScreenRowView(screen: screen,
                                   moveHere: { engine.moveFrontWindow(to: screen) },
                                   giveControl: { engine.giveControl(to: screen) },
                                   showSettings: { engine.showDisplaySettings() },
+                                  mirror: { engine.setMirror($0, for: screen) },
                                   stop: { stopping = screen })
                 }
                 if let move = engine.lastWindowMove { windowMoveLine(move) }
-                Text("Arrange the screens in System Settings → Displays. One PC uses the mouse and keyboard; "
-                     + "the others watch, and F9 on one of them asks for them. F6 on a PC that may watch other "
-                     + "screens (Paired PCs) shows another PC's screen or this Mac's. Each screen's ⋯ menu, and "
-                     + "this app's menu in the menu bar, move the front window there.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .confirmationDialog(stopping.map { $0.id == WatchPolicy.macScreenKey ? "Stop showing this Mac's screen?"
                                                                              : "Stop ‘\($0.name)’'s screen?" } ?? "",
                             isPresented: Binding(get: { stopping != nil }, set: { if !$0 { stopping = nil } })) {
@@ -363,89 +281,6 @@ struct ContentView: View {
             .id(move.id)
     }
 
-    /// The size picker shows the engine's default size
-    private var sizeSelection: Binding<Int> {
-        Binding(
-            get: {
-                resolutionPresets.firstIndex { $0.1 == engine.defaultScreenWidth && $0.2 == engine.defaultScreenHeight } ?? 0
-            },
-            set: { index in
-                engine.defaultScreenWidth = resolutionPresets[index].1
-                engine.defaultScreenHeight = resolutionPresets[index].2
-            })
-    }
-
-    // ── Toolbar ─────────────────────────────────────────────────────────────
-
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            // App icon
-            Image(systemName: "display")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-
-            Text(AppInstance.number == 1 ? "External Display" : "External Display — copy \(AppInstance.number)")
-                .font(.headline)
-
-            Spacer()
-
-            // This Mac's own display, for a PC set to show it (Paired PCs)
-            if engine.availableDisplays.isEmpty {
-                Text(engine.errorMessage != nil ? "No permission" : "Loading displays…")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-            } else {
-                Picker("This Mac's screen:", selection: $engine.selectedDisplayIndex) {
-                    ForEach(
-                        Array(engine.availableDisplays.enumerated()),
-                        id: \.offset
-                    ) { index, display in
-                        Text("Display \(display.displayID) — \(display.width)×\(display.height)")
-                            .tag(index)
-                    }
-                }
-                .frame(maxWidth: 320)
-                .help("What a PC set to show this Mac's screen shows (Paired PCs)")
-            }
-
-            // Refresh displays
-            Button {
-                Task { await engine.refreshDisplays() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .disabled(engine.isCapturing)
-            .help("Refresh available displays")
-
-            Divider()
-                .frame(height: 20)
-
-            // Start / Stop — disabled when no displays found
-            Button {
-                Task {
-                    if engine.isCapturing {
-                        engine.stopCapture()
-                    } else {
-                        await engine.startCapture()
-                    }
-                }
-            } label: {
-                Label(
-                    engine.isCapturing ? "Stop" : "Start",
-                    systemImage: engine.isCapturing ? "stop.circle.fill" : "play.circle.fill"
-                )
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(engine.isCapturing ? .red : .accentColor)
-            .disabled(!engine.isCapturing && engine.availableDisplays.isEmpty)
-            .help(engine.isCapturing ? "Stop sharing: the PCs disconnect and their screens go"
-                                     : "Share this Mac: PCs connect, pair, and get screens")
-        }
-    }
-
     // ── Preview ─────────────────────────────────────────────────────────────
 
     private var preview: some View {
@@ -454,240 +289,152 @@ struct ContentView: View {
                 Image(decorative: frame, scale: 1.0)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(
-                        width: geometry.size.width,
-                        height: geometry.size.height
-                    )
+                    .frame(width: geometry.size.width, height: geometry.size.height)
             } else {
-                Color(nsColor: .windowBackgroundColor)
-                    .overlay {
-                        VStack(spacing: 16) {
-                            if engine.availableDisplays.isEmpty && engine.errorMessage != nil {
-                                // Permission denied state
-                                Image(systemName: "lock.shield")
-                                    .font(.system(size: 48))
-                                    .foregroundStyle(.orange)
-
-                                Text("Screen Recording Permission Required")
-                                    .font(.headline)
-
-                                Text("Open System Settings → Privacy & Security → Screen Recording\nand enable access for this app, then click ↺ Refresh.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: 420)
-
-                                Button("Open Privacy Settings") {
-                                    NSWorkspace.shared.open(
-                                        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
-                                    )
-                                }
-                                .buttonStyle(.borderedProminent)
-
-                            } else if engine.availableDisplays.isEmpty {
-                                Image(systemName: "display")
-                                    .font(.system(size: 48))
-                                    .foregroundStyle(.tertiary)
-                                Text("Looking for displays…")
-                                    .foregroundStyle(.secondary)
-
-                            } else if engine.previewPaused {
-                                Image(systemName: "leaf")
-                                    .font(.system(size: 48))
-                                    .foregroundStyle(.green.opacity(0.6))
-                                Text("Preview paused while streaming — saves battery")
-                                    .foregroundStyle(.secondary)
-                                Text("The picture is on the Windows display. Turn on “Preview while streaming” to see it here.")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-
-                            } else if engine.isCapturing && !engine.screens.isEmpty {
-                                ProgressView()
-                                Text("Waiting for frames…")
-                                    .foregroundStyle(.secondary)
-
-                            } else if engine.isCapturing {
-                                Image(systemName: "display.2")
-                                    .font(.system(size: 48))
-                                    .foregroundStyle(.green.opacity(0.6))
-                                Text(verbatim: "Waiting for PCs — on a PC, start the receiver and choose ‘\(engine.identity.name)’")
-                                    .foregroundStyle(.secondary)
-                                Text("Each PC that connects gets a screen; arrange them in System Settings → Displays")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-
-                            } else {
-                                Image(systemName: "display.2")
-                                    .font(.system(size: 48))
-                                    .foregroundStyle(.tertiary)
-                                Text("Press Start to share this Mac with your PCs")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
+                emptyState
+                    .frame(width: geometry.size.width, height: geometry.size.height)
             }
         }
     }
 
-    // ── Stats Bar ───────────────────────────────────────────────────────────
-
-    private var statsBar: some View {
-        VStack(spacing: 4) {
-            // Row 1: Capture stats (refreshed once per second)
-            HStack(spacing: 16) {
-                if engine.isCapturing {
-                    Circle()
-                        .fill(.red)
-                        .frame(width: 8, height: 8)
-
-                    statItem("Capture", String(format: "%.1f FPS", engine.stats.fps))
-                    statItem("Latency", latencyText(engine.stats.latency))
-                    statItem("Resolution",
-                        "\(Int(engine.stats.resolution.width))×\(Int(engine.stats.resolution.height))")
-                    statItem("Frames", "\(engine.stats.totalFrames)")
-                    statItem("Uptime", String(format: "%.0fs", engine.stats.uptime))
-                } else {
-                    Text("Idle")
-                        .foregroundStyle(.secondary)
-                        .font(.system(.caption, design: .monospaced))
+    /// What to do next, when there is no picture to preview
+    @ViewBuilder private var emptyState: some View {
+        VStack(spacing: 12) {
+            if engine.availableDisplays.isEmpty && engine.errorMessage != nil {
+                message("lock.shield", "Allow Screen Recording",
+                        "System Settings → Privacy & Security → Screen & System Audio Recording: turn on External "
+                        + "Display, then quit and reopen it.")
+                HStack {
+                    Button("Open Privacy Settings") {
+                        NSWorkspace.shared.open(
+                            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("Check Again") { Task { await engine.refreshDisplays() } }
                 }
-                Spacer()
+            } else if engine.availableDisplays.isEmpty {
+                ProgressView()
+                Text("Looking for displays…").foregroundStyle(.secondary)
+            } else if engine.isCapturing && engine.screens.isEmpty {
+                message("display.2", "Waiting for PCs",
+                        "On a PC, open External Display and choose ‘\(engine.identity.name)’.")
+                Text(verbatim: "Not listed there? Press A on the PC and type "
+                     + LocalAddresses.whatToType(port: engine.sender.listeningPort))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            } else if engine.isCapturing && engine.previewPaused {
+                message("display", "Showing on your PCs",
+                        "Turn on “Preview while streaming” in Settings (⌘,) to see the picture here too.")
+            } else if engine.isCapturing {
+                ProgressView()
+                Text("Waiting for the first picture…").foregroundStyle(.secondary)
+            } else {
+                message("display.2", "Press Start to share this Mac",
+                        "Every PC that connects gets "
+                        + (engine.screenForEachPC ? "a screen of its own." : "the screen, one PC at a time."))
             }
+        }
+        .multilineTextAlignment(.center)
+        .padding(24)
+    }
 
-            // Row 2: Encoder stats (when encoding)
-            if engine.isEncoding {
-                HStack(spacing: 16) {
-                    Image(systemName: "cpu")
-                        .foregroundStyle(engine.encoderStats.isHardwareAccelerated ? .green : .orange)
-                        .font(.caption)
+    private func message(_ icon: String, _ title: String, _ text: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 40, weight: .light))
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .font(.title3)
+            Text(verbatim: text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 440)
+        }
+    }
 
-                    statItem("H.264",
-                        engine.encoderStats.isHardwareAccelerated ? "HW" : "SW")
-                    statItem("Encode", String(format: "%.1f FPS", engine.encoderStats.encodedFps))
-                    statItem("Latency", latencyText(engine.encoderStats.latency))
-                    statItem("Bitrate",
-                        String(format: "%.1f / %.0f Mbps", engine.encoderStats.outputBitrateMbps,
-                               engine.encoderStats.targetBitrateMbps))
-                    statItem("Keyframes", "\(engine.encoderStats.keyframes)")
+    // ── The status line ─────────────────────────────────────────────────────
 
-                    Spacer()
-                }
+    private var statusBar: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 8, height: 8)
+            Text(verbatim: statusText)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if activeIsViewOnly {   // D6
+                Text("· view only")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .help("This PC may not use the mouse and keyboard (Paired PCs)")
             }
+            Spacer(minLength: 12)
+            Button(showDetails ? "Hide Details" : "Details") { showDetails.toggle() }
+                .buttonStyle(.link)
+                .help("What the capture, the encoder and the network do")
+        }
+    }
 
-            // Row 3: Network status
+    private var statusText: String {
+        if !engine.isCapturing { return "Not sharing" }
+        if engine.screens.isEmpty { return "Sharing · waiting for PCs" }
+        return engine.sender.state.displayText
+    }
+
+    private var statusColor: Color {
+        if !engine.isCapturing { return .secondary.opacity(0.5) }
+        return engine.sender.state.isStreaming ? .green : .blue
+    }
+
+    /// The numbers, for whoever asks: capture, encoder, network, this app
+    private var detailsPanel: some View {
+        VStack(alignment: .leading, spacing: 4) {
             if engine.isCapturing {
                 HStack(spacing: 16) {
-                    let senderState = engine.sender.state
-                    Image(systemName: senderState.isStreaming ? "wifi" : "wifi.slash")
-                        .foregroundStyle(senderState.isStreaming ? .green : .secondary)
-                        .font(.caption)
-
-                    statItem("Net", senderState.displayText)
-                    if activeIsViewOnly {   // D6
-                        Text("view only")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .help("This PC may not use the mouse and keyboard (Paired PCs)")
-                    }
-
-                    if senderState.isStreaming {
+                    statItem("Capture", String(format: "%.1f FPS", engine.stats.fps))
+                    statItem("Latency", latencyText(engine.stats.latency))
+                    statItem("Resolution", "\(Int(engine.stats.resolution.width))×\(Int(engine.stats.resolution.height))")
+                    statItem("Frames", "\(engine.stats.totalFrames)")
+                    statItem("Uptime", String(format: "%.0fs", engine.stats.uptime))
+                    statItem("Now", engine.frameRateNote)
+                    Spacer(minLength: 0)
+                }
+            }
+            if engine.isEncoding {
+                HStack(spacing: 16) {
+                    statItem("H.264", engine.encoderStats.isHardwareAccelerated ? "hardware" : "software")
+                    statItem("Encode", String(format: "%.1f FPS", engine.encoderStats.encodedFps))
+                    statItem("Latency", latencyText(engine.encoderStats.latency))
+                    statItem("Bitrate", String(format: "%.1f / %.0f Mbps", engine.encoderStats.outputBitrateMbps,
+                                               engine.encoderStats.targetBitrateMbps))
+                    statItem("Keyframes", "\(engine.encoderStats.keyframes)")
+                    Spacer(minLength: 0)
+                }
+            }
+            if engine.isCapturing {
+                HStack(spacing: 16) {
+                    statItem("Network", engine.sender.state.displayText)
+                    if engine.sender.state.isStreaming {
                         let ns = engine.networkStats
                         statItem("Send", String(format: "%.1f Mbps", ns.sendMbps))
                         statItem("RTT", ns.receiverRttMs.map { String(format: "%.0f ms", $0) } ?? "–")
-                        statItem("End-to-end",
-                                 ns.receiverLatencyMs.map { String(format: "%.1f ms", $0) } ?? "–")
+                        statItem("End-to-end", ns.receiverLatencyMs.map { String(format: "%.1f ms", $0) } ?? "–")
                         statItem("Loss", String(format: "%.2f%%", ns.receiverLossPercent))
                     }
-
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
-            }
-
-            // Row 3a: what a PC can type when discovery is blocked (DEVICES.md D7)
-            if engine.isCapturing {
-                HStack(spacing: 8) {
-                    Image(systemName: "network")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                    Text(verbatim: "If the PC cannot find this Mac, press A on the PC and type: "
-                         + LocalAddresses.whatToType(port: engine.sender.listeningPort))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .lineLimit(2)
-                    Spacer()
-                }
-            }
-
-            // Row 3a′: the usual port is held by another program (DEVICES.md D8)
-            if let note = engine.sender.portNote {
-                statusLine(icon: "exclamationmark.triangle", tint: .orange, text: note) { EmptyView() }
-            }
-
-            // Row 3a″: the PC that showed the display lost its connection (D8)
-            if let kept = engine.sender.displayKeptFor {
-                statusLine(icon: "arrow.triangle.2.circlepath", tint: .secondary,
-                           text: "‘\(kept)’ lost its connection. The display is kept for it for up to "
-                                 + "\(Int(ConnectionPolicy.keepForSeconds)) s, so that it comes back there.") { EmptyView() }
-            }
-
-            // Row 3b: this process
-            if engine.isCapturing {
                 HStack(spacing: 16) {
-                    Image(systemName: "gauge.with.dots.needle.33percent")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
                     statItem("CPU", String(format: "%.1f%% of all cores", engine.processUsage.cpuPercent))
                     statItem("Memory", String(format: "%.0f MB", engine.processUsage.memoryMB))
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
-            }
-
-            // Row 4: Pairing request (protocol v2)
-            if let request = engine.pairingManager.request {
-                PairingRequestView(request: request,
-                                   onPair: { engine.pairingManager.approve() },
-                                   onNotMine: { engine.pairingManager.reject() })
-                .padding(.vertical, 6)
-                .padding(.horizontal, 12)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(.yellow.opacity(0.1))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(.yellow.opacity(0.3), lineWidth: 1)
-                        )
-                )
-            }
-
-            // Row 4b: pairing open, closed after failures, or an unknown PC (DEVICES.md D5)
-            pairingStatusRow
-
-            // Row 4c: may this PC connect / take the display; who connected (DEVICES.md D6)
-            if let question = engine.sender.question {
-                questionRow(question)
-            }
-            if let notice = engine.sender.deviceNotice {
-                statusLine(icon: "person.crop.circle.badge.checkmark", tint: .secondary,
-                           text: notice.text + " " + notice.at.formatted(date: .omitted, time: .shortened)) {
-                    Button("Paired PCs…") { openWindow(id: PairedPCsView.windowId) }
-                    Button {
-                        engine.sender.dismissDeviceNotice()
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Hide this line")
-                }
-            }
-
-            // Row 5: the display moved to another PC (DEVICES.md D4)
-            if let handoff = engine.sender.handoff {
-                handoffNotice(handoff)
-            }
-            // Row 6: the mouse and keyboard moved to another PC (SCREENS.md S3)
-            if let notice = engine.sender.controlNotice {
-                controlNotice(notice)
+            } else {
+                Text("Nothing runs until you press Start.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -695,6 +442,14 @@ struct ContentView: View {
     /// While pairing is open: how long, and what to do on the PC. While it is
     /// closed: the last unknown PC that tried (a quiet line, no dialog), or
     /// why it closed when that matters (failed attempts).
+    /// Something to show in pairingStatusRow
+    private var hasPairingStatus: Bool {
+        let status = engine.sender.pairingStatus
+        if status.open { return engine.pairingManager.request == nil }
+        if engine.sender.unknownAttempt != nil { return true }
+        return status.closed == .failures && (status.closedAt.map { Date().timeIntervalSince($0) < 600 } ?? false)
+    }
+
     @ViewBuilder
     private var pairingStatusRow: some View {
         let status = engine.sender.pairingStatus

@@ -5,6 +5,7 @@
 #include "App/Window.h"
 #include "App/Dpi.h"
 #include "App/Log.h"
+#include "Input/EdgePush.h"
 #include "Input/InputCapture.h"
 #include <algorithm>
 #include <stdexcept>
@@ -35,6 +36,12 @@ Window::Window(const wchar_t* title, bool fullscreen, Role role, const RECT* mon
     }
 
     dpi_ = DpiForWindow(hwnd_);
+    // The mouse itself (WM_INPUT, for the window in front): moves at the screen's
+    // edge that the pointer does not make (OnRawMouse). The pointer stays Windows'.
+    RAWINPUTDEVICE mouse = {};
+    mouse.usUsagePage = 0x01;   // generic desktop
+    mouse.usUsage = 0x02;       // mouse
+    RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
     // S6: the second screen appears without taking the keyboard from the first
     ShowWindow(hwnd_, role_ == Role::SecondScreen ? SW_SHOWNOACTIVATE : SW_SHOW);
     UpdateWindow(hwnd_);
@@ -231,6 +238,21 @@ void Window::AddListInput(const ListInput& input) {
     listInput_.push_back(input);
 }
 
+void Window::OnRawMouse(int dx, int dy) {
+    if (dx == 0 && dy == 0) return;
+    POINT at;
+    if (!GetCursorPos(&at) || WindowFromPoint(at) != hwnd_) return;
+    POINT p = at;
+    ScreenToClient(hwnd_, &p);
+    // Stuck where no monitor goes on beyond the pixel next to it
+    auto stuck = [at](int ox, int oy) {
+        return MonitorFromPoint({ at.x + ox, at.y + oy }, MONITOR_DEFAULTTONULL) == nullptr;
+    };
+    const EdgePush push = FindEdgePush(p.x, p.y, width_, height_, dx, dy, stuck(-1, 0), stuck(1, 0), stuck(0, -1),
+                                       stuck(0, 1));
+    if (push.any()) inputCapture_->onMousePush(push.x, push.y, p.x, p.y, width_, height_);
+}
+
 HCURSOR Window::CurrentClientCursor() const {
     if (hideCursor_) return nullptr;
     return clientCursor_ ? clientCursor_ : LoadCursorW(nullptr, IDC_ARROW);
@@ -359,8 +381,8 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
 
-    // S6: closing the second screen's window is the app's to decide (Esc and
-    // Alt+F4 there end the receiver, as on the first screen)
+    // S6: closing the second screen's window is the app's to decide (Alt+F4
+    // there ends the receiver, as on the first screen)
     case WM_CLOSE:
         if (self && self->role_ == Role::SecondScreen) {
             self->closeRequested_ = true;
@@ -377,8 +399,8 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_KEYDOWN:
-        if (wp == VK_ESCAPE) {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        if (wp == VK_ESCAPE) {   // the app asks first (ReceiverApp); the Mac never gets it
+            if (self && (lp & (1 << 30)) == 0) self->escapeRequested_ = true;
             return 0;
         }
         if (wp == VK_F10 && self) {   // S6 (as WM_KEYDOWN with some keyboards and remappers)
@@ -446,7 +468,7 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYUP:
     case WM_SYSKEYUP:
-        if (wp == VK_F10) return 0;   // S6: its press was never sent to the Mac (and no menu opens)
+        if (wp == VK_F10 || wp == VK_ESCAPE) return 0;   // their presses were never sent to the Mac (F10: no menu either)
         if (self && self->inputCapture_) {
             self->inputCapture_->onKeyUp((uint16_t)wp);
         }
@@ -459,6 +481,19 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         break;
+
+    // ── The mouse itself, at the screen's edges (the Mac's Dock) ─────────────
+    case WM_INPUT:
+        if (self && self->inputCapture_) {
+            RAWINPUT raw = {};
+            UINT size = sizeof(raw);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) !=
+                    static_cast<UINT>(-1) &&
+                raw.header.dwType == RIM_TYPEMOUSE && (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                self->OnRawMouse(raw.data.mouse.lLastX, raw.data.mouse.lLastY);
+            }
+        }
+        break;   // DefWindowProc: Windows cleans up after raw input
 
     // ── Mouse input forwarding ────────────────────────────────────────────
     case WM_MOUSEMOVE:

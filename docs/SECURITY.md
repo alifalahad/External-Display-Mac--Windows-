@@ -231,7 +231,7 @@ apps, and the code read for what an unproven device can reach. Before and after:
 
 ## Names on the network (DEVICES.md D9)
 
-While the Mac app listens (from **Start Capture** to **Stop Capture**), every device on the same
+While the Mac app listens (from **Start** to **Stop**), every device on the same
 network can see its Bonjour announcement: the service name "ExternalDisplay-<name>", and in the
 TXT record the name chosen on the Mac, its ID, the app version and the port. The PC needs them to
 list the Mac, to find it again after its address changed, and to tell two Macs apart.
@@ -251,9 +251,9 @@ open, and paired PCs would connect to its remembered address. We decided against
   is on).
 
 What to do instead, on a network you do not trust:
-- give the Mac a neutral name in the app (click its name under the preview): only that name is
+- give the Mac a neutral name in the app (Settings, ⌘,): only that name is
   announced, not the computer's;
-- click **Stop Capture** (or quit): nothing is announced and nothing listens;
+- click **Stop** (or quit): nothing is announced and nothing listens;
 - macOS's own announcements are in System Settings → General → AirDrop & Handoff (AirPlay
   Receiver) and → Sharing.
 

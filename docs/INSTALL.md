@@ -6,8 +6,9 @@ External Display makes a Windows PC a second screen for a Mac, over Wi-Fi. You n
 - a Windows 10 or 11 PC (64-bit);
 - both on the same network (not a guest Wi-Fi).
 
-There are two downloads: **ExternalDisplay-….dmg** for the Mac, **ExternalDisplayReceiver-….zip**
-for the PC. You don't need Xcode or Visual Studio.
+Download both apps from the project's GitHub **Releases** page:
+**ExternalDisplay-….dmg** for the Mac, **ExternalDisplay-…-Setup.exe** for the PC (or the
+**.zip**: the same PC app without installing). You don't need Xcode or Visual Studio.
 
 ## On the Mac
 
@@ -26,21 +27,25 @@ for the PC. You don't need Xcode or Visual Studio.
    - **Accessibility** (same place → Accessibility): lets the PC's mouse and keyboard work on the
      Mac.
    - **Local Network**: allow it, so the PC can find the Mac.
-4. In the app, click **Start**. Each PC that connects gets a screen of its own, the size of the
-   PC's screen. (**Size** is for a PC with an older receiver, which does not say its size.)
+4. In the app, click **Start** (in the toolbar). Each PC that connects gets a screen of its own,
+   the size of the PC's screen.
 
 ## On the PC
 
-1. Unzip the folder somewhere of your own, such as Documents. Not in Program Files: the app saves
-   its settings next to itself.
-2. Double-click **ExternalDisplayReceiver.exe**.
-   - Windows may say "Windows protected your PC": click **More info**, then **Run anyway**.
-   - Windows Firewall asks about networks: allow **Private networks**.
+1. Run **ExternalDisplay-…-Setup.exe**. Windows may say "Windows protected your PC" (the app is
+   not signed): click **More info**, then **Run anyway**. It installs for you alone, without an
+   administrator.
+2. Open **External Display** from the Start menu. Windows Firewall may ask about networks: allow
+   **Private networks**.
+
+   (From the **.zip** instead: unzip it somewhere of your own, such as Documents, not in Program
+   Files — the app saves its settings next to itself — and double-click
+   **ExternalDisplayReceiver.exe**.)
 3. The PC finds the Mac by itself. If several Macs run the app, it lists them: choose one with
    ↑ ↓ and Enter, a click, or its number. The Mac you used last comes first, marked "last
    used", and connects by itself after 3 seconds unless you press a key.
 4. If it finds nothing (some networks block finding devices), press **A** and type the address
-   the Mac app shows under "If the PC cannot find this Mac". After 10 s the PC also says what
+   the Mac app shows while it waits for PCs. After 10 s the PC also says what
    it can see is wrong: no network, a *Public* network, or the firewall. Once connected, it
    remembers the address for next time.
 
@@ -67,11 +72,11 @@ The PC lists every Mac that runs the app on this network, and every Mac it is pa
   Several Macs, none used before: it waits for you. It never connects by itself to a Mac it has
   not paired with while a paired one is listed.
 - **Two Macs with the same name** get a short tag from their ID ("Studio · 3f2a"). Better: give
-  them different names (on the Mac, click its name under the preview).
+  them different names (on the Mac: Settings, ⌘,, *Name shown on PCs*).
 - **Moving around** (home and office, a different Mac in each): at each place the Mac that
   answers there is chosen. The other place's Mac stays in the list with its last address.
-- **Not found** (guest Wi-Fi, offices): press **A** and type the address the Mac app shows under
-  "If the PC cannot find this Mac". The PC remembers it once that Mac has proven who it is.
+- **Not found** (guest Wi-Fi, offices): press **A** and type the address the Mac app shows while
+  it waits for PCs. The PC remembers it once that Mac has proven who it is.
 - **Switching** to another paired Mac needs no code: the PC keeps a pairing for each.
 
 ## Pairing a second PC
@@ -79,7 +84,7 @@ The PC lists every Mac that runs the app on this network, and every Mac it is pa
 A Mac lets a new PC pair only when you ask for it, so nobody else's PC can put a request on your
 screen.
 
-1. On the Mac, click **Pair a new PC…** in the bar under the preview. Pairing is open for
+1. On the Mac, choose **Pair a New PC…** in the toolbar's **PCs** menu. Pairing is open for
    2 minutes, or until one PC has paired.
 2. On the new PC, choose the Mac. If the PC shows "Pairing is closed on …", the click came later:
    press **Enter** on the PC now.
@@ -126,8 +131,11 @@ while PCs are connected. Pair each PC once (above); after that they connect by t
   and gets one as soon as one is free.
 - When a PC leaves (Esc), its screen goes and the windows on it come to the Mac's screen. When it
   drops off (it sleeps, its Wi-Fi drops), its screen waits 30 seconds for it, windows and all.
-- **Shows this Mac's screen** (Paired PCs, per PC): that PC shows the Mac's own screen instead
-  of a screen of its own (choose which one with **This Mac's screen** at the top of the window).
+- **Mirror the Mac's own screen on a PC:** that PC's **⋯** menu in the Mac's window → **Mirror this
+  Mac's screen on it** (and **Show a screen of its own instead** to go back; *Shows this Mac's
+  screen* in Paired PCs is the same). With several displays on the Mac, Settings chooses which.
+- **The Dock on a PC's screen:** push the pointer against the bottom of that screen, as on any
+  second display; the Dock comes there. Push at the bottom of the Mac's screen to bring it back.
 - **May watch other screens** (Paired PCs, per PC, off by default): **F6** on that PC lists the
   Mac's screens — its own, the other PCs', and the Mac's own — and Enter shows the one chosen,
   for a class, a meeting, or helping someone. Its own screen stays on the Mac meanwhile. The PC
@@ -149,7 +157,7 @@ while PCs are connected. Pair each PC once (above); after that they connect by t
   The window of the app you work in goes to the middle of that screen, made smaller if it does not
   fit. The same items are in the app's **Screens** menu. Needs Accessibility (asked for the PCs'
   mouse and keyboard anyway).
-- **The Mac stays awake for its PCs** (a switch in the window, on by default): while a PC is
+- **The Mac stays awake for its PCs** (*Keep this Mac awake* in Settings, ⌘,; on by default): while a PC is
   connected the Mac does not go to sleep when idle, also when the PCs only watch. While a PC shows
   a screen the Mac's own display stays on too: when it sleeps, the PCs' screens get no picture
   (measured on an M2). So the Mac does not lock by itself then: lock it (⌃⌘Q) when you leave it.
@@ -199,7 +207,7 @@ Both ways:
   connects on its own or you are asked (*Allow* / *Not now*), and whether you are asked before
   it takes the display. You can also rename it and see when it last connected. When a PC
   connects, the Mac says which one and what it may do.
-- A receiver older than this version gets a screen too, at the **Size** chosen on the Mac. While
+- A receiver older than this version gets a screen too, at the size chosen in the Mac's Settings. While
   another PC has the mouse and keyboard it says "view only". One from before the D4 version
   cannot wait: it keeps reconnecting until a screen is free.
 
@@ -227,12 +235,13 @@ Events**. On the PC: `security.log` next to the .exe.
   screens: first the list of that Mac's screens, F6 again for the Macs), **F7** changes the name
   Macs show for this PC, **F8** lists the paired Macs, **F9** asks for the Mac's mouse and keyboard
   while another PC has them, **F10** shows a second screen on the PC's second monitor (and closes
-  it), **F11** switches between full screen and a window, **F2** shows the statistics, **Esc** quits.
-- On the Mac, click its name in the bar under the preview to change the name PCs show for it.
-  Until then both sides use the computer's name.
+  it), **F11** switches between full screen and a window, **F2** shows the statistics, **Esc** asks
+  whether to quit (Enter: yes; Esc again: no).
+- On the Mac, Settings (⌘,) has the picture's quality, the clipboard, whether the Mac stays awake,
+  and the name PCs show for this Mac (until then, the computer's name).
 - If a Mac no longer accepts this PC, the PC asks "Pair again?": **Enter** for yes, **F6** to
   choose another Mac. It never forgets a Mac by itself.
-- On the Mac, **Quality** chooses Battery Saver, Balanced or High. High streams 120 frames a
+- **Quality** (the Mac's Settings) chooses Battery Saver, Balanced or High. High streams 120 frames a
   second if the PC's screen runs at 120 Hz.
 - The PCs' screens are arranged like any monitor: System Settings → Displays.
 

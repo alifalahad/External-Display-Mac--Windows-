@@ -55,7 +55,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
         case AppPhase::Searching:
             s.footer = kKeys;
             s.title = "Looking for your Mac…";
-            s.body = "Open External Display on the Mac and click Start Capture.\n"
+            s.body = "Open External Display on the Mac and click Start.\n"
                      "Press A to type the Mac's address (the Mac app shows it).";
             if (in.secondsInPhase >= 10) s.body += "\n\n" + SearchHelp(in.network, in.secondsInPhase);   // D7
             s.body = WithNote(s.body, in.note);   // why the last session ended
@@ -102,7 +102,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             s.body = in.address.empty() ? std::string() : in.address;
             if (in.secondsInPhase >= 6) {
                 s.body += (s.body.empty() ? "" : "\n\n");
-                s.body += "Make sure External Display is running on the Mac with Start Capture on.";
+                s.body += "Make sure External Display is open on the Mac and Start was clicked.";
             }
             if (in.macBusy) s.body += std::string(s.body.empty() ? "" : "\n\n") + kMacBusy;
             if (in.secondsInPhase >= 10) s.body += "\n\nOr press F6 to choose another Mac.";
@@ -128,7 +128,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
 
         case AppPhase::WaitingForPicture:
             s.title = "Connected to " + mac;
-            s.body = WithNote("Waiting for the picture. If nothing appears, click Start Capture in the Mac app.",
+            s.body = WithNote("Waiting for the picture. If nothing appears, click Start in the Mac app.",
                               in.note);
             break;
 
@@ -298,6 +298,21 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             break;
         }
 
+        case AppPhase::ConfirmQuit: {   // Esc: never by accident
+            s.title = "Quit External Display?";
+            s.body = in.secondScreen ? "Both of the Mac's screens on this PC close. Your windows stay open on the Mac."
+                                     : "The Mac's screen on this PC closes. Your windows stay open on the Mac.";
+            StatusRowText quit, stay;
+            quit.label = "Quit";
+            quit.detail = "Enter";
+            quit.highlighted = true;
+            stay.label = "Stay";
+            stay.detail = "Esc";
+            s.rows = { quit, stay };
+            s.footer.clear();
+            break;
+        }
+
         case AppPhase::ForgettingMac:
             s.title = "Forgetting " + mac + "…";
             s.body = "Telling " + mac + " to remove this PC too.";
@@ -311,7 +326,7 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             s.footer = "Enter forget  ·  any other key keep";
             break;
     }
-    if (in.secondScreen && !s.title.empty()) {   // S6: the card on this PC's second monitor
+    if (in.secondScreen && !s.title.empty() && in.phase != AppPhase::ConfirmQuit) {   // S6: the card on this PC's second monitor
         s.title = "Second screen · " + s.title;
         s.footer = in.phase == AppPhase::ChoosingScreen
                        ? "↑ ↓ choose  ·  Enter show  ·  F6 close the list  ·  F10 second screen off  ·  Esc quit"

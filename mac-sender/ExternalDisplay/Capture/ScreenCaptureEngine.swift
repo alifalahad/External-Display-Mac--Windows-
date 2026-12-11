@@ -237,6 +237,16 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         sender.permissionsChanged(deviceId: deviceId)
     }
 
+    /// A screen's ⋯ menu: its PC shows this Mac's own screen (a mirror), or a
+    /// screen of its own again ("Shows this Mac's screen" in Paired PCs)
+    func setMirror(_ on: Bool, for screen: ScreenInfo) {
+        let device = ScreenKey.device(of: screen.id)
+        guard var permissions = pairingManager.permissions(for: device) else { return }
+        permissions.showsMacScreen = on
+        setPermissions(permissions, for: device)
+        Log.info(.app, "'\(screen.name)' \(on ? "mirrors this Mac's screen" : "shows a screen of its own")")
+    }
+
     /// The name this Mac shows for the PC ("" = its own name again)
     func renamePC(_ deviceId: String, to name: String) {
         pairingManager.rename(deviceId: deviceId, to: name)

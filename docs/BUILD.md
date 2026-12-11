@@ -25,11 +25,10 @@ xcodebuild -scheme ExternalDisplay -configuration Release -destination 'platform
 `/usr/local/include`, another toolchain's headers are in the way: use `xcodebuild`.)
 
 **First run:**
-1. Allow Screen Recording when asked, then click ↺.
+1. Allow Screen Recording when asked, then *Check Again*.
 2. Add the app under System Settings → Privacy & Security → **Accessibility**, then restart it.
    Without this, clicks and keys from the PC are ignored.
-3. Create the virtual display, arrange it in System Settings → Displays, then click
-   **Start Capture**.
+3. Click **Start**; arrange the PCs' screens in System Settings → Displays once they connect.
 
 **A second copy, as "another Mac" for testing** ([DEVICES.md](../DEVICES.md) D2):
 `tools/second-mac.sh` builds `dist/External Display.app` the first time (again with `--build`
@@ -94,7 +93,26 @@ Files next to the exe:
 
 ## Packages for others
 
-For people who don't have Xcode or Visual Studio ([INSTALL.md](INSTALL.md) is their guide):
+For people who don't have Xcode or Visual Studio ([INSTALL.md](INSTALL.md) is their guide).
+
+### A release on GitHub
+
+Push a version tag; GitHub builds both apps on its own machines (the workflow in
+[.github/workflows/release.yml](../.github/workflows/release.yml)) and publishes a release with
+the Mac's .dmg, the Windows installer (`-Setup.exe`) and the Windows .zip:
+
+1. The version is in `windows-receiver/CMakeLists.txt` (`project(... VERSION x.y.z)`; both apps
+   take it from there). Change it, commit, push.
+2. `git tag vx.y.z && git push origin vx.y.z`
+3. Watch the Actions tab on GitHub (about 10 minutes); the files appear under Releases. The text
+   there is [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
+To try it first without a release: Actions → Release → *Run workflow*; the files are attached to
+that run. A wrong tag is removed with `git push origin :refs/tags/vx.y.z` (and the release
+deleted on GitHub).
+
+### By hand
+
 
 ```bash
 # Mac → dist/ExternalDisplay-<version>.dmg (Apple Silicon and Intel)
@@ -103,8 +121,11 @@ packaging/mac/make-app.sh
 packaging/mac/make-app.sh --app-only
 ```
 ```bat
-:: Windows, in the x64 Native Tools Command Prompt → dist\ExternalDisplayReceiver-<version>-win64.zip
+:: Windows, in the x64 Native Tools Command Prompt (not plain PowerShell), from the repository
+:: folder (not windows-receiver) → dist\ExternalDisplayReceiver-<version>-win64.zip
 powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
+:: then, with Inno Setup 6 installed → dist\ExternalDisplay-<version>-Setup.exe
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.0.0 packaging\windows\installer.iss
 ```
 
 - **Signing:** the Mac app is signed ad hoc, not notarized, so its first start needs

@@ -96,6 +96,24 @@ final class InputMappingTests: XCTestCase {
         XCTAssertEqual(injector.normalizedToDisplay(x: .nan, y: .infinity), CGPoint(x: 1440, y: 1079))
     }
 
+    func testAMoveSaysHowFarItWentAndAPushAtTheEdgeBringsTheDock() {
+        let from = CGPoint(x: 100, y: 200), to = CGPoint(x: 110, y: 195)
+        let plain = InputInjector.moveDeltas(from: from, to: to, push: (0, 0), step: 0)
+        XCTAssertEqual(plain.x, 10)
+        XCTAssertEqual(plain.y, -5)
+        XCTAssertEqual(plain.sideways, 0, "no push: where the PC says")
+        // At the bottom edge the pointer stands still and the PC's mouse pushes on
+        let push = InputInjector.moveDeltas(from: to, to: to, push: (0, 12.6), step: 0)
+        XCTAssertEqual(push.y, 13)
+        XCTAssertEqual(push.sideways, 1)
+        XCTAssertEqual(InputInjector.moveDeltas(from: to, to: to, push: (0, 12.6), step: 1).sideways, -1, "to the side and back")
+        // Whatever a PC sends: never a wild number
+        let wild = InputInjector.moveDeltas(from: to, to: to, push: (.nan, .infinity), step: 0)
+        XCTAssertEqual(wild.x, 0)
+        XCTAssertEqual(wild.y, 0)
+        XCTAssertEqual(InputInjector.moveDeltas(from: to, to: to, push: (0, 1e9), step: 0).y, 1000)
+    }
+
     func testWindowsKeyCodes() {
         let injector = InputInjector()
         XCTAssertEqual(injector.windowsVKToMacKeyCode(0x41), 0x00)     // A → kVK_ANSI_A

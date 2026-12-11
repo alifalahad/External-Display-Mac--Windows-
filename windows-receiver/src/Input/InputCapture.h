@@ -32,6 +32,9 @@ public:
     // ── Input event handlers (called from WndProc) ──────────────────────────
 
     void onMouseMove(int windowX, int windowY, int windowW, int windowH);
+    /// The mouse pushes against an edge of the screen (EdgePush.h): told to the
+    /// Mac as a move that goes on beyond it (the Dock comes to that screen)
+    void onMousePush(int pushX, int pushY, int windowX, int windowY, int windowW, int windowH);
     void onMouseDown(int button, int windowX, int windowY, int windowW, int windowH);
     void onMouseUp(int button, int windowX, int windowY, int windowW, int windowH);
     void onMouseWheel(float deltaX, float deltaY, int windowX, int windowY, int windowW, int windowH);
@@ -61,6 +64,7 @@ private:
     static constexpr int MOUSE_MOVE_INTERVAL_US = 8333; // ~120 Hz
     bool m_movePending = false;
     int m_pendingX = 0, m_pendingY = 0, m_pendingW = 0, m_pendingH = 0;
+    int m_pushX = 0, m_pushY = 0;   // pushed beyond an edge since the last event sent
 
     // Modifier state tracking
     bool m_shiftDown = false;

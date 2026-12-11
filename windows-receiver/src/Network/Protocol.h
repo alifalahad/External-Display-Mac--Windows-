@@ -227,8 +227,8 @@ struct InputEventPayload {
     uint32_t modifiers  = 0;   // InputModifiers bitmask
     float    x          = 0;   // Normalized X (0.0–1.0)
     float    y          = 0;   // Normalized Y (0.0–1.0)
-    float    scrollDeltaX = 0; // Horizontal scroll
-    float    scrollDeltaY = 0; // Vertical scroll
+    float    scrollDeltaX = 0; // Horizontal scroll; a move: pushed beyond the screen's edge (EdgePush.h)
+    float    scrollDeltaY = 0; // Vertical scroll; a move: the same, downwards
 };
 static_assert(sizeof(InputEventPayload) == 24, "InputEventPayload must be 24 bytes");
 

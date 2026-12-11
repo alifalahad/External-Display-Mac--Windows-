@@ -15,6 +15,7 @@
 #   tools/screens-bench.sh peek                 S5: are Screen Recording and Accessibility allowed?
 #   tools/screens-bench.sh windows              S5: the front window to a PC's screen
 #   tools/screens-bench.sh sleep                S5: a PC's screen while this Mac's display sleeps
+#   tools/screens-bench.sh dock                 does the Dock come to a PC's screen (the pointer moves)
 #
 # capture runs as an app of its own, so macOS asks for Screen Recording for
 # "Screens Bench" (System Settings → Privacy & Security → Screen & System Audio
@@ -49,7 +50,7 @@ for arg in "$@"; do
     if [ "$arg" = "--build" ]; then FORCE=1; else ARGS+=("$arg"); fi
 done
 if [ ${#ARGS[@]} -eq 0 ]; then
-    sed -n '10,17p' "$0" | sed 's/^# *//'
+    sed -n '10,18p' "$0" | sed 's/^# *//'
     exit 1
 fi
 MODE="${ARGS[0]}"
@@ -112,7 +113,7 @@ case "$MODE" in
         echo "Results: $OUT"
         echo "Every second: $CSV"
         ;;
-    control|windows)
+    control|windows|dock)
         echo "Starting Screens Bench as an app (results: $OUT); do not use the Mac for about 15 s…"
         open -W -n "$APP" --args "$MODE" --out="$OUT"
         cat "$OUT"

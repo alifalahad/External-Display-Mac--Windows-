@@ -30,13 +30,13 @@ software); if all three fail, the message lists each reason.
 code was 0.)
 
 **"Looking for your Mac…" for a long time.**
-- On the Mac, External Display must be running with **Start Capture** on.
+- On the Mac, External Display must be open and started (the toolbar shows **Stop**).
 - After 10 s the PC says what it found itself: no network, a network Windows treats as
   *Public* (it hides other devices: make it *Private* in Settings → Network & Internet → the
   network → Network profile type), or a firewall rule that blocks the receiver (Windows Security
   → Firewall & network protection → Allow an app through firewall → tick *Private*).
 - Many networks (guest Wi-Fi, offices, hotels) block finding devices even then. Press **A** on
-  the PC and type the address the Mac app shows under "If the PC cannot find this Mac", e.g.
+  the PC and type the address the Mac app shows while it waits for PCs, e.g.
   `192.168.1.20` or `Alifs-MacBook-Air.local` (a second copy of the app adds its port:
   `192.168.1.20:9886`). The same works on the command line: `ExternalDisplayReceiver.exe 192.168.1.20`.
 - Once connected, the PC remembers where the Mac answered: next time that Mac is in the list at
@@ -52,7 +52,7 @@ see the entry above.
 The Mac used last is chosen by itself after 3 s; any key stops that countdown.
 
 **Two Macs with the same name.** The list adds the start of each Mac's ID ("Studio · 3f2a").
-Better: give them different names (on the Mac, click its name under the preview). A Mac app
+Better: give them different names (on the Mac: Settings, ⌘,). A Mac app
 from before D2 has no ID; its address is shown instead.
 
 **The Mac used last is not counted down any more.** Two answers on the network claimed its ID:
@@ -223,7 +223,7 @@ leads back to the list ("Pairing with … was cancelled.").
 **"The Mac app and this receiver are different versions."** Update both from the same commit.
 Protocol 2 does not talk to protocol 1.
 
-**Connected, but the screen stays on "Waiting for the picture".** Click **Start Capture** on
+**Connected, but the screen stays on "Waiting for the picture".** Click **Start** on
 the Mac. If capture is running and the Mac's screen is static, nothing is sent until something
 changes; move a window.
 
@@ -358,8 +358,8 @@ software that rewrites traffic.
 
 **"Port 9876 is used by … This Mac listens on port 9877 instead."** Another program listens on
 the app's usual port. The Mac uses the next free one and announces it, so PCs find it by
-themselves; a typed address needs the new port (the line under "If the PC cannot find this Mac"
-shows it). Quit that program and click Start Capture again to get 9876 back. "Another program"
+themselves; a typed address needs the new port (the Mac shows it while it waits for PCs). Quit
+that program, then Stop and Start, to get 9876 back. "Another program"
 without a name: it belongs to another user (or the system).
 
 **Starting the app again only brings its window to the front.** One copy runs per Mac user: a
@@ -439,13 +439,13 @@ seconds). You see your own screen again; F6 lists what there is now.
 screen", F2) and in its security record, and on the Mac. On the Mac, switch off *May watch other
 screens* for that PC (Paired PCs): it shows its own screen again at once.
 
-**The Mac went to sleep while the PCs only watched.** Check the switch **Keep the Mac awake for its
-PCs** in the window (on by default). With it on, `pmset -g assertions` lists "External Display:
+**The Mac went to sleep while the PCs only watched.** Check the switch **Keep this Mac awake** in
+Settings (⌘,; on by default). With it on, `pmset -g assertions` lists "External Display:
 PCs connected" while a PC is connected. A closed lid still puts a MacBook to sleep: keep it open.
 
 **The PCs' pictures froze when the Mac's screen went dark.** While this Mac's displays sleep, macOS
 gives the PCs' screens no picture (measured: no frames at all). The app keeps the display on while
-a PC shows a screen, unless *Keep the Mac awake* is off; the lock key, a hot corner or the lid
+a PC shows a screen, unless *Keep this Mac awake* is off; the lock key, a hot corner or the lid
 still put it to sleep. When the displays wake, every PC's picture comes back by itself within a
 few seconds, on the same screen, with its windows (the log says "capturing … again").
 
@@ -456,7 +456,7 @@ stay where they are.
 
 **The Mac's screen no longer locks by itself.** While a PC shows a screen, the app keeps this
 Mac's display on (see above), so the "after the display turns off" lock never starts. Lock it with
-⌃⌘Q when you leave it, or switch off *Keep the Mac awake for its PCs* (then the PCs' pictures stop
+⌃⌘Q when you leave it, or switch off *Keep this Mac awake* in Settings (then the PCs' pictures stop
 when the display sleeps).
 
 **"Move the front window" moved nothing.** The window line says why: no window in front (click the
@@ -468,8 +468,8 @@ full screen first).
 the PC to connect again. An older PC says "… did not allow this PC" instead (the same, Enter).
 
 **A PC's screen has the wrong size.** The PC says its screen's size when it connects and when its
-window moves to another monitor. A receiver older than S2 says none: its screen gets the **Size**
-chosen on the Mac.
+window moves to another monitor. A receiver older than S2 says none: its screen gets the size
+chosen in the Mac's Settings (*Size for older PC apps*).
 
 **Battery drains fast.**
 - Use the **Battery Saver** preset (30 FPS, ≤ 12 Mbps).

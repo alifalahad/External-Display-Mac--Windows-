@@ -5,7 +5,7 @@
 // (DEVICES.md D6) show the same connections. One copy per data folder
 // (DEVICES.md D8): a second start shows the first copy's window and ends.
 // SCREENS.md S5: a menu in the menu bar and a Screens menu send the front
-// window to a PC's screen (ScreensMenu).
+// window to a PC's screen (ScreensMenu). Settings (⌘,): SettingsView.
 // =============================================================================
 
 import SwiftUI
@@ -37,5 +37,9 @@ struct ExternalDisplayApp: App {
             PairedPCsView(engine: engine)
         }
         .defaultSize(width: 640, height: 480)
+
+        Settings {   // ⌘, and the toolbar's gear
+            SettingsView(engine: engine)
+        }
     }
 }

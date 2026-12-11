@@ -1,0 +1,95 @@
+# =============================================================================
+# release.yml — the downloads for everyone, on the GitHub Releases page
+# =============================================================================
+# Push a version tag and GitHub builds both apps on its own machines and
+# publishes a release with three files: the Mac app (.dmg), the Windows app's
+# installer (-Setup.exe) and its portable .zip.
+#
+#   1. the version: windows-receiver/CMakeLists.txt, project(... VERSION x.y.z)
+#      (both apps take it from there), committed and pushed
+#   2. git tag vx.y.z && git push origin vx.y.z
+#
+# "Run workflow" on GitHub's Actions page builds the files without a release
+# (they are attached to that run), to try them first.
+# =============================================================================
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the release job creates the release
+
+jobs:
+  version:
+    name: The version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version the apps were built with
+        run: |
+          V=$(sed -n 's/^project(ExternalDisplayReceiver VERSION \([0-9.]*\).*/\1/p' windows-receiver/CMakeLists.txt)
+          echo "Version $V"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$V" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but windows-receiver/CMakeLists.txt says $V. Change one of them."
+            exit 1
+          fi
+
+  mac:
+    name: Mac app (.dmg)
+    needs: version
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }   # the build number counts the commits
+      - name: Build the .dmg
+        run: packaging/mac/make-app.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: mac, path: dist/*.dmg, if-no-files-found: error }
+
+  windows:
+    name: Windows app (.zip and installer)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the .zip
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSPATH=%%i"
+          call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1 || exit /b 1
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
+          $version = (Select-String -Path windows-receiver\CMakeLists.txt -Pattern 'project\(ExternalDisplayReceiver VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$version" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw 'The installer was not built' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*-Setup.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: github.ref_type == 'tag'
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Create the release with the three files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg dist/*-Setup.exe dist/*.zip \
+            --title "External Display ${GITHUB_REF_NAME#v}" --notes-file docs/RELEASE_NOTES.md

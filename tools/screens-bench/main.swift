@@ -1177,6 +1177,8 @@ case "windows":
     runWindows()
 case "sleep":
     runSleep(dark: positional.count > 1 ? max(3, Int(positional[1]) ?? 15) : 15)
+case "dock":
+    runDock()
 default:
     print(usage)
     exit(1)

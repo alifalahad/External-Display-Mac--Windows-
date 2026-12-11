@@ -97,6 +97,12 @@ private:
     void refreshMonitorLayout(int64_t nowUs);
     /// F3 on either screen: one PC, one mouse and keyboard
     void syncInputAcrossScreens();
+    /// Esc on this screen: "quit?" over the picture; Enter or a click on Quit
+    /// closes the receiver, Esc or any other key stays
+    void handleQuitQuestion();
+    void answerQuit(bool quit);
+    /// The Mac gets this PC's mouse and keyboard (with control, and nothing on top)
+    void refreshInputCapture();
     /// Second screen: its connection ended for good, or needs what only the
     /// first screen does (pairing, a question): the first one closes it
     bool secondScreenFailed(std::string& why) const;
@@ -339,6 +345,8 @@ private:
     std::unique_ptr<SecondScreenSetup> secondSetup_;
     PairingManager* sharedPairing_ = nullptr;        // second screen: the first one's records
     bool secondNeedsCode_ = false;                   // second screen: the Mac asked it for a code
+    bool confirmingQuit_ = false;                    // Esc was pressed: the question is up
+    bool quitRequested_ = false;                     // answered Quit (second screen: the first one closes)
     // Two screens on one loop: neither waits for its monitor's refresh while
     // the other has a frame. A render that found no free frame slot waits for
     // the loop (which also wakes on the slot's handle) instead of blocking it.

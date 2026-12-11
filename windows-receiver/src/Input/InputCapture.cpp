@@ -51,13 +51,26 @@ void InputCapture::onMouseMove(int windowX, int windowY, int windowW, int window
     exdp::InputEventPayload evt;
     evt.eventType = (uint8_t)exdp::InputEventType::MouseMove;
     normalizeCoords(windowX, windowY, windowW, windowH, evt.x, evt.y);
+    // Beyond an edge (onMousePush): how far, in the fields a move leaves 0
+    evt.scrollDeltaX = (float)m_pushX;
+    evt.scrollDeltaY = (float)m_pushY;
+    m_pushX = m_pushY = 0;
     sendEvent(evt);
+}
+
+void InputCapture::onMousePush(int pushX, int pushY, int windowX, int windowY, int windowW, int windowH) {
+    if (!m_enabled) return;
+    // Added up until the next move may go (the 120 Hz limit, flushPendingMove)
+    m_pushX += pushX;
+    m_pushY += pushY;
+    onMouseMove(windowX, windowY, windowW, windowH);
 }
 
 void InputCapture::flushPendingMove() {
     if (!m_movePending) return;
     if (!m_enabled) {
         m_movePending = false;
+        m_pushX = m_pushY = 0;
         return;
     }
     if (pendingMoveDueInUs() == 0) onMouseMove(m_pendingX, m_pendingY, m_pendingW, m_pendingH);

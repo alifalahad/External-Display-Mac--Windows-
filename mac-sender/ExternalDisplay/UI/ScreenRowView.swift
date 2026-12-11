@@ -16,6 +16,7 @@ struct ScreenRowView: View {
     var moveHere: () -> Void = {}
     var giveControl: () -> Void = {}
     var showSettings: () -> Void = {}
+    var mirror: (Bool) -> Void = { _ in }
     var stop: () -> Void = {}
 
     /// Two lines, so that nothing is squeezed at the window's minimum width: who
@@ -101,6 +102,11 @@ struct ScreenRowView: View {
             if !macOwn && screen.mayControl && !screen.controls {
                 Button("Give the mouse and keyboard to ‘\(screen.name)’") { giveControl() }
             }
+            if !macOwn {   // this Mac's own screen on the PC, or a screen of its own (Paired PCs has it too)
+                Button(screen.showsMac ? "Show a screen of its own instead" : "Mirror this Mac's screen on it") {
+                    mirror(!screen.showsMac)
+                }
+            }
             Button("Show in Displays Settings") { showSettings() }
             Divider()
             Button(macOwn ? "Stop showing this Mac's screen…" : "Stop this screen…", role: .destructive) { stop() }
@@ -110,8 +116,8 @@ struct ScreenRowView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(macOwn ? "This Mac's own screen, watched by PCs" : "Move the front window here, give this PC the mouse and "
-              + "keyboard, or stop its screen")
+        .help(macOwn ? "This Mac's own screen, watched by PCs" : "Move the front window here, mirror this Mac's screen "
+              + "on it, give this PC the mouse and keyboard, or stop its screen")
     }
 
 }

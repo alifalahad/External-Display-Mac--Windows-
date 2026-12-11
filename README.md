@@ -74,12 +74,12 @@ Both machines must be on the same network, and not a guest Wi-Fi.
 4. Click **Start**. Each PC that connects gets a screen of its own.
 
 **Windows**
-1. Unzip the folder somewhere of your own, such as Documents (not Program Files).
-2. Run **ExternalDisplayReceiver.exe**.
-   - If Windows says "Windows protected your PC", click **More info** → **Run anyway**.
+1. Run **ExternalDisplay-…-Setup.exe** (or unzip the **.zip**, somewhere of your own, not Program
+   Files). If Windows says "Windows protected your PC", click **More info** → **Run anyway**.
+2. Open **External Display** from the Start menu.
    - When the firewall asks, allow it on **Private networks**.
    - The PC finds the Mac by itself. On networks that block that (guest Wi-Fi, offices), press
-     **A** and type the address the Mac app shows under "If the PC cannot find this Mac".
+     **A** and type the address the Mac app shows while it waits for PCs.
 
 Then pair the two machines (below). Step by step, and what to do when something does not work:
 [docs/INSTALL.md](docs/INSTALL.md).
@@ -130,15 +130,16 @@ If a Mac no longer accepts the PC, the PC asks before pairing again; it never fo
 itself.
 
 **Names.** Each side shows the other under a name you can choose, the computer's name until then.
-On the Mac, click its name in the bar under the preview ("Name shown on PCs"). On the PC, press
+On the Mac: Settings (⌘,), "Name shown on PCs". On the PC, press
 **F7** ("Name shown on Macs"). Two Macs with the same name are told apart by a short tag, and a
 renamed Mac stays the one used last.
 
-**Several PCs.** While one PC shows the display, another PC that connects waits and says "… is
-showing on ‘Office PC’. Press Enter to move the display here." **Enter** moves the picture. The
-first PC then offers **Enter** to bring it back, and the Mac shows a notice with *Move back*.
+**Several PCs.** Each gets a screen of its own (up to four); one uses the mouse and keyboard at a
+time, the others watch, and F9 asks for them. With *One PC at a time* instead, the others wait:
+"… is showing on ‘Office PC’. Press Enter to move the display here." **Enter** moves the picture.
+The first PC then offers **Enter** to bring it back, and the Mac shows a notice with *Move back*.
 
-Controls on Windows: **Esc** quit · **F6** this Mac's screens (if it lets this PC watch), then
+Controls on Windows: **Esc** quit (asks first) · **F6** this Mac's screens (if it lets this PC watch), then
 another Mac · **F7** name of this PC ·
 **F9** ask for the Mac's mouse & keyboard · **F10** a second screen on the second monitor ·
 **F11** full screen / window · **F2** diagnostics ·

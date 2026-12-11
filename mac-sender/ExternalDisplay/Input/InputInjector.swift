@@ -141,8 +141,28 @@ final class InputInjector {
         CGAssociateMouseAndMouseCursorPosition(1)
     }
 
+    /// How far a move went (the fields mouse events carry, which some apps
+    /// follow), and how far the PC's mouse pushed beyond its screen's edge (a
+    /// PC sends that in the scroll fields of a move): pushed at the bottom of a
+    /// PC's screen, the Dock comes to that screen. Every other push is one
+    /// point to the side and back, for the Dock: it follows a pointer that
+    /// moves along the edge.
+    static func moveDeltas(from old: CGPoint, to new: CGPoint, push: (x: Float, y: Float),
+                           step: Int) -> (x: Int64, y: Int64, sideways: CGFloat) {
+        func whole(_ v: Float) -> CGFloat { v.isFinite ? CGFloat(max(-1000, min(1000, v))) : 0 }
+        let px = whole(push.x), py = whole(push.y)
+        let sideways: CGFloat = px != 0 || py != 0 ? (step.isMultiple(of: 2) ? 1 : -1) : 0
+        return (Int64((new.x - old.x + px).rounded()), Int64((new.y - old.y + py).rounded()), sideways)
+    }
+
     private func handleMouseMove(_ p: InputEventPayload) {
-        let point = normalizedToDisplay(x: p.x, y: p.y)
+        var point = normalizedToDisplay(x: p.x, y: p.y)
+        let delta = Self.moveDeltas(from: lastMousePos, to: point, push: (p.scrollDeltaX, p.scrollDeltaY), step: pushStep)
+        if delta.sideways != 0 {
+            pushStep += 1
+            let bounds = displayBounds
+            point.x = min(max(point.x + delta.sideways, bounds.minX), bounds.maxX - 1)
+        }
         warp(to: point)
 
         let type: CGEventType = leftButtonDown ? .leftMouseDragged :
@@ -152,6 +172,8 @@ final class InputInjector {
                                    mouseType: type,
                                    mouseCursorPosition: point,
                                    mouseButton: .left) else { return }
+        event.setIntegerValueField(.mouseEventDeltaX, value: delta.x)
+        event.setIntegerValueField(.mouseEventDeltaY, value: delta.y)
         event.post(tap: .cghidEventTap)
 
         Log.every(2, key: "mouse-move", .trace, .input,
@@ -314,16 +336,24 @@ final class InputInjector {
 
     // ── Coordinate Mapping ──────────────────────────────────────────────────
 
+    /// Pushes at an edge so far (moveDeltas): network queue
+    private var pushStep = 0
+
+    /// Where the streamed display is now (it follows the displays' arrangement)
+    private var displayBounds: CGRect {
+        if displayID != 0 {
+            let live = CGDisplayBounds(displayID)
+            if !live.isEmpty { return live }
+        }
+        return CGRect(x: displayOriginX, y: displayOriginY, width: displayWidth, height: displayHeight)
+    }
+
     /// Receiver coordinates (0…1 across the streamed display) → global Mac
     /// points. Clamped: the pointer can never leave the streamed display,
     /// whatever the receiver sends (NaN counts as 0).
     func normalizedToDisplay(x: Float, y: Float) -> CGPoint {
         func unit(_ v: Float) -> CGFloat { v.isNaN ? 0 : CGFloat(min(max(v, 0), 1)) }
-        var bounds = CGRect(x: displayOriginX, y: displayOriginY, width: displayWidth, height: displayHeight)
-        if displayID != 0 {
-            let live = CGDisplayBounds(displayID)
-            if !live.isEmpty { bounds = live }
-        }
+        let bounds = displayBounds
         // The last pixel row/column is width-1 / height-1
         return CGPoint(
             x: bounds.minX + unit(x) * max(bounds.width - 1, 0),
