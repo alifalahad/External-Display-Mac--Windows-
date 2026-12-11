@@ -45,7 +45,7 @@ BitrateGovernor   bitrate follows the delay ◀───────────
 
 | Folder | Responsibility |
 |---|---|
-| `App/` | `ReceiverApp` (main loop, phases; a remembered Mac that does not answer: the next paired one, D8; F9 asks for the Mac's mouse and keyboard, S3; F6's list of the Mac's screens and the notices about watching, S4), `MacFinder` and `MacChooser` (the list of Macs; those that answer on this network first: D8), `MacAddress` (typed addresses, the PC's networks first, remembered addresses: D7), `NetworkInfo` (adapters, network profile, firewall rule: D7), `SingleInstance` (one receiver per Windows session: D8), `Options`, `Settings` (`receiver-settings.txt`), `StatusText`, `Window`, `Log` (5 MB, then `.1`, also while running: D9), `SecurityLog` (`security.log`, the short record of security events: D9), `CrashHandler` |
+| `App/` | `ReceiverApp` (main loop, phases; a remembered Mac that does not answer: the next paired one, D8; F9 asks for the Mac's mouse and keyboard, S3; F6's list of the Mac's screens and the notices about watching, S4; F10's second screen on the second monitor, a second `ReceiverApp` run by the first, S6), `MonitorLayout` (S6: which monitor, where it is, when the second screen opens), `MacFinder` and `MacChooser` (the list of Macs; those that answer on this network first: D8), `MacAddress` (typed addresses, the PC's networks first, remembered addresses: D7), `NetworkInfo` (adapters, network profile, firewall rule: D7), `SingleInstance` (one receiver per Windows session: D8), `Options`, `Settings` (`receiver-settings.txt`), `StatusText`, `Window`, `Log` (5 MB, then `.1`, also while running: D9), `SecurityLog` (`security.log`, the short record of security events: D9), `CrashHandler` |
 | `Network/` | `Protocol.h` (with `AllowedBeforeProof` / `PlaintextAllowed`: D9), `StreamReceiver` (TCP/UDP, handshake, decryption, clock sync, where the display is while this PC waits and taking it: D4; the Mac it looks for, addresses where another Mac answers skipped, DISCONNECT when its user ends the session: D8; who has the mouse and keyboard, S3; the screens it may watch, what it shows, who watches it, S4), `UdpPort` (the video port, exclusive, the next free one when another program holds it: D8), `HandshakeExtension` (who the Mac is: records after HELLO and KEY_EXCHANGE, names, IDs), `FrameAssembler` (reassembly, parity repair), `DelayMonitor` (queuing delay on the way), `NetworkSimulator` (test loss and narrow links) |
 | `Security/` | `Crypto` (CNG wrappers, DPAPI), `SecureChannel` (key schedule, session ciphers), `ReplayWindow`, `PairingManager` (`pairings.dat`: every paired Mac, sealed with DPAPI; the device IDs), `PairingStore` (its records and versioned text, the update from `pairing.dat`), `PairingPolicy` (which key after KEY_EXCHANGE, when to ask), `PairingRecord` (the old one-pairing text) |
 | `Decoder/` | `H264Decoder` (Media Foundation; D3D11 hardware or software) |
@@ -66,12 +66,12 @@ matters more than a complete history.
 | Mac | main | SwiftUI, 1 Hz diagnostics, clipboard poll | — |
 | Windows | UDP thread | receive, authenticate, de-duplicate, reassemble; measure the queuing delay, send RATE_FEEDBACK every 100 ms | incomplete frames dropped 10 frames later |
 | Windows | network thread | TCP control, handshake, reconnection | — |
-| Windows | UI thread | messages, decode, render, metrics | input queue 4 frames (trimmed to the newest keyframe); newest decoded picture wins; 1 frame in the swap chain |
+| Windows | UI thread | messages, decode, render, metrics (S6: of both screens, one after the other) | input queue 4 frames (trimmed to the newest keyframe); newest decoded picture wins; 1 frame in the swap chain |
 | Windows | SystemMonitor thread | CPU / RAM / GPU counters, 1 Hz | — |
 | Windows | mDNS thread (only while the list of Macs is open, and while the network thread looks for a Mac's new address) | asks every 3 s, reads every answer | a Mac silent for 10 s leaves the list |
 
 The Windows UI thread sleeps in `MsgWaitForMultipleObjectsEx`. It wakes for:
-- a frame arriving (an event set by the network thread);
+- a frame arriving (an event set by the network thread; with a second screen, either screen's);
 - window input;
 - a timer (overlay updates at 4 Hz, statistics at 1 Hz).
 
@@ -231,6 +231,30 @@ before S5 it made each screen again, which failed while the displays slept and g
 after five tries. A capture stopped while the displays are awake (seen when another PC's screen is
 removed) starts again after 0.25 s on the same display; only a screen whose display is gone is
 made again.
+
+## Two monitors on one PC (SCREENS.md S6)
+
+F10 on the PC opens a second screen of the Mac on the PC's other monitor. On the PC it is a second
+`ReceiverApp` with a `Window` of its own on that monitor (`Window::Role::SecondScreen`: it does
+not end the message loop when closed, and has its own window class so a second start still finds
+the first window), its own renderer, decoder, `StreamReceiver` (HELLO record "monitor 1",
+RECEIVER_CAPS with where that monitor is) and `InputCapture`. The first `ReceiverApp` owns it and
+runs it inside its loop: one UI thread pumps both windows' messages and waits on both wake events.
+It shares the first's pairing records, never pairs, never chooses a Mac, and carries no
+clipboard. `MonitorLayout` picks the monitor (the one sharing the longest edge with the first
+window's) and where it is, and decides when the second screen opens and closes: only on proven
+facts (the F10 setting, a second monitor, a session whose proven KEY_EXCHANGE said the Mac takes
+it, the PC's screen shown), so the first connection connecting again does not close it. F3 on
+either window applies to both (one mouse and keyboard). The second screen's log lines say `/2`.
+
+On the Mac the second connection is a `Peer` like any other, with `monitor = 1`; its screen key is
+the device ID with "#2" (`ScreenKey`), which is what `ScreenCaptureEngine`, `ConnectionPolicy`,
+`ViewerRates`, the pacers and the kept screens use. Rights, control and pairing stay per device.
+Each screen has its `InputInjector`, mapping input to its own display; the two of one PC share a
+`HeldInput` (buttons, keys, last position), so a drag that starts on one screen and ends on the
+other stays a drag, and control moving lets go of everything wherever it is. The engine places the
+second display beside the first (`ScreenPlan.pairOrigins`, `CGConfigureDisplayOrigin`); when
+another display is in that spot, the two move together past the other displays.
 
 ## Reliability (SCREENS.md S7)
 

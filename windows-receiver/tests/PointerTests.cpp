@@ -98,6 +98,23 @@ static void TestWireLayout() {
     caps.scalePercent = 200;
     CHECK(sizeof(caps) == 20);
     CHECK(ToHex(&caps, sizeof(caps)) == std::string("07000000" "3c000000" "400b0000" "08070000" "c8000000"));
+    // SCREENS.md S6: a second monitor's connection adds where it is, 8 bytes
+    // (TwoMonitorTests.swift reads these: left of the first, 120 points up)
+    struct {
+        exdp::ReceiverCapsPayload caps;
+        exdp::ReceiverCapsPlacement placement;
+    } placed{};
+    placed.caps.flags = 6;
+    placed.caps.refreshHz = 60;
+    placed.caps.pixelsWide = 1920;
+    placed.caps.pixelsHigh = 1080;
+    placed.caps.scalePercent = 100;
+    placed.placement.side = exdp::MONITOR_SIDE_LEFT;
+    placed.placement.offset = -120;
+    CHECK(sizeof(placed) == 28);
+    CHECK(ToHex(&placed, sizeof(placed)) == std::string("06000000" "3c000000" "80070000" "38040000" "64000000"
+                                                        "02000000" "88ffffff"));
+    CHECK(exdp::MONITOR_SIDE_RIGHT == 1 && exdp::MONITOR_SIDE_ABOVE == 3 && exdp::MONITOR_SIDE_BELOW == 4);
     CHECK(static_cast<int>(exdp::MessageType::ReceiverCaps) == 0x90);
     CHECK(static_cast<int>(exdp::MessageType::CursorShape) == 0x91);
     CHECK(static_cast<int>(exdp::MessageType::CursorPosition) == 0x92);

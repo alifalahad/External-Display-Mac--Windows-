@@ -16,6 +16,8 @@ const char* kKeys = "A type the Mac's address  ·  F7 name of this PC  ·  F11 f
 // DEVICES.md D1: back to the list from every phase of a session
 const char* kSessionKeys = "F6 choose a Mac  ·  F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
 const char* kListKeys = "↑ ↓ choose  ·  Enter connect  ·  A type an address  ·  Del forget  ·  F8 paired Macs  ·  F7 PC name  ·  Esc quit";
+// SCREENS.md S6: on the second monitor (F6, F7 and F8 belong to the first screen)
+const char* kSecondScreenKeys = "F10 second screen off  ·  F11 full screen  ·  F2 diagnostics  ·  F3 mouse & keyboard  ·  Esc quit";
 
 std::string Seconds(double s) {
     char buf[32];
@@ -309,8 +311,35 @@ StatusStrings BuildStatus(const StatusInputs& in) {
             s.footer = "Enter forget  ·  any other key keep";
             break;
     }
+    if (in.secondScreen && !s.title.empty()) {   // S6: the card on this PC's second monitor
+        s.title = "Second screen · " + s.title;
+        s.footer = in.phase == AppPhase::ChoosingScreen
+                       ? "↑ ↓ choose  ·  Enter show  ·  F6 close the list  ·  F10 second screen off  ·  Esc quit"
+                       : kSecondScreenKeys;
+    }
     if (!in.rendererNote.empty()) s.body += "\n\n" + in.rendererNote;
     return s;
+}
+
+std::string SecondScreenNotice(SecondScreenNoticeKind kind, const std::string& macName) {
+    const std::string mac = macName.empty() ? std::string("the Mac") : macName;
+    const std::string Mac = macName.empty() ? std::string("The Mac") : macName;   // at the start of a sentence
+    switch (kind) {
+        case SecondScreenNoticeKind::On:
+            return "Second screen on: the other monitor shows a second screen of " + mac + ". F10 turns it off.";
+        case SecondScreenNoticeKind::Off:
+            return "Second screen off. F10 turns it on again.";
+        case SecondScreenNoticeKind::NoMonitor:
+            return "Second screen on: it opens when this PC has a second monitor. F10 turns it off.";
+        case SecondScreenNoticeKind::NotYet:
+            return "Second screen on: it opens once " + mac + " shows this PC's screen. F10 turns it off.";
+        case SecondScreenNoticeKind::MacCannot:
+            return Mac + " does not show a second screen for this PC: it needs “A screen for each PC” on, "
+                         "and its app up to date. F10 turns this off.";
+        case SecondScreenNoticeKind::Hint:
+            return "This PC has a second monitor: F10 shows a second screen of " + mac + " on it.";
+    }
+    return std::string();
 }
 
 std::string SearchHelp(const NetworkFacts& facts, double secondsSearching) {

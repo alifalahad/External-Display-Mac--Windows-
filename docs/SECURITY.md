@@ -57,7 +57,7 @@ against the real apps.
 
 | Threat (SCREENS.md S7) | Row | Checked by |
 |---|---|---|
-| A paired PC that fills the Mac's screens | 17 | At most one screen per PC: a second connection with the same key takes the first one's place (D4), never a second screen — `s7-soak` (8 s of two at once: one screen). Four screens in all, then "full" — `s2-full`, `ScreenPlanTests`. A PC can only be paired with the Mac's user's *Pair* click (D5). Two with S6, not built yet |
+| A paired PC that fills the Mac's screens | 17 | At most two screens per PC, one per monitor (S6): a second connection with the same key for the same monitor takes the first one's place (D4), never another screen — `s7-soak` (8 s of two at once: one screen), `TwoMonitorTests` (each replaces only its own); any monitor number but 0 counts as the second. Four screens in all, then "full" — `s2-full`, `ScreenPlanTests`; a second monitor counts against the four, and is turned away (DISCONNECT, after its proof) while the Mac shows one PC at a time — `s6-two-monitors`. A PC can only be paired with the Mac's user's *Pair* click (D5) |
 | Watching without the right | 19 | Refused and in the security record, nothing made — `s4-watch`, `WatchTests` |
 | Taking control without the right | 18 | View only refused and in the security record — `s3-control`, `ControlTests` |
 | One PC's key used for another | 9 | Every PC has its own key; a wrong key for a known device ID gets no session — `impostor`, `d9-attacks` |

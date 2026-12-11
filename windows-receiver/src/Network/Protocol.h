@@ -288,8 +288,9 @@ struct PairRejectPayload {
 // ── Pointer (docs/SMOOTHNESS.md, step 1) ────────────────────────────────────
 
 /// RECEIVER_CAPS payload (Windows → Mac, 20 bytes; 8 before SCREENS.md S2,
-/// and a Mac before S2 reads only those). Sent once the session is encrypted,
-/// and again whenever it changes.
+/// and a Mac before S2 reads only those; 28 with ReceiverCapsPlacement from a
+/// second monitor's connection, S6). Sent once the session is encrypted, and
+/// again whenever it changes.
 struct ReceiverCapsPayload {
     uint32_t flags = 0;
     uint32_t refreshHz = 0;          // the screen showing the picture (step 7): the Mac streams
@@ -299,6 +300,21 @@ struct ReceiverCapsPayload {
     uint32_t scalePercent = 0;       // same logical size. 0 = unknown
 };
 static_assert(sizeof(ReceiverCapsPayload) == 20, "ReceiverCapsPayload must be 20 bytes");
+/// SCREENS.md S6: 8 more bytes after ReceiverCapsPayload from the connection
+/// of a PC's second monitor (28 in all; a Mac before S6 reads the first 20):
+/// where that monitor is next to the PC's first one. The Mac puts the second
+/// screen there, so the pointer and dragged windows cross as on the PC.
+struct ReceiverCapsPlacement {
+    uint8_t side = 0;               // MONITOR_SIDE_*; 0 = not said
+    uint8_t reserved[3] = {};
+    int32_t offset = 0;             // along the shared edge, in the first monitor's points:
+                                    // from its top (right, left) or its left (above, below)
+};
+static_assert(sizeof(ReceiverCapsPlacement) == 8, "ReceiverCapsPlacement must be 8 bytes");
+constexpr uint8_t MONITOR_SIDE_RIGHT = 1;   // the second monitor is right of the first
+constexpr uint8_t MONITOR_SIDE_LEFT  = 2;
+constexpr uint8_t MONITOR_SIDE_ABOVE = 3;
+constexpr uint8_t MONITOR_SIDE_BELOW = 4;
 constexpr uint32_t CAP_LOCAL_CURSOR = 1 << 0;   // we draw the pointer: capture without it
 constexpr uint32_t CAP_PARITY       = 1 << 1;   // send VIDEO_PARITY: we rebuild lost fragments (step 5)
 constexpr uint32_t CAP_PACING       = 1 << 2;   // spread each frame's datagrams over ~1 ms (step 5)

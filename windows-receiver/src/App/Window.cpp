@@ -6,25 +6,37 @@
 #include "App/Dpi.h"
 #include "App/Log.h"
 #include "Input/InputCapture.h"
+#include <algorithm>
 #include <stdexcept>
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0   // Windows 8.1+, missing from older headers
 #endif
 
-Window::Window(const wchar_t* title, bool fullscreen)
-    : fullscreen_(fullscreen)
+Window::Window(const wchar_t* title, bool fullscreen, Role role, const RECT* monitor)
+    : fullscreen_(fullscreen), role_(role),
+      className_(role == Role::SecondScreen ? kSecondScreenClassName : kClassName)
 {
     RegisterWindowClass();
 
-    if (fullscreen) {
-        CreateFullscreenWindow(title);
+    RECT area = {};
+    if (monitor) {
+        area = *monitor;
     } else {
-        CreateWindowedWindow(title);
+        HMONITOR primary = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi = { sizeof(mi) };
+        GetMonitorInfoW(primary, &mi);
+        area = mi.rcMonitor;
+    }
+    if (fullscreen) {
+        CreateFullscreenWindow(title, area);
+    } else {
+        CreateWindowedWindow(title, area);
     }
 
     dpi_ = DpiForWindow(hwnd_);
-    ShowWindow(hwnd_, SW_SHOW);
+    // S6: the second screen appears without taking the keyboard from the first
+    ShowWindow(hwnd_, role_ == Role::SecondScreen ? SW_SHOWNOACTIVATE : SW_SHOW);
     UpdateWindow(hwnd_);
 }
 
@@ -33,7 +45,7 @@ Window::~Window() {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
-    UnregisterClassW(kClassName, GetModuleHandleW(nullptr));
+    UnregisterClassW(className_, GetModuleHandleW(nullptr));
 }
 
 void Window::RegisterWindowClass() {
@@ -44,39 +56,51 @@ void Window::RegisterWindowClass() {
     wc.hInstance     = GetModuleHandleW(nullptr);
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-    wc.lpszClassName = kClassName;
+    wc.lpszClassName = className_;
 
-    if (!RegisterClassExW(&wc)) {
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         throw std::runtime_error("Failed to register window class");
     }
 }
 
-void Window::CreateFullscreenWindow(const wchar_t* title) {
-    // Get primary monitor dimensions
-    HMONITOR hMonitor = MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi = { sizeof(mi) };
-    GetMonitorInfoW(hMonitor, &mi);
+RECT Window::WindowedRectOn(const RECT& monitor) const {
+    // 1280×720 at 100 %, as large on a scaled screen; in the monitor's middle
+    POINT middle = { (monitor.left + monitor.right) / 2, (monitor.top + monitor.bottom) / 2 };
+    HMONITOR handle = MonitorFromPoint(middle, MONITOR_DEFAULTTOPRIMARY);
+    UINT dpi = DpiForWindow(nullptr);
+    if (hwnd_ && MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONULL) == handle) dpi = DpiForWindow(hwnd_);
+    const int w = (std::min)(ScaleForDpi(1280, dpi), static_cast<int>(monitor.right - monitor.left));
+    const int h = (std::min)(ScaleForDpi(720, dpi), static_cast<int>(monitor.bottom - monitor.top));
+    RECT rect = { middle.x - w / 2, middle.y - h / 2, middle.x - w / 2 + w, middle.y - h / 2 + h };
+    return rect;
+}
 
-    width_  = mi.rcMonitor.right  - mi.rcMonitor.left;
-    height_ = mi.rcMonitor.bottom - mi.rcMonitor.top;
+void Window::CreateFullscreenWindow(const wchar_t* title, const RECT& monitor) {
+    width_  = monitor.right  - monitor.left;
+    height_ = monitor.bottom - monitor.top;
 
     // Save a reasonable windowed rect for toggle (1280×720 at 100 %, scaled)
-    const UINT dpi = DpiForWindow(nullptr);
-    savedWindowRect_ = {
-        mi.rcMonitor.left + ScaleForDpi(100, dpi),
-        mi.rcMonitor.top + ScaleForDpi(100, dpi),
-        mi.rcMonitor.left + ScaleForDpi(100 + 1280, dpi),
-        mi.rcMonitor.top + ScaleForDpi(100 + 720, dpi)
-    };
+    if (role_ == Role::Main) {
+        const UINT dpi = DpiForWindow(nullptr);
+        savedWindowRect_ = {
+            monitor.left + ScaleForDpi(100, dpi),
+            monitor.top + ScaleForDpi(100, dpi),
+            monitor.left + ScaleForDpi(100 + 1280, dpi),
+            monitor.top + ScaleForDpi(100 + 720, dpi)
+        };
+    } else {
+        savedWindowRect_ = WindowedRectOn(monitor);
+    }
 
-    // WS_POPUP = borderless, no title bar
+    // WS_POPUP = borderless, no title bar. S6: the second screen is shown by
+    // the constructor, without taking the keyboard.
     hwnd_ = CreateWindowExW(
         WS_EX_APPWINDOW,
-        kClassName,
+        className_,
         title,
-        WS_POPUP | WS_VISIBLE,
-        mi.rcMonitor.left,
-        mi.rcMonitor.top,
+        WS_POPUP | (role_ == Role::Main ? WS_VISIBLE : 0),
+        monitor.left,
+        monitor.top,
         width_,
         height_,
         nullptr,
@@ -90,7 +114,7 @@ void Window::CreateFullscreenWindow(const wchar_t* title) {
     }
 }
 
-void Window::CreateWindowedWindow(const wchar_t* title) {
+void Window::CreateWindowedWindow(const wchar_t* title, const RECT& monitor) {
     // 1280×720 at 100 %, as large on a scaled screen
     const UINT dpi = DpiForWindow(nullptr);
     width_  = ScaleForDpi(1280, dpi);
@@ -101,13 +125,16 @@ void Window::CreateWindowedWindow(const wchar_t* title) {
 
     int adjustedWidth  = rc.right - rc.left;
     int adjustedHeight = rc.bottom - rc.top;
+    // The main window where Windows likes; the second screen on its monitor (S6)
+    const bool placed = role_ == Role::SecondScreen;
+    const RECT where = WindowedRectOn(monitor);
 
     hwnd_ = CreateWindowExW(
         0,
-        kClassName,
+        className_,
         title,
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT,
+        WS_OVERLAPPEDWINDOW | (role_ == Role::Main ? WS_VISIBLE : 0),
+        placed ? where.left : CW_USEDEFAULT, placed ? where.top : CW_USEDEFAULT,
         adjustedWidth,
         adjustedHeight,
         nullptr,
@@ -122,6 +149,17 @@ void Window::CreateWindowedWindow(const wchar_t* title) {
 
     // Save windowed rect for toggle
     GetWindowRect(hwnd_, &savedWindowRect_);
+}
+
+void Window::MoveToMonitor(const RECT& monitor) {
+    if (fullscreen_) {
+        savedWindowRect_ = WindowedRectOn(monitor);   // F11 opens the window on this monitor
+        SetWindowPos(hwnd_, nullptr, monitor.left, monitor.top, monitor.right - monitor.left,
+                     monitor.bottom - monitor.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    } else {
+        const RECT where = WindowedRectOn(monitor);
+        SetWindowPos(hwnd_, nullptr, where.left, where.top, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+    }
 }
 
 bool Window::ProcessMessages() {
@@ -321,9 +359,30 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
 
+    // S6: closing the second screen's window is the app's to decide (Esc and
+    // Alt+F4 there end the receiver, as on the first screen)
+    case WM_CLOSE:
+        if (self && self->role_ == Role::SecondScreen) {
+            self->closeRequested_ = true;
+            return 0;
+        }
+        break;
+
+    // F10 is a system key (it opens a menu bar): it comes as WM_SYSKEYDOWN
+    case WM_SYSKEYDOWN:
+        if (wp == VK_F10 && self) {   // SCREENS.md S6: the second screen on or off
+            if ((lp & (1 << 30)) == 0) self->secondScreenToggle_ = true;
+            return 0;
+        }
+        break;
+
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        if (wp == VK_F10 && self) {   // S6 (as WM_KEYDOWN with some keyboards and remappers)
+            if ((lp & (1 << 30)) == 0) self->secondScreenToggle_ = true;
             return 0;
         }
         if (wp == VK_F6 && self) {   // DEVICES.md D1: back to the list of Macs
@@ -387,6 +446,7 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYUP:
     case WM_SYSKEYUP:
+        if (wp == VK_F10) return 0;   // S6: its press was never sent to the Mac (and no menu opens)
         if (self && self->inputCapture_) {
             self->inputCapture_->onKeyUp((uint16_t)wp);
         }
@@ -497,7 +557,7 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_DESTROY:
-        PostQuitMessage(0);
+        if (!self || self->role_ == Role::Main) PostQuitMessage(0);   // S6: not the second screen
         return 0;
     }
 

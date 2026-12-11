@@ -99,7 +99,24 @@ ReceiverApp::ReceiverApp(Window& window, const Options& options)
     presentImmediately_ = options_.presentImmediately;
 }
 
+ReceiverApp::ReceiverApp(Window& window, const Options& options, const SecondScreenSetup& setup)
+    : window_(window), options_(options), secondSetup_(std::make_unique<SecondScreenSetup>(setup)) {
+    // SCREENS.md S6: the second screen. The first one records the benchmark.
+    options_.benchSeconds = 0;
+    options_.testPattern = false;
+    renderer_ = CreateRenderer(window_, options_.gpu, options_.renderer, rendererDegraded_);
+    LOG_INFO("Renderer") << "Rendering on " << WideToUtf8(renderer_->GetAdapterName()) << " ("
+                         << RendererModeName(renderer_->GetMode()) << " mode)";
+    wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    localPointerWanted_ = options_.localCursor;
+    presentImmediately_ = options_.presentImmediately;
+    sharedPairing_ = setup.pairing;
+    settings_ = setup.settings;
+}
+
 ReceiverApp::~ReceiverApp() {
+    // S6: the second screen first: it uses this one's pairing records
+    closeSecondScreen("");
     if (resolverCancel_) resolverCancel_->store(true);
     if (clipboard_) clipboard_->stop();
     if (receiver_) receiver_->disconnect();   // joins the network threads
@@ -131,6 +148,14 @@ void ReceiverApp::handleListInput() {
         using Kind = Window::ListInput::Kind;
         if (input.kind == Kind::ChooseMac) {   // F6
             if (options_.testPattern) continue;
+            if (isSecondScreen()) {   // S6: its own list of screens; the Macs are the first screen's
+                if (choosingScreen_) {
+                    closeScreenList();
+                } else if (openScreenList()) {
+                    LOG_INFO("Main") << "F6: the screens of " << macName_;
+                }
+                continue;
+            }
             if (chooser_) {
                 chooser_->key(MacChooser::Key::Other);   // already the list: only stops a countdown
             } else if (!choosingScreen_ && openScreenList()) {
@@ -221,6 +246,10 @@ int ReceiverApp::statusRowAt(int x, int y) const {
 }
 
 void ReceiverApp::updateFinding() {
+    if (isSecondScreen()) {   // S6: F6's list of screens only
+        handleListInput();
+        return;
+    }
     // D6: F8 opens and closes the paired Macs (from the list only)
     if (window_.TakePairedMacsRequest() && chooser_ && !forgetPending_ && !goodbye_) {
         showingPairedMacs_ = !showingPairedMacs_;
@@ -286,6 +315,7 @@ void ReceiverApp::checkFirstContact(int64_t nowUs) {
 }
 
 void ReceiverApp::checkVerifiedMac() {
+    if (isSecondScreen()) return;   // S6: the first screen keeps the records
     if (!receiver_ || macVerified_ || !receiver_->isSecure() || !receiver_->macIdentityVerified()) return;
     macVerified_ = true;
     const exdp::MacIdentity mac = receiver_->macIdentity();
@@ -366,6 +396,7 @@ void ReceiverApp::askForAddress() {
 
 void ReceiverApp::handleRenameRequest() {
     if (!window_.TakeRenameRequest()) return;
+    if (isSecondScreen()) return;   // S6: F7 belongs to the first screen
     // Renaming is touching the list: no Mac is chosen by itself behind the dialog
     if (chooser_) chooser_->key(MacChooser::Key::Other);
     const std::string computerName = DefaultReceiverName();
@@ -383,7 +414,7 @@ void ReceiverApp::handleRenameRequest() {
 }
 
 void ReceiverApp::checkSessionEnded() {
-    if (!receiver_) return;
+    if (!receiver_ || isSecondScreen()) return;   // S6: the first screen closes the second (secondScreenFailed)
     const StreamReceiver::State state = receiver_->getState();
     if (state != StreamReceiver::State::Disconnected && state != StreamReceiver::State::Error) return;
     const std::string mac = macName_;
@@ -709,10 +740,12 @@ void ReceiverApp::buildScreenRows() {
         screenRows_.push_back(row);
         screenRowIds_.push_back(screen.id);
     }
-    ScreenRow others;
-    others.kind = ScreenRow::Kind::OtherMacs;
-    screenRows_.push_back(others);
-    screenRowIds_.push_back(0);
+    if (!isSecondScreen()) {   // S6: the list of Macs belongs to the first screen
+        ScreenRow others;
+        others.kind = ScreenRow::Kind::OtherMacs;
+        screenRows_.push_back(others);
+        screenRowIds_.push_back(0);
+    }
     const int last = static_cast<int>(screenRows_.size()) - 1;
     screenHighlight_ = (std::min)((std::max)(0, screenHighlight_), last);
 }
@@ -869,6 +902,7 @@ void ReceiverApp::showNotice(const std::string& text, int64_t nowUs) {
 }
 
 std::string ReceiverApp::endSession() {
+    closeSecondScreen("the session ended");   // S6: no second screen without the first
     // The destructor's order: nothing may call into a part that is gone
     if (resolverCancel_) resolverCancel_->store(true);
     if (clipboard_) clipboard_->stop();
@@ -943,9 +977,13 @@ std::string ReceiverApp::endSession() {
     macTag_.clear();
     firstContactDeadlineUs_ = 0;
     macAddress_.clear();
+    macPort_ = 0;
     macServiceName_.clear();
     macId_.clear();
     macVerified_ = false;
+    secondRetryUs_ = 0;              // S6: the next Mac is asked afresh
+    secondPauseUs_ = 5'000'000;
+    secondDeclinedConnection_ = 0;
     lastStatusUs_ = 0;
     forceRender_ = true;
     return lastMessage;
@@ -957,6 +995,7 @@ void ReceiverApp::connectTo(const FoundMac& mac, const std::string& label) {
     const std::string macId = mac.id;
     const uint16_t port = mac.port ? mac.port : exdp::TCP_PORT;   // announced since D2
     macAddress_ = address;
+    macPort_ = port;
     macServiceName_ = serviceName;
     macId_ = macId;
     macVerified_ = false;
@@ -971,6 +1010,10 @@ void ReceiverApp::connectTo(const FoundMac& mac, const std::string& label) {
 
     decoder_ = std::make_unique<H264Decoder>();
     receiver_ = std::make_unique<StreamReceiver>();
+    if (isSecondScreen()) {   // S6: this PC's second monitor, beside its first
+        receiver_->setMonitor(1);
+        receiver_->setPlacement(secondSetup_->placement.side, secondSetup_->placement.offset);
+    }
 
     // Stream (re)start: the UI thread rebuilds the decoder
     receiver_->setStreamInfoCallback([this](uint32_t w, uint32_t h, uint32_t fps) {
@@ -1051,7 +1094,7 @@ void ReceiverApp::connectTo(const FoundMac& mac, const std::string& label) {
             SetEvent(wakeEvent_);
         });
 
-    receiver_->setPairingManager(pairing_.get());
+    receiver_->setPairingManager(sessionPairing());   // S6: the second screen uses the first one's
     receiver_->setTargetMac(macId, serviceName);   // D3: which device ID HELLO carries
     // The Mac may get a new address (DHCP, other network): the network thread
     // looks for this Mac by its ID (D2), or a 0.1.0 Mac by its service name.
@@ -1080,14 +1123,16 @@ void ReceiverApp::connectTo(const FoundMac& mac, const std::string& label) {
     });
     window_.SetInputCapture(input_.get());
 
-    clipboard_ = std::make_unique<ClipboardSync>();
-    receiver_->setClipboardCallback([this](const std::string& text) {   // Mac → Windows
-        if (clipboard_) clipboard_->receiveRemoteClipboard(text);
-    });
-    clipboard_->setClipboardCallback([this](const std::string& text) {  // Windows → Mac
-        if (receiver_ && clipboardAllowed_.load()) receiver_->sendClipboardData(text);   // D6
-    });
-    clipboard_->start(GetModuleHandle(nullptr));
+    if (!isSecondScreen()) {   // S6: one PC, one clipboard: the first screen's connection carries it
+        clipboard_ = std::make_unique<ClipboardSync>();
+        receiver_->setClipboardCallback([this](const std::string& text) {   // Mac → Windows
+            if (clipboard_) clipboard_->receiveRemoteClipboard(text);
+        });
+        clipboard_->setClipboardCallback([this](const std::string& text) {  // Windows → Mac
+            if (receiver_ && clipboardAllowed_.load()) receiver_->sendClipboardData(text);   // D6
+        });
+        clipboard_->start(GetModuleHandle(nullptr));
+    }
     forceRender_ = true;
 }
 
@@ -1250,16 +1295,32 @@ void ReceiverApp::finishFrame(const FrameTimeline& t) {
 
 void ReceiverApp::run() {
     ComScope com;
+    begin();
+    while (window_.ProcessMessages()) {   // S6: the second screen's window's messages too
+        if (!step()) break;               // the benchmark is done
+        sleepUntilNeeded(PipelineClock::NowUs());
+    }
+    finish();
+}
+
+void ReceiverApp::begin() {
     startTime_ = std::chrono::high_resolution_clock::now();
     lastTickUs_ = lastConsoleUs_ = phaseSinceUs_ = PipelineClock::NowUs();
     lastShowStats_ = window_.ShowStats();
 
+    if (isSecondScreen()) {   // S6: straight to the first screen's Mac
+        LOG_INFO("Main") << "Second screen: connecting to " << secondSetup_->macName << " as this PC's second monitor";
+        connectTo(secondSetup_->mac);
+        macName_ = secondSetup_->macName;
+        return;
+    }
     settings_ = LoadSettings(ReceiverSettingsPath());
     pairing_ = std::make_unique<PairingManager>();
     pairing_->initialize(settings_.lastMacName);   // D3: a 0.1.0 pairing belongs to the Mac used last
     rememberedMac_ = LastUsedMac(settings_.lastMacName, settings_.lastMacId);   // first in the list, also after F6
     LOG_INFO("Main") << "Macs see this PC as '" << (settings_.pcName.empty() ? DefaultReceiverName() : settings_.pcName)
                      << "' (F7 changes it)";
+    if (settings_.secondScreen) LOG_INFO("Main") << "Second screen on (F10): it opens on another monitor once a Mac shows this PC's screen";
     if (options_.testPattern) {
         LOG_INFO("Main") << "Test pattern mode (no network)";
     } else if (!options_.macAddress.empty()) {
@@ -1273,60 +1334,64 @@ void ReceiverApp::run() {
     if (options_.benchSeconds > 0) {
         LOG_INFO("Bench") << "Benchmark: " << options_.benchSeconds << " s, starts with the first video frame";
     }
+}
 
-    while (window_.ProcessMessages()) {
-        if (window_.WasResized()) {
-            renderer_->Resize(window_.GetWidth(), window_.GetHeight());
-            window_.ClearResizedFlag();
-            forceRender_ = true;
-        }
-        handleRendererLoss();
+bool ReceiverApp::step() {
+    if (window_.WasResized()) {
+        renderer_->Resize(window_.GetWidth(), window_.GetHeight());
+        window_.ClearResizedFlag();
+        forceRender_ = true;
+    }
+    handleRendererLoss();
 
-        // Phase 15: laptop woke up — the old TCP connection is dead, don't
-        // wait for the 15 s timeout
-        if (window_.TakeResumeEvent() && receiver_) {
-            LOG_INFO("Power") << "Resumed from sleep — reconnecting now";
-            receiver_->forceReconnect();
-        }
-
-        handleStreamRestart();
-        updateFinding();
-        handleRenameRequest();
-        handlePairingPrompt();
-        checkVerifiedMac();
-        if (receiver_) {
-            std::string message = receiver_->takeUserMessage();
-            if (!message.empty()) setNote(message);
-        }
-        checkSessionEnded();
-        checkFirstContact(PipelineClock::NowUs());   // D8
-        updateGoodbye(PipelineClock::NowUs());   // D6
-        updateRights(PipelineClock::NowUs());
-        handleControlKey(PipelineClock::NowUs());   // S3: F9
-        updateWatch(PipelineClock::NowUs());        // S4: what this PC shows, who watches its screen
-        if (clipboard_) clipboard_->poll();
-        if (input_) input_->flushPendingMove();
-        decodePending();
-
-        int64_t nowUs = PipelineClock::NowUs();
-        updateOverlay(nowUs);
-        updateStatus(nowUs);
-        updatePointer();
-        updateDisplayPath();
-        renderIfNeeded(nowUs);
-        trackScanout(nowUs);
-        tickOncePerSecond(nowUs);
-
-        if (bench_.due(nowUs)) {
-            std::printf("\n%s\n", bench_.finish(nowUs).c_str());
-            LOGF_INFO("Bench", "Files: %s-frames.csv, %s-seconds.csv, %s-summary.txt",
-                      bench_.basePath().c_str(), bench_.basePath().c_str(), bench_.basePath().c_str());
-            if (!frameStatsSeen_) LOG_INFO("Bench") << "No DXGI scan-out times — Total is measured to Present()";
-            break;   // benchmark complete: exit
-        }
-        sleepUntilNeeded(nowUs);
+    // Phase 15: laptop woke up — the old TCP connection is dead, don't
+    // wait for the 15 s timeout
+    if (window_.TakeResumeEvent() && receiver_) {
+        LOG_INFO("Power") << "Resumed from sleep — reconnecting now";
+        receiver_->forceReconnect();
     }
 
+    handleStreamRestart();
+    updateFinding();
+    handleRenameRequest();
+    handlePairingPrompt();
+    checkVerifiedMac();
+    if (receiver_) {
+        std::string message = receiver_->takeUserMessage();
+        if (!message.empty()) setNote(message);
+    }
+    checkSessionEnded();
+    checkFirstContact(PipelineClock::NowUs());   // D8
+    updateGoodbye(PipelineClock::NowUs());   // D6
+    updateRights(PipelineClock::NowUs());
+    handleControlKey(PipelineClock::NowUs());   // S3: F9
+    updateWatch(PipelineClock::NowUs());        // S4: what this PC shows, who watches its screen
+    if (clipboard_) clipboard_->poll();
+    if (input_) input_->flushPendingMove();
+    decodePending();
+
+    int64_t nowUs = PipelineClock::NowUs();
+    updateOverlay(nowUs);
+    updateStatus(nowUs);
+    updatePointer();
+    updateDisplayPath();
+    renderIfNeeded(nowUs);
+    trackScanout(nowUs);
+    tickOncePerSecond(nowUs);
+    if (!isSecondScreen()) updateSecondScreen(nowUs);   // S6: and its turn of the loop
+
+    if (bench_.due(nowUs)) {
+        std::printf("\n%s\n", bench_.finish(nowUs).c_str());
+        LOGF_INFO("Bench", "Files: %s-frames.csv, %s-seconds.csv, %s-summary.txt",
+                  bench_.basePath().c_str(), bench_.basePath().c_str(), bench_.basePath().c_str());
+        if (!frameStatsSeen_) LOG_INFO("Bench") << "No DXGI scan-out times — Total is measured to Present()";
+        return false;   // benchmark complete: exit
+    }
+    return true;
+}
+
+void ReceiverApp::finish() {
+    closeSecondScreen("the receiver ends");   // S6
     if (bench_.active()) {   // Esc before the benchmark finished: keep what we have
         LOG_WARN("Bench") << "Stopped early";
         std::printf("\n%s\n", bench_.finish(PipelineClock::NowUs()).c_str());
@@ -1395,6 +1460,11 @@ void ReceiverApp::handlePairingPrompt() {
     if (!receiver_) return;
     uint32_t request = 0;
     if (!receiver_->takeCodeRequest(request)) return;
+    if (isSecondScreen()) {   // S6: only the first screen pairs; it closes this one
+        LOG_WARN("Pairing") << "The Mac asked the second screen for a pairing code: it closes";
+        secondNeedsCode_ = true;
+        return;
+    }
 
     codeSent_ = false;
     updateStatus(PipelineClock::NowUs());   // show "Pair with …" behind the dialog
@@ -1566,6 +1636,7 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
                                                                                          : PairAgainWhy::MacForgotUs;
         if (!question.macName.empty()) in.macName = question.macName;
     }
+    in.secondScreen = isSecondScreen();               // S6
     in.macBusy = receiver_ && receiver_->macBusy();   // D4: shown while connecting again
     in.stoppedByMac = receiver_ && receiver_->stoppedByMac();   // S5
     if (phase == AppPhase::DisplayElsewhere && receiver_) {
@@ -1783,13 +1854,38 @@ void ReceiverApp::renderIfNeeded(int64_t& nowUs) {
 
     // Wait for a free frame slot, then take whatever arrived meanwhile: the
     // frame we present is the newest one, not the one that woke us
-    renderer_->WaitForFrameSlot(100);
+    if (slotTaken_) {
+        slotTaken_ = false;   // S6: the loop's wait took this screen's slot already
+    } else if (sharedLoop()) {
+        // S6: the other screen must not wait for this monitor's refresh: no
+        // free slot, no render now; the loop wakes when it frees
+        // (sleepUntilNeeded). After 100 ms it renders anyway, as the wait below.
+        if (!renderer_->WaitForFrameSlot(0)) {
+            if (!waitingForSlot_) slotWaitSinceUs_ = nowUs;
+            waitingForSlot_ = true;
+            if (nowUs - slotWaitSinceUs_ < 100'000) return;
+        }
+    } else {
+        renderer_->WaitForFrameSlot(100);
+    }
+    waitingForSlot_ = false;
     decodePending();
 
+    // A notice shows above the diagnostics too (F2 is on at the start): what
+    // F9, F10 or the Mac just did must be seen
+    std::wstring noticeAndStats;
+    const std::wstring* overlay = window_.ShowStats() ? &overlayText_ : nullptr;
+    if (noticeUntilUs_ > nowUs) {
+        if (overlay) {
+            noticeAndStats = notice_ + L"\n\n" + overlayText_;
+            overlay = &noticeAndStats;
+        } else {
+            overlay = &notice_;
+        }
+    }
     float elapsed = std::chrono::duration<float>(std::chrono::high_resolution_clock::now() - startTime_).count();
     const int64_t renderStartUs = PipelineClock::NowUs();
-    renderer_->Render(elapsed, static_cast<float>(frameCounter_),
-                      window_.ShowStats() ? &overlayText_ : noticeUntilUs_ > nowUs ? &notice_ : nullptr,
+    renderer_->Render(elapsed, static_cast<float>(frameCounter_), overlay,
                       showStatus_ ? &status_ : nullptr,
                       spriteShown_ ? &sprite_ : nullptr);
     nowUs = PipelineClock::NowUs();
@@ -1914,8 +2010,7 @@ void ReceiverApp::tickOncePerSecond(int64_t nowUs) {
               stageAvg(Stage::Total), total.samples ? total.p95Ms : -1.0);
 }
 
-void ReceiverApp::sleepUntilNeeded(int64_t nowUs) {
-    if (options_.testPattern) return;   // animating
+int64_t ReceiverApp::wakeDelayUs(int64_t nowUs) const {
     int64_t waitUs = 100'000;           // pairing requests, resume, state changes
     waitUs = (std::min)(waitUs, lastTickUs_ + 1'000'000 - nowUs);
     if (window_.ShowStats()) waitUs = (std::min)(waitUs, lastOverlayUs_ + 250'000 - nowUs);
@@ -1926,8 +2021,300 @@ void ReceiverApp::sleepUntilNeeded(int64_t nowUs) {
     // A mouse move held back by the 120 Hz limit
     const int64_t moveDueUs = input_ ? input_->pendingMoveDueInUs() : -1;
     if (moveDueUs >= 0) waitUs = (std::min)(waitUs, moveDueUs);
-    if (waitUs > 0) {
-        MsgWaitForMultipleObjectsEx(1, &wakeEvent_, static_cast<DWORD>((waitUs + 999) / 1000),
-                                    QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    // S6: a render waiting for its frame slot: the slot's handle wakes the
+    // loop; should it not (a lost device), within a refresh
+    if (waitingForSlot_) waitUs = (std::min)(waitUs, (int64_t)16'000);
+    return waitUs;
+}
+
+void ReceiverApp::sleepUntilNeeded(int64_t nowUs) {
+    if (options_.testPattern) return;   // animating
+    int64_t waitUs = wakeDelayUs(nowUs);
+    if (!secondApp_) {
+        if (waitUs > 0) {
+            MsgWaitForMultipleObjectsEx(1, &wakeEvent_, static_cast<DWORD>((waitUs + 999) / 1000),
+                                        QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
+        return;
     }
+    // S6: either screen's frames, timers and free frame slots wake the same loop
+    waitUs = (std::min)(waitUs, secondApp_->wakeDelayUs(nowUs));
+    HANDLE events[4] = { wakeEvent_, secondApp_->wakeEvent_, nullptr, nullptr };
+    ReceiverApp* slotOf[4] = { nullptr, nullptr, nullptr, nullptr };
+    DWORD count = 2;
+    for (ReceiverApp* app : { this, secondApp_.get() }) {
+        HANDLE slot = app->waitingForSlot_ && !app->slotTaken_ ? app->renderer_->FrameSlotHandle() : nullptr;
+        if (!slot) continue;
+        slotOf[count] = app;
+        events[count++] = slot;
+    }
+    if (waitUs <= 0) return;
+    const DWORD woke = MsgWaitForMultipleObjectsEx(count, events, static_cast<DWORD>((waitUs + 999) / 1000),
+                                                   QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    // A slot that woke the loop is taken by that wait: the next render uses it
+    if (woke >= WAIT_OBJECT_0 + 2 && woke < WAIT_OBJECT_0 + count) slotOf[woke - WAIT_OBJECT_0]->slotTaken_ = true;
+}
+
+// ── The second screen (SCREENS.md S6) ───────────────────────────────────────
+
+namespace {
+
+const char* SideText(uint8_t side) {
+    switch (side) {
+        case exdp::MONITOR_SIDE_RIGHT: return "right of";
+        case exdp::MONITOR_SIDE_LEFT:  return "left of";
+        case exdp::MONITOR_SIDE_ABOVE: return "above";
+        case exdp::MONITOR_SIDE_BELOW: return "below";
+        default:                       return "next to";
+    }
+}
+
+RECT ToRect(const MonitorRect& m) {
+    RECT r = { m.left, m.top, m.right, m.bottom };
+    return r;
+}
+
+} // namespace
+
+SecondScreenFacts ReceiverApp::secondScreenFacts() const {
+    SecondScreenFacts f;
+    f.wanted = settings_.secondScreen;
+    f.monitor = secondMonitorFound_;
+    f.session = receiver_ != nullptr;
+    f.open = secondApp_ != nullptr;
+    f.retryDue = secondRetryUs_ == 0 || PipelineClock::NowUs() >= secondRetryUs_;
+    if (receiver_) {
+        f.verified = receiver_->isSecure() && receiver_->macIdentityVerified();
+        // The Mac said so in this connection's proven KEY_EXCHANGE, and did not
+        // send the second screen away since (it went to one PC at a time)
+        f.macTakes = receiver_->macTakesSecondMonitor() &&
+                     (secondDeclinedConnection_ == 0 || receiver_->connectionCount() != secondDeclinedConnection_);
+        const AppPhase phase = currentPhase();
+        f.shown = f.verified && !receiver_->accessWaiting() &&
+                  (phase == AppPhase::Streaming || phase == AppPhase::WaitingForPicture ||
+                   phase == AppPhase::ChoosingScreen);
+    }
+    return f;
+}
+
+void ReceiverApp::updateSecondScreen(int64_t nowUs) {
+    // F10, on either screen
+    bool toggled = window_.TakeSecondScreenToggle();
+    if (secondWindow_ && secondWindow_->TakeSecondScreenToggle()) toggled = true;
+    // Esc or Alt+F4 on the second screen end the receiver, as on the first
+    if (secondWindow_ && secondWindow_->TakeCloseRequest()) PostMessageW(window_.GetHandle(), WM_CLOSE, 0, 0);
+    if (options_.testPattern) return;
+    if (toggled) {
+        settings_.secondScreen = !settings_.secondScreen;
+        SaveSettings(ReceiverSettingsPath(), settings_);
+        secondRetryUs_ = 0;   // F10 again: at once, and the Mac is asked again
+        secondPauseUs_ = 5'000'000;
+        secondDeclinedConnection_ = 0;
+        layoutKnown_ = false;
+        LOG_INFO("Main") << "F10: second screen " << (settings_.secondScreen ? "on" : "off");
+        if (!settings_.secondScreen) closeSecondScreen("F10");
+    }
+    if (!layoutKnown_ || nowUs - lastLayoutUs_ >= 1'000'000) refreshMonitorLayout(nowUs);
+
+    // Its connection ended, or it needs what only this screen does: closed, tried again later
+    std::string failed;
+    bool failedNow = false;
+    {
+        Log::TagScope tag("/2");
+        failedNow = secondApp_ && secondApp_->secondScreenFailed(failed);
+    }
+    if (failedNow) {
+        if (secondApp_->receiver_ && secondApp_->receiver_->macSaidDisconnect() && receiver_) {
+            secondDeclinedConnection_ = receiver_->connectionCount();   // not again in this connection
+        }
+        closeSecondScreen(failed);
+        secondRetryUs_ = nowUs + secondPauseUs_;
+        secondPauseUs_ = (std::min)(secondPauseUs_ * 2, (int64_t)60'000'000);
+        if (receiver_) showNotice("The second screen closed: " + failed + ".", nowUs);
+    }
+
+    const SecondScreenFacts facts = secondScreenFacts();
+    if (toggled) {
+        SecondScreenNoticeKind kind = SecondScreenNoticeKind::Off;
+        if (settings_.secondScreen) {
+            switch (SecondScreenWaitReason(facts)) {
+                case 2:  kind = SecondScreenNoticeKind::NoMonitor; break;
+                case 3:  kind = SecondScreenNoticeKind::NotYet; break;
+                case 4:  kind = SecondScreenNoticeKind::MacCannot; break;
+                default: kind = SecondScreenNoticeKind::On; break;
+            }
+        }
+        const std::string text = SecondScreenNotice(kind, macName_);
+        if (kind != SecondScreenNoticeKind::On) LOG_INFO("Main") << text;
+        showNotice(text, nowUs);
+    }
+    switch (DecideSecondScreen(facts)) {
+        case SecondScreenAction::Open:
+            openSecondScreen(nowUs);
+            break;
+        case SecondScreenAction::Close:
+            if (!facts.session) {
+                closeSecondScreen("the session ended");   // the first screen's card says why
+            } else if (!facts.monitor) {
+                closeSecondScreen("this PC has one monitor now");
+                showNotice("The second screen closed: this PC has one monitor now. It comes back with the other "
+                           "monitor.", nowUs);
+            } else {
+                closeSecondScreen("the Mac does not take a second monitor in this connection");
+                showNotice(SecondScreenNotice(SecondScreenNoticeKind::MacCannot, macName_), nowUs);
+            }
+            break;
+        case SecondScreenAction::None:
+            break;
+    }
+    // Once per run: a second monitor and a Mac that takes it, F10 off
+    if (!secondHintShown_ && !settings_.secondScreen && facts.monitor && facts.verified && facts.macTakes &&
+        currentPhase() == AppPhase::Streaming && noticeUntilUs_ <= nowUs) {
+        secondHintShown_ = true;
+        showNotice(SecondScreenNotice(SecondScreenNoticeKind::Hint, macName_), nowUs);
+    }
+    if (!secondApp_) return;
+    syncInputAcrossScreens();
+    {
+        Log::TagScope tag("/2");   // its lines say "/2"
+        secondApp_->step();
+    }
+    syncInputAcrossScreens();
+}
+
+void ReceiverApp::refreshMonitorLayout(int64_t nowUs) {
+    layoutKnown_ = true;
+    lastLayoutUs_ = nowUs;
+    const std::vector<MonitorEntry> entries = ListMonitors();
+    const HMONITOR mine = MonitorFromWindow(window_.GetHandle(), MONITOR_DEFAULTTONEAREST);
+    std::vector<MonitorRect> rects;
+    int first = -1;
+    for (size_t i = 0; i < entries.size(); i++) {
+        const RECT& r = entries[i].rect;
+        rects.push_back({ r.left, r.top, r.right, r.bottom });
+        if (entries[i].handle == mine) first = static_cast<int>(i);
+    }
+    const int second = ChooseSecondMonitor(rects, first);
+    const MonitorRect firstRect = first >= 0 ? rects[static_cast<size_t>(first)] : MonitorRect{};
+    const MonitorRect secondRect = second >= 0 ? rects[static_cast<size_t>(second)] : MonitorRect{};
+    if (rects == monitorsSeen_ && firstRect == firstMonitor_ && secondRect == secondMonitor_ &&
+        (second >= 0) == secondMonitorFound_) {
+        return;   // as before
+    }
+    monitorsSeen_ = rects;
+    firstMonitor_ = firstRect;
+    secondMonitor_ = secondRect;
+    secondMonitorFound_ = second >= 0;
+    if (!secondMonitorFound_) {
+        LOG_INFO("Main") << "Monitors: " << rects.size() << " (no second monitor for a second screen)";
+        return;
+    }
+    placement_ = PlaceSecondMonitor(firstRect, secondRect, ScreenSizeForWindow(window_.GetHandle()).scalePercent);
+    LOG_INFO("Main") << "Monitors: " << rects.size() << "; the second screen's is " << secondRect.width() << "×"
+                     << secondRect.height() << " px, " << SideText(placement_.side) << " this one ("
+                     << placement_.offset << " pt along its edge)";
+    if (secondApp_ && secondWindow_) {   // the monitors changed: it follows, and the Mac too
+        secondWindow_->MoveToMonitor(ToRect(secondRect));
+        if (secondApp_->receiver_) secondApp_->receiver_->setPlacement(placement_.side, placement_.offset);
+    }
+}
+
+void ReceiverApp::openSecondScreen(int64_t nowUs) {
+    if (!receiver_ || !secondMonitorFound_ || !pairing_) return;
+    SecondScreenSetup setup;
+    setup.pairing = pairing_.get();
+    setup.settings = settings_;
+    // The address the first screen reached, the Mac it proved (D2)
+    setup.mac.address = receiver_->connectedAddress();
+    if (setup.mac.address.empty()) setup.mac.address = macAddress_;
+    setup.mac.addresses = { setup.mac.address };
+    setup.mac.port = macPort_;
+    setup.mac.name = macServiceName_;
+    setup.mac.id = macId_;
+    setup.mac.displayName = macName_;
+    setup.macName = macName_;
+    setup.placement = placement_;
+    LOG_INFO("Main") << "Second screen: opening on the monitor " << SideText(placement_.side) << " this one";
+    const RECT monitor = ToRect(secondMonitor_);
+    try {
+        Log::TagScope tag("/2");
+        secondWindow_ = std::make_unique<Window>(L"External Display Receiver — second screen", true,
+                                                 Window::Role::SecondScreen, &monitor);
+        secondNeedsCode_ = false;
+        secondApp_.reset(new ReceiverApp(*secondWindow_, options_, setup));   // its constructor is private
+        secondApp_->begin();
+    } catch (const std::exception& e) {
+        LOG_ERROR("Main") << "The second screen could not open: " << e.what();
+        secondApp_.reset();
+        secondWindow_.reset();
+        secondRetryUs_ = nowUs + 60'000'000;
+        showNotice("The second screen could not open (see receiver.log).", nowUs);
+        return;
+    }
+    // One PC, one mouse and keyboard: F3's state as on this screen
+    const bool inputOn = input_ && input_->isEnabled();
+    if (secondApp_->input_) secondApp_->input_->setEnabled(inputOn);
+    secondInputWasOn_ = inputOn;
+    secondPauseUs_ = 5'000'000;
+}
+
+void ReceiverApp::closeSecondScreen(const std::string& why) {
+    if (!secondApp_ && !secondWindow_) return;
+    if (!why.empty()) LOG_INFO("Main") << "Second screen closed: " << why;
+    {
+        Log::TagScope tag("/2");
+        secondApp_.reset();      // says DISCONNECT: the Mac removes that screen at once
+        secondWindow_.reset();
+    }
+    forceRender_ = true;
+}
+
+void ReceiverApp::syncInputAcrossScreens() {
+    if (!secondApp_ || !input_ || !secondApp_->input_) return;
+    const bool first = input_->isEnabled(), second = secondApp_->input_->isEnabled();
+    if (first == second) {
+        secondInputWasOn_ = first;
+        return;
+    }
+    // F3 on one of them, or control came or went: the other follows
+    const bool on = first != secondInputWasOn_ ? first : second;
+    input_->setEnabled(on);
+    secondApp_->input_->setEnabled(on);
+    secondInputWasOn_ = on;
+}
+
+bool ReceiverApp::secondScreenFailed(std::string& why) const {
+    if (!receiver_) {
+        why = "no connection";
+        return true;
+    }
+    if (secondNeedsCode_) {
+        why = "the Mac asked it for a pairing code (only the first screen pairs)";
+        return true;
+    }
+    // (Each reason is shown to the user after "The second screen closed: ")
+    StreamReceiver::PairAgainRequest question;
+    if (receiver_->pairAgainPending(question) || receiver_->removedByMac() || receiver_->pairingClosed()) {
+        why = "the Mac does not accept this PC's key on it";
+        return true;
+    }
+    if (receiver_->accessRefused()) {
+        why = receiver_->stoppedByMac() ? "the Mac's user stopped this PC's screen" : "the Mac's user refused it";
+        return true;
+    }
+    const StreamReceiver::State state = receiver_->getState();
+    if (state == StreamReceiver::State::Disconnected || state == StreamReceiver::State::Error) {
+        why = receiver_->macSaidDisconnect() ? "the Mac closed it (it shows one PC at a time now, or it stopped)"
+                                             : "its connection ended";
+        return true;
+    }
+    // One PC at a time (D4 states): a second monitor has no place there
+    if (receiver_->isSecure()) {
+        const StreamReceiver::DisplayWhere where = receiver_->displayElsewhere().where;
+        if (where != StreamReceiver::DisplayWhere::Here && where != StreamReceiver::DisplayWhere::Full) {
+            why = "the Mac shows one PC at a time";
+            return true;
+        }
+    }
+    return false;
 }

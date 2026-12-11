@@ -1,5 +1,5 @@
 // =============================================================================
-// IdentityTests.cpp — Who is who (DEVICES.md D2)
+// IdentityTests.cpp — Who is who (DEVICES.md D2; the second monitor, SCREENS.md S6)
 // =============================================================================
 // Handshake extensions (the bytes mac-sender/Tests/IdentityTests.swift checks
 // too), hostile records, names on screen, Mac IDs, receiver-settings.txt and
@@ -115,6 +115,42 @@ static void TestWantedMac() {
     plain.features = FEATURE_MAC_IDENTITY;
     CHECK(ToHex(EncodeHelloExtension(plain)) == kHelloExtension);
     CHECK(exdp::REJECT_NOT_THIS_MAC == 7 && exdp::DISPLAY_RECONNECTING == 6);
+}
+
+/// SCREENS.md S6: a PC's second monitor in HELLO, a Mac that takes it in
+/// KEY_EXCHANGE (TwoMonitorTests.swift has the same bytes)
+static void TestSecondMonitorRecords() {
+    std::printf("Second monitor (S6): the same bytes as the Mac's\n");
+    static const char* kHello = "0105302e322e30" "0204ff010000" "060101";
+    HelloExtension hello;
+    hello.appVersion = "0.2.0";
+    hello.features = 0x1FF;
+    hello.monitor = 1;
+    CHECK(ToHex(EncodeHelloExtension(hello)) == kHello);
+    HelloExtension readHello;
+    std::vector<uint8_t> bytes = Hex(kHello);
+    CHECK(ParseHelloExtension(bytes.data(), bytes.size(), readHello) && readHello.monitor == 1 && readHello.features == 0x1FF);
+    hello.monitor = 0;   // its first monitor: no record, as before S6
+    CHECK(ToHex(EncodeHelloExtension(hello)) == "0105302e322e30" "0204ff010000");
+    std::vector<uint8_t> wrong = { 0x06, 2, 1, 0 };
+    CHECK(!ParseHelloExtension(wrong.data(), wrong.size(), readHello));   // a wrong length: invalid
+
+    static const char* kMac = "0105302e322e30" "0310" "07070707070707070707070707070707" "040653747564696f" "070401000000";
+    MacIdentity mac;
+    mac.hasId = true;
+    mac.id.fill(7);
+    mac.name = "Studio";
+    mac.appVersion = "0.2.0";
+    mac.features = MAC_FEATURE_SECOND_MONITOR;
+    CHECK(MAC_FEATURE_SECOND_MONITOR == 1);
+    CHECK(ToHex(EncodeKeyExchangeExtension(mac)) == kMac);
+    MacIdentity read;
+    CHECK(ParseMac(Hex(kMac), read) && read.features == MAC_FEATURE_SECOND_MONITOR && read.name == "Studio");
+    // A Mac before S6 says nothing: no feature
+    mac.features = 0;
+    CHECK(ParseMac(EncodeKeyExchangeExtension(mac), read) && read.features == 0);
+    CHECK(!ParseMac({ 0x07, 3, 1, 0, 0 }, read));                        // 3 bytes: invalid
+    CHECK(ParseMac({ 0x07, 4, 3, 0, 0, 0 }, read) && read.features == 3); // later bits are kept
 }
 
 static void TestHostileRecords() {
@@ -233,6 +269,16 @@ static void TestSettings() {
     CHECK(SaveSettings(path, s));
     CHECK(LoadSettings(path).lastMacId == s.lastMacId);
     std::remove(path.c_str());
+
+    // S6: F10's second screen, remembered; off when the line is missing or not 1
+    CHECK(!s.secondScreen && !ParseSettings("second_screen=0\n").secondScreen &&
+          !ParseSettings("second_screen=yes\n").secondScreen);
+    ReceiverSettings two = s;
+    two.secondScreen = true;
+    const std::string written = FormatSettings(two);
+    CHECK(written.find("second_screen=1\n") != std::string::npos);
+    CHECK(ParseSettings(written).secondScreen && ParseSettings(written).otherLines == s.otherLines);
+    CHECK(FormatSettings(s).find("second_screen") == std::string::npos);
 }
 
 static void TestPairingRecord() {
@@ -273,6 +319,7 @@ static void TestPairingRecord() {
 int main() {
     TestSharedBytes();
     TestWantedMac();
+    TestSecondMonitorRecords();
     TestHostileRecords();
     TestNames();
     TestSettings();

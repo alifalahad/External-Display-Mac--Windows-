@@ -293,6 +293,24 @@ public:
     /// taken; 0 before the first connection)
     uint16_t boundUdpPort() const { return m_boundUdpPort.load(); }
 
+    // ── Two monitors on one PC (SCREENS.md S6) ──
+    /// 1: this connection shows the PC's second monitor (HELLO record 0x06):
+    /// the Mac makes it a screen of its own, beside the first. Only to a Mac
+    /// that takes it (macTakesSecondMonitor on the first connection). Call
+    /// before connect().
+    void setMonitor(uint8_t monitor) { m_monitor = monitor ? 1 : 0; }
+    uint8_t monitor() const { return m_monitor; }
+    /// Where the second monitor is next to the first (exdp::MONITOR_SIDE_*,
+    /// offset in the first monitor's points), told in RECEIVER_CAPS bytes
+    /// 20–27; a change during a session is sent at once. Any thread.
+    void setPlacement(uint8_t side, int32_t offset);
+    /// The Mac said in a proven handshake that it takes a PC's second monitor
+    /// (KEY_EXCHANGE macFeatures bit 0). False before PAIR_ACCEPT. Any thread.
+    bool macTakesSecondMonitor() const;
+    /// The Mac ended this connection with DISCONNECT (S6: a second monitor's,
+    /// when the Mac goes to one PC at a time). Any thread.
+    bool macSaidDisconnect() const { return m_macSaidDisconnect.load(); }
+
     /// Tests: another UDP port, bound and announced in HELLO (two receivers
     /// on one computer). Call before connect().
     void setUdpPort(uint16_t port) { m_udpPort = port ? port : exdp::UDP_PORT; }
@@ -629,6 +647,11 @@ private:
     bool m_ownScreen = true;                 // S2: HELLO feature bit 5
     bool m_controlRequests = true;           // S3: HELLO feature bit 6
     bool m_watchScreens = true;              // S4: HELLO feature bit 7
+    uint8_t m_monitor = 0;                   // S6: HELLO record 0x06 (set before connect())
+    std::atomic<bool> m_macSaidDisconnect{false};
+    const char* m_logTag = nullptr;          // S6: the log tag of the thread that called connect()
+    std::atomic<uint8_t> m_side{0};          // S6: RECEIVER_CAPS bytes 20–27
+    std::atomic<int32_t> m_offset{0};
     mutable std::mutex m_controlMutex;
     std::string m_controllingPc;             // S2: DISPLAY_STATE 7 (m_controlMutex)
     ControlInfo m_control;                   // S3: CONTROL_STATE (m_controlMutex)

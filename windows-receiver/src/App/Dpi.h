@@ -11,6 +11,7 @@
 // =============================================================================
 
 #include <Windows.h>
+#include <vector>
 
 /// Call first in WinMain, before any window exists. Returns the mode in effect.
 const char* EnablePerMonitorDpi();
@@ -40,3 +41,11 @@ struct ScreenSize {
     UINT scalePercent = 0;
 };
 ScreenSize ScreenSizeForWindow(HWND hwnd);
+
+/// SCREENS.md S6: this PC's monitors, in Windows' order — each one's handle
+/// and rectangle in virtual-screen pixels
+struct MonitorEntry {
+    HMONITOR handle = nullptr;
+    RECT rect = {};
+};
+std::vector<MonitorEntry> ListMonitors();

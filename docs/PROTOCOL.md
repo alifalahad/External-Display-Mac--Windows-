@@ -47,7 +47,7 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | 0x52 | RATE_FEEDBACK | PC → Mac | 16 bytes every 100 ms while streaming: how long packets wait on the way (below) | yes |
 | 0x60 | INPUT_EVENT | PC → Mac | 24 bytes: type, button, key code, modifiers, x, y, scroll x, scroll y (x, y are 0…1 across the video) | yes |
 | 0x70 | CLIPBOARD | both | UTF-8 text (≤ 1 MB) | yes |
-| 0x90 | RECEIVER_CAPS | PC → Mac | 20 bytes (8 before SCREENS.md S2): flags u32 (bit 0: the PC draws the pointer; bit 1: send VIDEO_PARITY; bit 2: pace datagrams), refresh rate u32 (Hz of the screen showing the picture, 0 = unknown: the Mac streams at most that many frames per second, step 7), then from S2 that screen's width and height in pixels and its scale in percent (u32 each, 0 = unknown; [below](#a-screen-for-each-pc-screensmd-s2)). A Mac before S2 reads the first 8 bytes. Sent after PAIR_ACCEPT and whenever it changes (F4, another monitor, a new display mode or scale) | yes |
+| 0x90 | RECEIVER_CAPS | PC → Mac | 20 bytes (8 before SCREENS.md S2; 28 from a second monitor's connection, S6): flags u32 (bit 0: the PC draws the pointer; bit 1: send VIDEO_PARITY; bit 2: pace datagrams), refresh rate u32 (Hz of the screen showing the picture, 0 = unknown: the Mac streams at most that many frames per second, step 7), then from S2 that screen's width and height in pixels and its scale in percent (u32 each, 0 = unknown; [below](#a-screen-for-each-pc-screensmd-s2)), then from S6 where the second monitor is: side u8 (1 right of the first, 2 left, 3 above, 4 below; anything else = not said), 3 reserved, offset i32 along the shared edge in the first monitor's points ([below](#two-monitors-on-one-pc-screensmd-s6)). A Mac before S2 reads the first 8 bytes, one before S6 the first 20. Sent after PAIR_ACCEPT and whenever it changes (F4, another monitor, a new display mode or scale, the monitors rearranged) | yes |
 | 0x91 | CURSOR_SHAPE | Mac → PC | pointer image, when it changes (below) | yes |
 | 0x92 | CURSOR_POSITION | Mac → PC | 12 bytes: x, y (f32, 0…1 across the video), flags u32 (bit 0: visible) | yes |
 | 0x93 | DISPLAY_STATE | Mac → PC | 68 bytes: where the display is while this PC waits ([below](#more-than-one-pc-devicesmd-d4)); from S2 on also who uses the mouse and keyboard while this PC shows a screen of its own, and that the Mac is full ([below](#a-screen-for-each-pc-screensmd-s2)). From D4 on | yes |
@@ -129,6 +129,8 @@ length, or text that is not UTF-8 make the extension invalid, and the handshake 
 | 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
 | 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
 | 0x05 | wanted Mac | HELLO | 16 bytes: the ID of the Mac this PC is looking for (from its list or its records; none for a typed address). From D8 on ([below](#several-devices-devicesmd-d8)) |
+| 0x06 | monitor | HELLO | 1 byte: 1 = this connection shows the PC's second monitor. Left out for its first (0). Sent only to a Mac that said macFeatures bit 0 in this PC's last proven handshake. From SCREENS.md S6 on ([below](#two-monitors-on-one-pc-screensmd-s6)) |
+| 0x07 | macFeatures | KEY_EXCHANGE | u32 little-endian: bit 0 = this Mac takes a PC's second monitor as a screen of its own (said only while it makes a screen for each PC). Left out when 0. From S6 on |
 
 **Which bytes are hashed.** Each side hashes exactly what crossed the network. The Mac hashes
 the whole HELLO it received and the whole KEY_EXCHANGE it sent. The PC hashes the whole
@@ -475,8 +477,10 @@ and a PC that has it, talking to a Mac from before the step, simply never gets t
 | 6 | S3, one PC controls | asks for control with F9 | CONTROL_REQUEST, CONTROL_STATE |
 | 7 | S4, watch another screen | may watch other screens; its own may be watched | SCREEN_LIST, WATCH_REQUEST, WATCH_STATE, SCREEN_WATCHERS |
 | 8 | S5, the Mac as a hub | hears that its screen was stopped on the Mac | ACCESS 3 |
+| — | S6, two monitors on one PC | connects a second time for its second monitor, only to a Mac that says it takes one | HELLO record 0x06, KEY_EXCHANGE record 0x07, RECEIVER_CAPS bytes 20–27 |
 
-S6 (two monitors on one PC) is not built yet; S7 adds nothing on the wire.
+S6 needs no feature bit: the second connection says what it is (record 0x06), and only to a Mac
+that said it takes it (record 0x07). S7 adds nothing on the wire.
 
 ### A screen for each PC (SCREENS.md S2)
 
@@ -659,6 +663,43 @@ at once by itself.
 
 *Give the mouse and keyboard to …* moves control as CONTROL_STATE describes (S3), with "given on
 this Mac" in the Mac's security record. Nothing else in S5 crosses the network.
+
+### Two monitors on one PC (SCREENS.md S6)
+
+F10 on a PC with two monitors shows a second screen of the Mac on its other monitor. The PC makes
+a **second connection** to the same Mac, with the same device ID and key, and says in HELLO
+(record 0x06 = 1) that it shows its second monitor. On the Mac it is a screen of its own ("PC A ·
+2"; internally the device ID with "#2"), counted against the limit like any screen; the
+connection does not replace the PC's first one, and a connection of the same monitor again
+replaces only that one (a network drop). Rights, the mouse and keyboard, pairing and *Paired PCs*
+stay per PC:
+
+- **Control covers both screens.** CONTROL_STATE goes to both connections; input from either is
+  taken while the PC has control, each on the screen it came from, so the pointer and a dragged
+  window cross from one to the other. F9 on either asks for control for the PC. Clipboard text
+  goes over the first monitor's connection only.
+- **Where it is.** The second connection's RECEIVER_CAPS says on which side of the first monitor
+  it is and where along that edge (bytes 20–27), again when the monitors are rearranged. The Mac
+  puts that screen there; when another display is in that spot, it moves the two screens together
+  past its other displays, keeping them side by side.
+- **Watching.** Another PC may watch either of the PC's screens; a PC's own two screens are not
+  in its own list (SCREEN_LIST).
+- **Only to a Mac that takes it.** A Mac before S6 would take the second connection for the same
+  PC connecting again and let it replace the first, again and again. So the PC opens it only when
+  the Mac said macFeatures bit 0 in the first connection's **proven** KEY_EXCHANGE. A Mac says it
+  only while it makes a screen for each PC. When the Mac's user goes to one PC at a time, the
+  second monitor's connection gets DISCONNECT (and stays away; the PC does not ask again in that
+  connection), and the first keeps its screen. A second monitor's connection that arrives anyway
+  is sent DISCONNECT after its proof, without touching the first. The Mac closes such a connection
+  a second after DISCONNECT unless the PC hung up first: closing with unread data would reset the
+  connection and the PC would lose the DISCONNECT.
+
+| PC | Mac | What happens |
+|---|---|---|
+| S6 | S6, a screen for each PC | F10: a second screen beside the first |
+| S6 | S6, one PC at a time | no record 0x07: F10 says the Mac shows one PC at a time |
+| S6 | before S6 | no record 0x07: no second connection; F10 says the Mac's app is older or shows one PC at a time |
+| before S6 | S6 | one connection, as before (records 0x07 skipped) |
 
 ## Encryption (AES-256-GCM)
 

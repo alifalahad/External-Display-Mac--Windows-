@@ -145,6 +145,31 @@ can switch it on there; the PC follows at once.
 **Copy and paste stops working with one PC.** "Clipboard" is off for it in **Paired PCs** on the
 Mac.
 
+**F10 says "… does not show a second screen for this PC".** The Mac shows one PC at a time, or
+its app is older than this receiver. Choose **A screen for each PC** above the preview on the Mac
+(and update the Mac app), then press F10 twice (off and on): the PC asks again at once.
+
+**F10 says the second screen "opens when this PC has a second monitor".** Windows sees one
+monitor. Connect the second one and *extend* the desktop onto it (Windows key + P → **Extend**):
+*Duplicate* shows one desktop on both, which counts as one monitor.
+
+**The second screen is on the wrong side of the first on the Mac.** The PC tells the Mac where
+Windows has its monitors (Settings → System → Display → *Rearrange your displays*); fix it there
+and the Mac follows within a second. When another of the Mac's displays was in that spot, the Mac
+moved both of the PC's screens past its other displays: arrange them in System Settings → Displays
+if you like. `receiver.log` ("Monitors: 2; the second screen's is … left of this one") and the
+Mac's `sender.log` ("‘… · 2’ placed left of ‘…’") say what each side did.
+
+**Windows' taskbar covers the bottom of the second screen.** Windows shows a taskbar on every
+monitor, above a full-screen window that is not the active one. Click into the second screen, or
+turn off **Show my taskbar on all displays** (Settings → Personalization → Taskbar → Taskbar
+behaviors).
+
+**The second screen closes, and opens again after a while.** Its own connection failed: the
+reason is in `receiver.log` ("Second screen closed: …"); it is tried again after 5 s, then less
+often (at most once a minute) while it keeps failing. The second screen's lines in the log carry
+`/2` (`[Net/2]`, `[Main/2]`).
+
 **"Waiting for …" (Someone at the Mac must click Allow).** "Connects on its own" is off for this
 PC: the Mac asks each time it connects. Click **Allow** in the Mac app. A reconnect within a
 minute is not asked again.

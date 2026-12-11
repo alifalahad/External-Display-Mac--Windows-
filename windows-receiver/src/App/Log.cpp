@@ -137,11 +137,18 @@ bool ParseLevel(const std::string& text, LogLevel& out) {
     return false;
 }
 
+namespace {
+thread_local const char* tThreadTag = nullptr;   // S6: "/2" on the second screen's threads
+} // namespace
+
+void SetThreadTag(const char* tag) { tThreadTag = tag; }
+const char* ThreadTag() { return tThreadTag; }
+
 void Write(LogLevel level, const char* component, const std::string& message) {
     if (!Enabled(level)) return;
     char prefix[96];
-    std::snprintf(prefix, sizeof(prefix), "%s %-5s [%s] ", Timestamp().c_str(), LevelName(level),
-                  component ? component : "?");
+    std::snprintf(prefix, sizeof(prefix), "%s %-5s [%s%s] ", Timestamp().c_str(), LevelName(level),
+                  component ? component : "?", tThreadTag ? tThreadTag : "");
 
     std::lock_guard<std::mutex> lock(gMutex);
     if (gConsole) {

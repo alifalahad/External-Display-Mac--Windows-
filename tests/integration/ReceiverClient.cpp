@@ -206,9 +206,12 @@ struct TestPc {
     uint32_t width = 0, height = 0;   // the last START_STREAM's size (SCREENS.md S2)
     size_t keyframesAsked = 0;
 
-    TestPc(const std::string& pcName, const std::string& dir, uint16_t udpPort) : name(pcName), pm(dir) {
-        pm.initialize();
-        rx.setPairingManager(&pm);
+    /// shared: another TestPc's pairing records (S6: the same PC's second
+    /// monitor, as the app shares them between its two screens)
+    TestPc(const std::string& pcName, const std::string& dir, uint16_t udpPort, PairingManager* shared = nullptr)
+        : name(pcName), pm(dir) {
+        if (!shared) pm.initialize();
+        rx.setPairingManager(shared ? shared : &pm);
         rx.setReceiverName(pcName);
         rx.setUdpPort(udpPort);
         rx.setReceiverCaps(exdp::CAP_PARITY | exdp::CAP_PACING, 60);
@@ -2963,6 +2966,247 @@ int RunHub(const std::string& host, uint16_t port, const std::string& codeFile) 
 /// S5 (run-loopback.sh, s5-awake, EXDP_AWAKE_MINUTES, default 2): two PCs that
 /// only watch — no input at all — for that long. The Mac must hold its power
 /// assertion the whole time, never sleep, and keep sending both their frames.
+/// S6, real mode: a screen's display as macOS arranged it, from the report's
+/// "displays" ("PC A@1512,0,1280x720;PC A · 2@…")
+struct DisplayRect { int x = 0, y = 0, w = 0, h = 0; };
+bool DisplayOf(const std::string& displays, const std::string& name, DisplayRect& out) {
+    size_t start = 0;
+    while (start <= displays.size()) {
+        const size_t end = displays.find(';', start);
+        const std::string entry = displays.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (entry.rfind(name + "@", 0) == 0 &&
+            std::sscanf(entry.c_str() + name.size() + 1, "%d,%d,%dx%d", &out.x, &out.y, &out.w, &out.h) == 4) {
+            return true;
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return false;
+}
+
+/// S6, real mode: A's second screen where its monitor is (side, offset), touching A's first
+bool PlacedBeside(const std::string& displays, int side, int offset, std::string& seen) {
+    DisplayRect a, a2;
+    if (!DisplayOf(displays, "PC A", a) || !DisplayOf(displays, "PC A · 2", a2)) {
+        seen = "not both: " + displays;
+        return false;
+    }
+    seen = "A " + std::to_string(a.x) + "," + std::to_string(a.y) + " " + std::to_string(a.w) + "x" + std::to_string(a.h) +
+           ", A·2 " + std::to_string(a2.x) + "," + std::to_string(a2.y) + " " + std::to_string(a2.w) + "x" + std::to_string(a2.h);
+    switch (side) {
+        case 1: return a2.x == a.x + a.w && a2.y - a.y == offset;
+        case 2: return a2.x + a2.w == a.x && a2.y - a.y == offset;
+        case 3: return a2.y + a2.h == a.y && a2.x - a.x == offset;
+        case 4: return a2.y == a.y + a.h && a2.x - a.x == offset;
+        default: return false;
+    }
+}
+
+/// S6 (run-loopback.sh, s6-two-monitors, a Mac with up to 4 screens): PC A
+/// shows its first monitor and, because the Mac said in its proven
+/// KEY_EXCHANGE that it takes one, its second (HELLO monitor = 1, A's pairing,
+/// no code), left of the first; PC B shows its screen. A's second monitor is a
+/// screen more (not a reconnect of its first: no flapping, no gap); the mouse
+/// and keyboard are A's on both of its screens, B's input is dropped; F9 on B,
+/// then F9 on A's second monitor; B may watch both of A's screens, A neither
+/// of its own; the second monitor moves; it drops and comes back; it closes
+/// and its screen goes at once. The Mac goes to one PC at a time: A's second
+/// monitor hears DISCONNECT and stays away, A's first keeps its screen; a
+/// second monitor that tries anyway is turned away after its proof without
+/// touching A's first; A's next connection hears that the Mac takes no second
+/// monitor; back to several, it does again.
+int RunTwoMonitors(const std::string& host, uint16_t port, const std::string& codeFile) {
+    using Control = StreamReceiver::Control;
+    int failures = 0;
+    auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
+    StartWatchdog();
+    MacUser mac{ Env("EXDP_MAC_COMMAND_FILE_WIN"), Env("EXDP_MAC_REPORT_FILE_WIN") };
+    const std::string openFile = Env("EXDP_OPEN_PAIRING_FILE_WIN");
+    std::remove(codeFile.c_str());
+    TestPc a("PC A", Env("EXDP_PC_DIR"), exdp::UDP_PORT);
+    TestPc b("PC B", Env("EXDP_PC_B_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 2));
+    a.rx.setScreenSize(1280, 720, 100);
+    b.rx.setScreenSize(1280, 720, 100);
+    std::vector<TestPc*> all = { &a, &b };
+
+    Step("pairing two PCs");
+    a.rx.connect(host, port);
+    expect(PairWithCode(a, codeFile, { &a }), "PC A pairs");
+    expect(OpenPairing(openFile), "pairing opened for B");
+    b.rx.connect(host, port);
+    expect(PairWithCode(b, codeFile, all), "PC B pairs");
+    expect(WaitFor(all, 15000, [&] { return a.frames() > 60 && b.frames() > 60; }), "both show their screens");
+    expect(a.rx.macTakesSecondMonitor(), "the Mac says in its proven KEY_EXCHANGE that it takes a second monitor");
+    expect(mac.command(all, "rights PC A|watch=1") && mac.command(all, "rights PC B|watch=1"), "both may watch");
+
+    Step("A's second monitor");
+    TestPc a2("PC A", Env("EXDP_PC_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 1), &a.pm);   // A's records
+    a2.rx.setMonitor(1);
+    a2.rx.setScreenSize(1920, 1080, 100);
+    a2.rx.setPlacement(exdp::MONITOR_SIDE_LEFT, -120);
+    all = { &a, &a2, &b };
+    const uint32_t aConnections = a.rx.connectionCount();
+    int64_t from = PipelineClock::NowUs();
+    a2.rx.connect(host, port);
+    uint32_t request = 0;
+    bool askedCode = false;
+    expect(WaitFor(all, 10000, [&] {
+               if (a2.rx.takeCodeRequest(request)) askedCode = true;
+               return a2.frames() > 30;
+           }), "A's second monitor shows a screen of its own");
+    expect(!askedCode, "with A's pairing: no code asked");
+    Pause(all, 1500);
+    int64_t to = PipelineClock::NowUs();
+    expect(a.rx.connectionCount() == aConnections && a.rx.getState() == StreamReceiver::State::Streaming,
+           "A's first monitor keeps its connection (the second is not a reconnect of it)");
+    expect(a.longestGapUs(from, to) < 100'000 && b.longestGapUs(from, to) < 100'000,
+           "no gap over 100 ms for A's first monitor or B while A's second arrives (A " +
+           std::to_string(int(Ms(a.longestGapUs(from, to)))) + " ms, B " + std::to_string(int(Ms(b.longestGapUs(from, to)))) + " ms)");
+    expect(a2.sized(1920, 1080), "A's second screen has its monitor's size, 1920x1080 (got " + a2.sizeText() + ")");
+    expect(a.sized(1280, 720), "A's first screen keeps its size (got " + a.sizeText() + ")");
+    auto report = mac.report(all);
+    expect(Contains(report["screens"], "PC A@1280x720") && Contains(report["screens"], "PC A · 2@1920x1080") &&
+           Contains(report["screens"], "PC B@1280x720"), "three screens on the Mac (" + report["screens"] + ")");
+    expect(report["placements"] == "PC A · 2:2/-120",
+           "the Mac knows where A's second monitor is: left, 120 up ('" + report["placements"] + "')");
+    const bool real = !report["displays"].empty();   // the app's engine: real virtual displays
+    if (real) {
+        std::string seen;
+        expect(WaitFor(all, 5000, [&] { return PlacedBeside(mac.report(all)["displays"], 2, -120, seen); }),
+               "macOS has A's second screen left of its first, 120 points up (" + seen + ")");
+        std::printf("[Client] displays: %s\n", seen.c_str());
+    }
+    std::printf("[Client] A's two screens: %s and %s; placement %s\n", a.sizeText().c_str(), a2.sizeText().c_str(),
+                report["placements"].c_str());
+
+    Step("control and input on both of A's screens");
+    expect(WaitFor(all, 3000, [&] { return Controls(a, Control::Here) && Controls(a2, Control::Here) &&
+                                           Controls(b, Control::Other, "PC A"); }),
+           "A has the mouse and keyboard, told on both of its screens (A " + ControlText(a) + ", A·2 " + ControlText(a2) +
+           ", B " + ControlText(b) + ")");
+    Move(a, 4);
+    Move(a2, 6);
+    Move(b, 3);
+    Pause(all, 1000);
+    report = mac.report(all);
+    expect(report["inputBy"] == "PC A · 2:6;PC A:4", "A's input lands on the screen it came from (inputBy '" + report["inputBy"] + "')");
+    expect(Count(report, "inputDropped") == 3, "B's 3 are dropped (" + report["inputDropped"] + ")");
+
+    Step("F9 on B, then on A's second monitor");
+    expect(b.rx.requestControl(), "F9 on B sent");
+    expect(WaitFor(all, 3000, [&] { return Controls(b, Control::Here) && Controls(a, Control::Other, "PC B") &&
+                                           Controls(a2, Control::Other, "PC B"); }),
+           "B has them; both of A's screens are told (A " + ControlText(a) + ", A·2 " + ControlText(a2) + ")");
+    Move(a2, 2);
+    Pause(all, 500);
+    report = mac.report(all);
+    expect(Count(report, "inputDropped") == 5, "A's second monitor's input is dropped now (" + report["inputDropped"] + ")");
+    expect(a2.rx.requestControl(), "F9 on A's second monitor sent");
+    expect(WaitFor(all, 3000, [&] { return Controls(a, Control::Here) && Controls(a2, Control::Here) &&
+                                           Controls(b, Control::Other, "PC A"); }),
+           "F9 on A's second monitor gives A the mouse and keyboard (A " + ControlText(a) + ", B " + ControlText(b) + ")");
+    Move(a2, 1);
+    Pause(all, 500);
+    report = mac.report(all);
+    expect(report["inputBy"] == "PC A · 2:7;PC A:4", "A's second monitor's input counts again (inputBy '" +
+           report["inputBy"] + "')");
+
+    Step("who may watch what");
+    expect(WaitFor(all, 3000, [&] {
+               const std::string bList = ListText(b), aList = ListText(a), a2List = ListText(a2);
+               return Contains(bList, " PC A ") && Contains(bList, " PC A · 2 ") && !Contains(aList, "PC A") &&
+                      !Contains(a2List, "PC A") && Contains(aList, "PC B") && Contains(a2List, "PC B");
+           }),
+           "B may watch both of A's screens; neither of A's lists its own (B: " + ListText(b) + " | A: " + ListText(a) +
+           " | A·2: " + ListText(a2) + ")");
+
+    Step("the second monitor moves");
+    a2.rx.setPlacement(exdp::MONITOR_SIDE_ABOVE, 40);
+    expect(WaitFor(all, 3000, [&] { return mac.report(all)["placements"] == "PC A · 2:3/40"; }),
+           "the Mac hears where it is now: above, 40 along");
+    if (real) {
+        std::string seen;
+        expect(WaitFor(all, 5000, [&] { return PlacedBeside(mac.report(all)["displays"], 3, 40, seen); }),
+               "macOS moved A's second screen above its first, 40 points along (" + seen + ")");
+    }
+
+    Step("the second monitor drops and comes back");
+    from = PipelineClock::NowUs();
+    a2.rx.disconnect(false);   // no goodbye: the network dropped
+    Pause({ &a, &b }, 1000);
+    report = mac.report({ &a, &b });
+    expect(Contains(report["screens"], "PC A · 2@1920x1080"), "its screen is kept while it is away (" + report["screens"] + ")");
+    expect(Controls(a, Control::Here), "A keeps the mouse and keyboard (" + ControlText(a) + ")");
+    const size_t a2Before = a2.frames();
+    a2.rx.connect(host, port);
+    expect(WaitFor(all, 8000, [&] { return a2.frames() > a2Before + 30; }), "A's second monitor shows its screen again");
+    to = PipelineClock::NowUs();
+    expect(a.longestGapUs(from, to) < 100'000, "no gap over 100 ms for A's first monitor meanwhile (" +
+           std::to_string(int(Ms(a.longestGapUs(from, to)))) + " ms)");
+    expect(a.rx.connectionCount() == aConnections, "A's first monitor kept its connection all along");
+
+    Step("the second monitor closes");
+    from = PipelineClock::NowUs();
+    a2.rx.disconnect();   // goodbye: F10 off
+    Pause({ &a, &b }, 1500);
+    to = PipelineClock::NowUs();
+    report = mac.report({ &a, &b });
+    expect(!Contains(report["screens"], "PC A · 2") && Contains(report["screens"], "PC A@1280x720"),
+           "its screen goes at once, A's first stays (" + report["screens"] + ")");
+    expect(a.longestGapUs(from, to) < 100'000, "no gap over 100 ms for A's first monitor when its second closed");
+    expect(Controls(a, Control::Here), "A keeps the mouse and keyboard (" + ControlText(a) + ")");
+
+    Step("again, then the Mac goes to one PC at a time");
+    a2.rx.connect(host, port);
+    const size_t a2Again = a2.frames();
+    expect(WaitFor({ &a, &a2, &b }, 8000, [&] { return a2.frames() > a2Again + 30; }), "A's second monitor is back");
+    from = PipelineClock::NowUs();
+    expect(mac.command({ &a, &a2, &b }, "screens 1"), "the Mac's user chooses one PC at a time");
+    expect(WaitFor({ &a, &a2, &b }, 5000, [&] {
+               return a2.rx.macSaidDisconnect() && a2.rx.getState() == StreamReceiver::State::Disconnected; }),
+           "A's second monitor hears DISCONNECT and stays away (state " + std::to_string(int(a2.rx.getState())) + ")");
+    Pause({ &a, &b }, 1500);
+    to = PipelineClock::NowUs();
+    report = mac.report({ &a, &b });
+    expect(report["showing"] == "PC A", "A's first monitor keeps the display (showing '" + report["showing"] + "')");
+    expect(a.longestGapUs(from, to) < 150'000, "A's frames go on (longest gap " +
+           std::to_string(int(Ms(a.longestGapUs(from, to)))) + " ms)");
+    expect(a.rx.connectionCount() == aConnections, "A's first monitor kept its connection");
+
+    Step("a second monitor that tries anyway");
+    TestPc a3("PC A", Env("EXDP_PC_DIR"), static_cast<uint16_t>(exdp::UDP_PORT + 4), &a.pm);
+    a3.rx.setMonitor(1);
+    a3.rx.setScreenSize(1920, 1080, 100);
+    from = PipelineClock::NowUs();
+    a3.rx.connect(host, port);
+    expect(WaitFor({ &a, &b, &a3 }, 8000, [&] {
+               return a3.rx.macSaidDisconnect() && a3.rx.getState() == StreamReceiver::State::Disconnected; }),
+           "turned away after its proof, with DISCONNECT");
+    Pause({ &a, &b, &a3 }, 2500);   // it does not come back by itself
+    to = PipelineClock::NowUs();
+    expect(a3.frames() == 0 && a3.rx.connectionCount() == 1, "no picture, no second attempt (" +
+           std::to_string(a3.rx.connectionCount()) + " connections)");
+    expect(a.rx.connectionCount() == aConnections && a.longestGapUs(from, to) < 100'000,
+           "A's first monitor is not touched (no flapping, longest gap " + std::to_string(int(Ms(a.longestGapUs(from, to)))) + " ms)");
+    a3.rx.disconnect();
+
+    Step("A's next connection hears what the Mac takes now");
+    a.rx.forceReconnect();
+    expect(WaitFor({ &a, &b }, 8000, [&] { return a.rx.connectionCount() > aConnections && a.rx.isSecure() &&
+                                                  a.rx.macIdentityVerified(); }), "A connected again");
+    expect(!a.rx.macTakesSecondMonitor(), "one PC at a time: no second monitor said in KEY_EXCHANGE");
+    expect(mac.command({ &a, &b }, "screens 4"), "the Mac's user chooses a screen for each PC again");
+    const uint32_t aNow = a.rx.connectionCount();
+    a.rx.forceReconnect();
+    expect(WaitFor({ &a, &b }, 8000, [&] { return a.rx.connectionCount() > aNow && a.rx.macTakesSecondMonitor(); }),
+           "a screen for each PC: A's next connection hears it again");
+
+    a.rx.disconnect();
+    b.rx.disconnect();
+    std::printf("[Client] %s (%d failures)\n", failures == 0 ? "PASSED" : "FAILED", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 int RunAwake(const std::string& host, uint16_t port, const std::string& codeFile) {
     int failures = 0;
     auto expect = [&](bool c, const std::string& what) { if (!c) { failures++; std::printf("  FAIL: %s\n", what.c_str()); } };
@@ -3402,6 +3646,7 @@ int main(int argc, char** argv) {
     if (mode == "s5-hub") return RunHub(host, port, codeFile);           // SCREENS.md S5
     if (mode == "s5-awake") return RunAwake(host, port, codeFile);
     if (mode == "s5-display-sleep") return RunDisplaySleep(host, port, codeFile);
+    if (mode == "s6-two-monitors") return RunTwoMonitors(host, port, codeFile);   // SCREENS.md S6
     if (mode == "s7-soak") return RunSoak(host, port, codeFile);         // SCREENS.md S7
 
     PairingManager pm(Env("EXDP_PC_DIR"));   // "": next to the .exe

@@ -14,11 +14,19 @@
 //   (SCREENS.md S4); F6 again ends the session.
 //
 // Without a picture the window shows a status card instead of a console.
+//
+// Two monitors (SCREENS.md S6): F10 shows a second screen of the Mac on the
+// PC's other monitor. It is a ReceiverApp of its own (window, renderer,
+// decoder, connection with HELLO monitor = 1, input), owned and run by this
+// one's loop; it shares the paired Macs, never pairs and never chooses a Mac.
+// It opens only while the Mac shows this PC's screen and said in a proven
+// handshake that it takes a second monitor.
 // =============================================================================
 
 #include "App/MacAddress.h"
 #include "App/MacChooser.h"
 #include "App/MacFinder.h"
+#include "App/MonitorLayout.h"
 #include "App/Options.h"
 #include "App/Settings.h"
 #include "App/StatusText.h"
@@ -59,6 +67,40 @@ public:
                                                          RendererMode firstMode, std::string& degraded);
 
 private:
+    // ── The loop (S6: the second screen's is run by the first's) ──
+    void begin();
+    /// One turn: messages were taken already. False: the benchmark is done.
+    bool step();
+    void finish();
+    /// How long the loop may sleep (it wakes earlier for a message or a frame)
+    int64_t wakeDelayUs(int64_t nowUs) const;
+
+    // ── The second screen (SCREENS.md S6) ──
+    /// What the second screen connects with: the first screen's Mac and pairing
+    struct SecondScreenSetup {
+        PairingManager* pairing = nullptr;   // the first screen's: outlives the second
+        ReceiverSettings settings;           // this PC's name (never saved by the second)
+        FoundMac mac;                        // the address the first one reached
+        std::string macName;                 // as the first screen shows it
+        MonitorPlacement placement;
+    };
+    /// The second screen's app: on `window`, connecting at once
+    ReceiverApp(Window& window, const Options& options, const SecondScreenSetup& setup);
+    bool isSecondScreen() const { return secondSetup_ != nullptr; }
+    /// F10, the monitors, the Mac: opens, moves and closes the second screen,
+    /// then runs its turn of the loop
+    void updateSecondScreen(int64_t nowUs);
+    SecondScreenFacts secondScreenFacts() const;
+    void openSecondScreen(int64_t nowUs);
+    void closeSecondScreen(const std::string& why);
+    /// The monitors: which one is the second, and where it is (every second)
+    void refreshMonitorLayout(int64_t nowUs);
+    /// F3 on either screen: one PC, one mouse and keyboard
+    void syncInputAcrossScreens();
+    /// Second screen: its connection ended for good, or needs what only the
+    /// first screen does (pairing, a question): the first one closes it
+    bool secondScreenFailed(std::string& why) const;
+
     // ── Finding the Mac (DEVICES.md D1) ──
     /// automatic: at start; false after F6 or when a session ended
     void startChoosing(bool automatic);
@@ -155,6 +197,8 @@ private:
     void tickOncePerSecond(int64_t nowUs);
     void sleepUntilNeeded(int64_t nowUs);
     AppPhase currentPhase() const;
+    /// The session's pairing records: this app's, or the first screen's (S6)
+    PairingManager* sessionPairing() const { return pairing_ ? pairing_.get() : sharedPairing_; }
     void setNote(const std::string& note);
 
     Window& window_;
@@ -175,6 +219,7 @@ private:
     std::string macId_;              // from its TXT record, then proven by the handshake (D2)
     std::string macName_;            // shown
     std::string macAddress_;
+    uint16_t macPort_ = 0;           // S6: the second screen connects there too
     std::string macTag_;             // D8: " · 3f2a" when two Macs in the list shared its name
     bool macVerified_ = false;       // checkVerifiedMac() ran for this session
 
@@ -289,6 +334,32 @@ private:
     uint32_t elsewhereSerial_ = 0;
     int64_t elsewhereSinceUs_ = 0;
     static constexpr int64_t kTakeArmUs = 750'000;
+
+    // S6: the second screen. Its setup is set only in the second screen's app.
+    std::unique_ptr<SecondScreenSetup> secondSetup_;
+    PairingManager* sharedPairing_ = nullptr;        // second screen: the first one's records
+    bool secondNeedsCode_ = false;                   // second screen: the Mac asked it for a code
+    // Two screens on one loop: neither waits for its monitor's refresh while
+    // the other has a frame. A render that found no free frame slot waits for
+    // the loop (which also wakes on the slot's handle) instead of blocking it.
+    bool waitingForSlot_ = false;
+    bool slotTaken_ = false;                         // the loop's wait took this screen's slot
+    int64_t slotWaitSinceUs_ = 0;
+    bool sharedLoop() const { return isSecondScreen() || secondApp_ != nullptr; }
+    // First screen: the second one (the app before its window goes)
+    std::unique_ptr<Window> secondWindow_;
+    std::unique_ptr<ReceiverApp> secondApp_;
+    int64_t secondRetryUs_ = 0;                      // after a failure: not before
+    int64_t secondPauseUs_ = 5'000'000;              // doubles with each failure, at most a minute
+    uint32_t secondDeclinedConnection_ = 0;          // the Mac said DISCONNECT to it in this connection (+1)
+    bool secondHintShown_ = false;                   // "F10 shows a second screen" once per run
+    bool secondInputWasOn_ = false;                  // F3's state at the last loop
+    bool layoutKnown_ = false;
+    int64_t lastLayoutUs_ = 0;
+    bool secondMonitorFound_ = false;
+    MonitorRect firstMonitor_, secondMonitor_;
+    MonitorPlacement placement_;
+    std::vector<MonitorRect> monitorsSeen_;          // the layout at the last look
 
     // Pointer drawn here (docs/SMOOTHNESS.md, step 1)
     std::mutex pointerMutex_;                // network thread → UI thread

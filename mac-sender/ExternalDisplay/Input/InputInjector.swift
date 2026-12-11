@@ -16,6 +16,18 @@ import CoreGraphics
 import Carbon.HIToolbox
 import ApplicationServices
 
+/// What a PC holds down, and where its pointer was last. The injectors of one
+/// PC's two screens share it (SCREENS.md S6): a drag that starts on its first
+/// monitor and ends on its second stays a drag, and when control moves, what
+/// it held is let go whichever screen it was on. Network queue only.
+final class HeldInput {
+    var left = false
+    var right = false
+    var middle = false
+    var keys = Set<CGKeyCode>()
+    var lastMousePos = CGPoint(x: 960, y: 600)
+}
+
 final class InputInjector {
 
     // ── Configuration ───────────────────────────────────────────────────────
@@ -34,20 +46,40 @@ final class InputInjector {
     /// above, so input follows the display when the displays are rearranged.
     var displayID: CGDirectDisplayID = 0
 
+    /// Buttons and keys held, the last pointer position: shared with the
+    /// injector of the same PC's other screen (S6; the engine sets it before
+    /// the screen takes input)
+    var held = HeldInput()
+
     /// Track mouse position for delta-based events
-    private var lastMousePos = CGPoint(x: 960, y: 600)
+    private var lastMousePos: CGPoint {
+        get { held.lastMousePos }
+        set { held.lastMousePos = newValue }
+    }
 
     /// Every warp is recorded here, so PointerMonitor does not report the
     /// PC's own mouse moves back to the PC
     var echo: PointerEcho?
 
     /// Track button state for drag detection
-    private var leftButtonDown = false
-    private var rightButtonDown = false
-    private var middleButtonDown = false
+    private var leftButtonDown: Bool {
+        get { held.left }
+        set { held.left = newValue }
+    }
+    private var rightButtonDown: Bool {
+        get { held.right }
+        set { held.right = newValue }
+    }
+    private var middleButtonDown: Bool {
+        get { held.middle }
+        set { held.middle = newValue }
+    }
     /// Keys pressed and not yet released (Mac key codes): let go when control
     /// moves to another PC (SCREENS.md S3)
-    private var keysDown = Set<CGKeyCode>()
+    private var keysDown: Set<CGKeyCode> {
+        get { held.keys }
+        set { held.keys = newValue }
+    }
 
     /// Whether we have Accessibility permission
     private var hasAccessibility = false

@@ -26,6 +26,38 @@
 import Foundation
 import CryptoKit
 
+/// The key of a PC's screen (SCREENS.md S6): its device ID for its first
+/// monitor (as before S6), the device ID and "#2" for its second. Rights,
+/// control and the Paired PCs list stay by device; screens, their video,
+/// their place while their PC reconnects (D8) and watching go by this key.
+enum ScreenKey {
+    static let secondSuffix = "#2"
+
+    static func of(device: String, monitor: Int) -> String {
+        monitor == 0 ? device : device + secondSuffix
+    }
+
+    /// The PC's device ID (this Mac's own screen's key stays as it is)
+    static func device(of key: String) -> String {
+        key.hasSuffix(secondSuffix) ? String(key.dropLast(secondSuffix.count)) : key
+    }
+
+    /// 0: the PC's first monitor, 1: its second
+    static func monitor(of key: String) -> Int {
+        key.hasSuffix(secondSuffix) ? 1 : 0
+    }
+
+    /// "PC A", or "PC A · 2" for its second monitor's screen
+    static func label(_ pcName: String, key: String) -> String {
+        monitor(of: key) == 0 ? pcName : pcName + " · 2"
+    }
+
+    /// The same PC's other screen: "device#2" for "device", and back
+    static func sibling(of key: String) -> String {
+        monitor(of: key) == 0 ? of(device: key, monitor: 1) : device(of: key)
+    }
+}
+
 enum ScreenPlan {
 
     // ── Size ────────────────────────────────────────────────────────────────
@@ -102,6 +134,52 @@ enum ScreenPlan {
     /// and more): every pixel of each at its frame rate, against the budget
     static func load(screens: [(width: Int, height: Int, fps: Int)]) -> Double {
         Double(screens.reduce(0) { $0 + $1.width * $1.height * $1.fps }) / Double(pixelBudget)
+    }
+
+    /// SCREENS.md S6: where a PC's second screen goes on this Mac, beside its
+    /// first as the PC's second monitor is beside its first (RECEIVER_CAPS:
+    /// side 1 right, 2 left, 3 above, 4 below; offset along that edge in the
+    /// first's points), so that the pointer and a dragged window cross from one
+    /// to the other as between any two displays. The offset is kept within the
+    /// shared edge. nil: no side said.
+    static func secondOrigin(first: CGRect, second: CGSize, side: UInt8, offset: Int32) -> CGPoint? {
+        let along = CGFloat(offset)
+        switch side {
+        case 1, 2:   // right, left: they share a vertical edge
+            let y = first.minY + min(max(along, -second.height + 1), first.height - 1)
+            return CGPoint(x: side == 1 ? first.maxX : first.minX - second.width, y: y)
+        case 3, 4:   // above, below: they share a horizontal edge
+            let x = first.minX + min(max(along, -second.width + 1), first.width - 1)
+            return CGPoint(x: x, y: side == 3 ? first.minY - second.height : first.maxY)
+        default:
+            return nil
+        }
+    }
+
+    /// S6: where a PC's two screens go, given this Mac's other displays: the
+    /// second where secondOrigin says; when another display is in that spot
+    /// (the PC's second monitor is left of its first, and its first is right
+    /// of this Mac's own screen), the two move as one past all the others —
+    /// to the right for right and left, below for above and below — so that
+    /// the pointer still crosses between them as on the PC. nil: no side said.
+    static func pairOrigins(first: CGRect, second: CGSize, side: UInt8, offset: Int32,
+                            others: [CGRect]) -> (first: CGPoint, second: CGPoint)? {
+        guard let ideal = secondOrigin(first: first, second: second, side: side, offset: offset) else { return nil }
+        let idealRect = CGRect(origin: ideal, size: second)
+        func overlaps(_ a: CGRect, _ b: CGRect) -> Bool {   // touching is not overlapping
+            a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY
+        }
+        guard others.contains(where: { overlaps($0, idealRect) }) else { return (first.origin, ideal) }
+        // The pair as one block, the second where it is relative to the first
+        let dx = ideal.x - first.minX, dy = ideal.y - first.minY
+        let block = first.union(idealRect)
+        var origin = first.origin
+        if side == 1 || side == 2 {
+            origin.x = (others.map(\.maxX).max() ?? block.minX) + (first.minX - block.minX)
+        } else {
+            origin.y = (others.map(\.maxY).max() ?? block.minY) + (first.minY - block.minY)
+        }
+        return (origin, CGPoint(x: origin.x + dx, y: origin.y + dy))
     }
 
     /// May one more screen of this size show besides `screens`?

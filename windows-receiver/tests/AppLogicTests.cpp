@@ -1,6 +1,6 @@
 // =============================================================================
 // AppLogicTests.cpp — Options, status texts, the list of Macs, logging, replay
-//                     window, keyframe gate
+//                     window, keyframe gate, the second monitor (SCREENS.md S6)
 // =============================================================================
 // Portable (no Windows headers): builds with MSVC and with clang/gcc anywhere.
 // =============================================================================
@@ -10,6 +10,7 @@
 #include "App/Options.h"
 #include "App/StatusText.h"
 #include "App/MacAddress.h"
+#include "App/MonitorLayout.h"
 #include "Security/ReplayWindow.h"
 #include "Decoder/KeyframeGate.h"
 #include "Input/VideoViewport.h"
@@ -861,6 +862,121 @@ static void TestLogging() {
     for (size_t pos = 0; (pos = log.find("[Hot] once", pos)) != std::string::npos; pos++) onceCount++;
     CHECK(onceCount == 1);
     std::remove(path.c_str());
+
+    // S6: the second screen's lines carry "/2" after their component, on this thread only
+    CHECK(Log::Init(path, LogLevel::Info));
+    {
+        Log::TagScope tag("/2");
+        LOG_INFO("Net") << "second";
+    }
+    LOG_INFO("Net") << "first";
+    Log::Shutdown();
+    std::ifstream tagged(path);
+    std::stringstream taggedText;
+    taggedText << tagged.rdbuf();
+    CHECK(Contains(taggedText.str(), "INFO  [Net/2] second"));
+    CHECK(Contains(taggedText.str(), "INFO  [Net] first"));
+    CHECK(Log::ThreadTag() == nullptr);
+    std::remove(path.c_str());
+}
+
+static void TestSecondMonitor() {
+    std::printf("Second monitor (S6): which one, where it is, when it opens\n");
+    // Two 1920×1080 monitors side by side: the second right of the first, level
+    std::vector<MonitorRect> two = { { 0, 0, 1920, 1080 }, { 1920, 0, 3840, 1080 } };
+    CHECK(ChooseSecondMonitor(two, 0) == 1);
+    CHECK(ChooseSecondMonitor(two, 1) == 0);
+    CHECK(ChooseSecondMonitor({ { 0, 0, 1920, 1080 } }, 0) == -1);   // one monitor
+    CHECK(ChooseSecondMonitor(two, -1) == -1 && ChooseSecondMonitor(two, 2) == -1);
+    MonitorPlacement p = PlaceSecondMonitor(two[0], two[1], 100);
+    CHECK(p.side == 1 && p.offset == 0);
+    p = PlaceSecondMonitor(two[1], two[0], 100);   // seen from the other one: left of it
+    CHECK(p.side == 2 && p.offset == 0);
+    // A laptop at 150 % (2880×1800 px = 1920×1200 pt) with a monitor left of it,
+    // 300 px lower: the offset is in the laptop's points (300 ÷ 1.5 = 200)
+    const MonitorRect laptop = { 0, 0, 2880, 1800 }, left = { -1920, 300, 0, 1380 };
+    p = PlaceSecondMonitor(laptop, left, 150);
+    CHECK(p.side == 2 && p.offset == 200);
+    // Above (negative x along: it starts left of the first's left edge) and below
+    p = PlaceSecondMonitor(laptop, { -300, -1080, 1620, 0 }, 150);
+    CHECK(p.side == 3 && p.offset == -200);
+    p = PlaceSecondMonitor(laptop, { 480, 1800, 2400, 2880 }, 150);
+    CHECK(p.side == 4 && p.offset == 320);
+    // Corner to corner counts as beside (the Mac keeps them touching)
+    p = PlaceSecondMonitor({ 0, 0, 1920, 1080 }, { 1920, 1080, 3840, 2160 }, 100);
+    CHECK(p.side == 1 && p.offset == 1080);
+    // A scale Windows does not use is taken as 100 %
+    p = PlaceSecondMonitor({ 0, 0, 1920, 1080 }, { 1920, 100, 3840, 1180 }, 0);
+    CHECK(p.side == 1 && p.offset == 100);
+    // Three monitors: the one sharing the longest edge with the first, not the first listed
+    std::vector<MonitorRect> three = { { 0, 0, 1920, 1080 }, { 1920, 900, 3840, 1980 }, { -1920, 0, 0, 1080 } };
+    CHECK(ChooseSecondMonitor(three, 0) == 2);
+    // None touches along an edge: the nearest
+    std::vector<MonitorRect> apart = { { 0, 0, 1920, 1080 }, { 5000, 0, 6920, 1080 }, { 0, 2000, 1920, 3080 } };
+    CHECK(ChooseSecondMonitor(apart, 0) == 2);
+    // An empty or identical rectangle is never the second
+    std::vector<MonitorRect> odd = { { 0, 0, 1920, 1080 }, { 0, 0, 1920, 1080 }, { 1920, 0, 1920, 1080 } };
+    CHECK(ChooseSecondMonitor(odd, 0) == -1);
+
+    // When it opens: only on proven facts
+    SecondScreenFacts f;
+    f.wanted = f.monitor = f.session = f.verified = f.macTakes = f.shown = true;
+    CHECK(DecideSecondScreen(f) == SecondScreenAction::Open);
+    CHECK(SecondScreenWaitReason(f) == 0);
+    SecondScreenFacts g = f;
+    g.wanted = false;                              // F10 off
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::None);
+    g = f; g.monitor = false;
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::None && SecondScreenWaitReason(g) == 2);
+    g = f; g.verified = false;                     // the first screen's proof is not there (yet)
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::None && SecondScreenWaitReason(g) == 3);
+    g = f; g.macTakes = false;                     // an older Mac, or one PC at a time
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::None && SecondScreenWaitReason(g) == 4);
+    g = f; g.shown = false;                        // asked, waiting, full or stopped on the Mac
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::None && SecondScreenWaitReason(g) == 3);
+    g = f; g.retryDue = false;                     // the pause after a failure
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::None);
+    // When it closes: F10, the monitor gone, the session gone, the Mac proven to say no
+    SecondScreenFacts o = f;
+    o.open = true;
+    CHECK(DecideSecondScreen(o) == SecondScreenAction::None);
+    g = o; g.wanted = false;
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::Close);
+    g = o; g.monitor = false;
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::Close);
+    g = o; g.session = false;
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::Close);
+    g = o; g.macTakes = false;
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::Close);
+    // The first screen connecting again (no proof yet, not shown): the second stays
+    g = o; g.verified = false; g.macTakes = false; g.shown = false;
+    CHECK(DecideSecondScreen(g) == SecondScreenAction::None);
+
+    // What F10 says, and the card on the second monitor
+    CHECK(Contains(SecondScreenNotice(SecondScreenNoticeKind::On, "Studio"), "second screen of Studio"));
+    CHECK(Contains(SecondScreenNotice(SecondScreenNoticeKind::Off, "Studio"), "F10 turns it on again"));
+    CHECK(Contains(SecondScreenNotice(SecondScreenNoticeKind::NoMonitor, ""), "second monitor"));
+    CHECK(Contains(SecondScreenNotice(SecondScreenNoticeKind::NotYet, ""), "once the Mac shows"));
+    CHECK(Contains(SecondScreenNotice(SecondScreenNoticeKind::MacCannot, "Studio"), "Studio does not show"));
+    CHECK(Contains(SecondScreenNotice(SecondScreenNoticeKind::MacCannot, "Studio"), "A screen for each PC"));
+    CHECK(Contains(SecondScreenNotice(SecondScreenNoticeKind::Hint, "Studio"), "F10"));
+    StatusInputs in;
+    in.phase = AppPhase::Connecting;
+    in.macName = "Studio";
+    in.secondScreen = true;
+    StatusStrings card = BuildStatus(in);
+    CHECK(card.title == "Second screen · Connecting to Studio…");
+    CHECK(Contains(card.footer, "F10 second screen off") && !Contains(card.footer, "F6"));
+    in.phase = AppPhase::ChoosingScreen;
+    card = BuildStatus(in);
+    CHECK(Contains(card.footer, "F6 close the list") && !Contains(card.footer, "other Macs"));
+    in.phase = AppPhase::Streaming;
+    card = BuildStatus(in);
+    CHECK(card.title.empty());                      // the picture: no card
+    in.phase = AppPhase::Connecting;
+    in.secondScreen = false;                        // the first screen as before
+    card = BuildStatus(in);
+    CHECK(card.title == "Connecting to Studio…" && Contains(card.footer, "F6 choose a Mac"));
 }
 
 static void TestReplayWindow() {
@@ -1067,6 +1183,7 @@ int main() {
     TestLogging();
     TestReplayWindow();
     TestKeyframeGate();
+    TestSecondMonitor();
     std::printf("\n%d checks, %d failed\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;
 }

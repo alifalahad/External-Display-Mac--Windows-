@@ -94,6 +94,10 @@ public:
     // with the newest picture — keeps Present→scan-out to about one refresh.
     // Returns false on timeout (render anyway).
     bool WaitForFrameSlot(DWORD timeoutMs);
+    /// SCREENS.md S6: the swap chain's frame-latency handle (nullptr: none),
+    /// for a loop that waits on two screens at once. Waiting on it takes the
+    /// slot, as WaitForFrameSlot does.
+    HANDLE FrameSlotHandle() const { return deviceLost_ ? nullptr : frameLatencyWaitable_; }
 
     // Present count of the most recent Present() (DXGI numbering)
     bool GetLastPresentCount(uint32_t& presentCount) const;

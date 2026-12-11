@@ -119,6 +119,7 @@ struct StatusInputs {
     int screenHighlighted = 0;
     bool controlsMac = false;             // ChoosingScreen: this PC has the Mac's mouse and keyboard
     bool stoppedByMac = false;            // AccessRefused: the Mac's user stopped this PC's screen (S5)
+    bool secondScreen = false;            // S6: the card of the second screen, on this PC's second monitor
     double secondsInPhase = 0;
     std::string note;                     // last message worth showing (may be empty)
     std::string rendererNote;             // e.g. "software rendering" (may be empty)
@@ -194,6 +195,17 @@ std::string WatchersNotice(int count, const std::vector<std::string>& names);
 /// F2's line: what this PC shows, and who watches its screen
 std::string WatchOverlayText(bool watching, const std::string& screen, bool macScreen, int watcherCount,
                              const std::vector<std::string>& watcherNames);
+
+/// SCREENS.md S6: F10 and the second screen on this PC's second monitor
+enum class SecondScreenNoticeKind {
+    On,          // F10: it opens on the other monitor
+    Off,         // F10: closed; F10 brings it back
+    NoMonitor,   // on, but this PC has one monitor: it opens when another one is connected
+    NotYet,      // on, before the Mac shows this PC's screen: it opens then
+    MacCannot,   // the Mac does not take a second monitor (one PC at a time, or its app is older)
+    Hint,        // a second monitor and a Mac that takes it, and F10 is off: say that F10 is there
+};
+std::string SecondScreenNotice(SecondScreenNoticeKind kind, const std::string& macName);
 
 /// D8: "‘Office PC’", or "another PC named ‘Office PC’ (3f2a)" when the Mac
 /// names a PC as this one is named (it tags it when two share a name)

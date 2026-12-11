@@ -161,6 +161,29 @@ while PCs are connected. Pair each PC once (above); after that they connect by t
   (the lid, the lock key, a hot corner), the PCs' screens freeze and come back by themselves when
   the displays wake, windows and all.
 
+**Two monitors on one PC** (SCREENS.md S6): a PC with a second monitor (a laptop with an external
+one counts) can show a second screen of the Mac on it.
+- Press **F10** on the PC. Its other monitor shows a second screen of the Mac, as large as that
+  monitor; the Mac lists it as "‘PC A · 2’". It counts as a screen against the Mac's limit of four.
+- On the Mac that screen sits beside the PC's first one, on the same side as the monitors on the
+  PC (Windows Settings → System → Display, *Rearrange your displays*). So the pointer goes across
+  from one monitor to the other as it does on the PC, and you can drag a Mac window from one to the
+  other. Rearrange the monitors in Windows and the Mac follows. Should another of the Mac's
+  displays be in that spot, both of the PC's screens move together past the Mac's other displays.
+- The mouse and keyboard work on both of the PC's screens while that PC has them. **F9** on either
+  asks for them; **F3** on either switches the PC's mouse and keyboard on or off for both. Typing
+  goes to the window in front on the screen you last clicked.
+- **F10** again closes the second screen (its windows come to the Mac's screen). The PC remembers
+  F10: next time the second screen opens by itself once the Mac shows the PC's screen. Unplug the
+  monitor and it closes; plug it in again and it comes back.
+- **F6** on the second monitor lists the Mac's screens to show there (if the Mac lets that PC
+  watch); the list of Macs is on the first. **Esc** on either quits.
+- On the Mac, *Stop this screen* on either of them stops that PC: both of its screens go, as both
+  belong to it. The Mac's settings for that PC (Paired PCs) cover both.
+- It needs this version of the Mac app with **A screen for each PC**. Otherwise F10 says why
+  ("… does not show a second screen for this PC") and nothing else changes. When the Mac's user
+  switches to **One PC at a time**, the second screen closes and the first stays.
+
 **One PC at a time** (as before):
 - While one PC shows the display, another one that connects waits and says "… is showing on
   ‘…’. Press Enter to move the display here." **Enter** moves it; the first PC then offers
@@ -203,8 +226,8 @@ Events**. On the PC: `security.log` next to the .exe.
 - On the PC: **F6** goes back to the list of Macs (on a Mac that lets this PC watch other
   screens: first the list of that Mac's screens, F6 again for the Macs), **F7** changes the name
   Macs show for this PC, **F8** lists the paired Macs, **F9** asks for the Mac's mouse and keyboard
-  while another PC has them, **F11** switches between full screen and a window, **F2** shows the
-  statistics, **Esc** quits.
+  while another PC has them, **F10** shows a second screen on the PC's second monitor (and closes
+  it), **F11** switches between full screen and a window, **F2** shows the statistics, **Esc** quits.
 - On the Mac, click its name in the bar under the preview to change the name PCs show for it.
   Until then both sides use the computer's name.
 - If a Mac no longer accepts this PC, the PC asks "Pair again?": **Enter** for yes, **F6** to

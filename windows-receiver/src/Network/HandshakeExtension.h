@@ -37,7 +37,17 @@ enum ExtensionType : uint8_t {
     EXT_NAME        = 0x04,   // KEY_EXCHANGE: UTF-8, 1–63 bytes, the name chosen on the Mac
     EXT_WANTED_MAC  = 0x05,   // HELLO: 16 bytes, the Mac this PC is looking for (D8): another
                               // Mac answers PAIR_REJECT "not this Mac" and shows nothing
+    EXT_MONITOR     = 0x06,   // HELLO: 1 byte, 1 = this connection shows the PC's second
+                              // monitor (SCREENS.md S6); left out for the first
+    EXT_MAC_FEATURES = 0x07,  // KEY_EXCHANGE: u32 little-endian, MAC_FEATURE_* (S6)
 };
+
+/// KEY_EXCHANGE macFeatures: this Mac takes a second connection from a PC as
+/// that PC's second monitor (HELLO monitor = 1): a screen of its own, beside
+/// the first (SCREENS.md S6). A Mac before S6 would take that connection for
+/// the same PC again and let it replace the first: a PC opens it only to a
+/// Mac that says this, in a handshake that was proven.
+constexpr uint32_t MAC_FEATURE_SECOND_MONITOR = 1u << 0;
 
 /// HELLO: send the Mac's ID and name in KEY_EXCHANGE
 constexpr uint32_t FEATURE_MAC_IDENTITY = 1u << 0;
@@ -78,6 +88,7 @@ struct HelloExtension {
     uint32_t features = 0;
     bool hasWantedMac = false;   // D8: the ID of the Mac this PC wants (its list, its records)
     MacId wantedMac{};
+    uint8_t monitor = 0;         // S6: 1 = the PC's second monitor (only 0 and 1 are sent)
 };
 
 /// What a Mac says about itself in KEY_EXCHANGE. Only a claim until the
@@ -87,6 +98,7 @@ struct MacIdentity {
     MacId id{};
     std::string name;
     std::string appVersion;
+    uint32_t features = 0;       // S6: MAC_FEATURE_*
 };
 
 std::vector<uint8_t> EncodeHelloExtension(const HelloExtension& ext);

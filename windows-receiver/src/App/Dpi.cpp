@@ -100,3 +100,23 @@ ScreenSize ScreenSizeForWindow(HWND hwnd) {
     size.scalePercent = MulDiv(static_cast<int>(DpiForWindow(hwnd)), 100, 96);
     return size;
 }
+
+namespace {
+
+// A function, not a lambda: the 32-bit build needs CALLBACK (stdcall)
+BOOL CALLBACK AddMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) {
+        reinterpret_cast<std::vector<MonitorEntry>*>(data)->push_back({ monitor, info.rcMonitor });
+    }
+    return TRUE;
+}
+
+} // namespace
+
+std::vector<MonitorEntry> ListMonitors() {
+    std::vector<MonitorEntry> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, AddMonitor, reinterpret_cast<LPARAM>(&monitors));
+    return monitors;
+}

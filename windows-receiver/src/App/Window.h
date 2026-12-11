@@ -5,7 +5,10 @@
 // Creates a borderless popup window covering the entire primary monitor.
 // Supports F11 to toggle between fullscreen and windowed mode.
 // F2 to toggle stats overlay. F6 the Mac's screens (SCREENS.md S4) or the list of
-// Macs. ESC to exit.
+// Macs. F10 the second screen (S6). ESC to exit.
+// SCREENS.md S6: the second screen is a window of its own on another monitor
+// (Role::SecondScreen): closing it is a request the app handles, and it never
+// ends the message loop.
 // Aspect ratio locking: when a video aspect ratio is set, window resize
 // is constrained to maintain that ratio.
 // =============================================================================
@@ -19,8 +22,13 @@ class InputCapture;  // Forward declaration
 
 class Window {
 public:
-    // Creates the window. If fullscreen=true, covers the primary monitor.
-    Window(const wchar_t* title, bool fullscreen = true);
+    enum class Role {
+        Main,           // the receiver's window: closing it ends the receiver
+        SecondScreen,   // S6: the Mac's second screen on this PC's second monitor
+    };
+    // Creates the window. If fullscreen=true, covers `monitor` (nullptr: the
+    // primary monitor); windowed, it opens in its middle.
+    Window(const wchar_t* title, bool fullscreen = true, Role role = Role::Main, const RECT* monitor = nullptr);
     ~Window();
 
     // Non-copyable, non-movable
@@ -93,6 +101,13 @@ public:
     bool TakePairedMacsRequest() { bool r = pairedMacsRequested_; pairedMacsRequested_ = false; return r; }
     /// F9: ask the Mac for its mouse and keyboard (SCREENS.md S3); never sent to the Mac as a key
     bool TakeControlRequest()    { bool r = controlRequested_; controlRequested_ = false; return r; }
+    /// F10: the second screen on or off (SCREENS.md S6); never sent to the Mac as a key
+    bool TakeSecondScreenToggle() { bool r = secondScreenToggle_; secondScreenToggle_ = false; return r; }
+    /// SecondScreen: Esc or Alt+F4 in it. The window stays: the app decides.
+    bool TakeCloseRequest()      { bool r = closeRequested_; closeRequested_ = false; return r; }
+    Role GetRole() const         { return role_; }
+    /// S6: onto that monitor — full screen over it, or windowed in its middle
+    void MoveToMonitor(const RECT& monitor);
 
     // ── Display path (docs/SMOOTHNESS.md, step 3) ──────────────────────────────
     // DPI of the window's monitor (96 = 100 %): the receiver is per-monitor
@@ -108,8 +123,10 @@ public:
 
 private:
     void RegisterWindowClass();
-    void CreateFullscreenWindow(const wchar_t* title);
-    void CreateWindowedWindow(const wchar_t* title);
+    void CreateFullscreenWindow(const wchar_t* title, const RECT& monitor);
+    void CreateWindowedWindow(const wchar_t* title, const RECT& monitor);
+    /// A windowed rectangle (1280×720 at 100 %) in the middle of `monitor`
+    RECT WindowedRectOn(const RECT& monitor) const;
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -135,6 +152,10 @@ private:
     bool renameRequested_ = false;
     bool pairedMacsRequested_ = false;
     bool controlRequested_ = false;
+    bool secondScreenToggle_ = false;
+    bool closeRequested_ = false;
+    Role role_ = Role::Main;
+    const wchar_t* className_ = kClassName;
 
     UINT dpi_             = 96;
     bool presentToggle_   = false;
@@ -152,4 +173,6 @@ private:
     RECT savedWindowRect_ = {};
 
     static constexpr const wchar_t* kClassName = kReceiverWindowClass;   // a second start finds it (D8)
+    // S6: another class, so a second start finds the main window, not this one
+    static constexpr const wchar_t* kSecondScreenClassName = L"ExternalDisplayReceiverSecondScreen";
 };

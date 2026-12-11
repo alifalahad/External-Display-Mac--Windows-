@@ -24,7 +24,10 @@
 //   - the hub (SCREENS.md S5): every screen with its PC's numbers for the
 //     window, the Mac's user's actions on a screen (stop it, give its PC the
 //     mouse and keyboard, move the front window there), and the Mac kept
-//     awake while PCs are connected (KeepAwake).
+//     awake while PCs are connected (KeepAwake);
+//   - two monitors on one PC (SCREENS.md S6): its second monitor's connection
+//     gets a screen of its own (key "device#2"), placed beside its first as the
+//     PC's monitors are (arrangeSecondScreen).
 // UI statistics are pulled once per second (diagnosticsTimer), never pushed per frame.
 // =============================================================================
 
@@ -395,6 +398,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
                                   preset: qualityPreset, sender: sender)
         if let caps = request.caps { stream.apply(caps) }
         stream.onStopped = { [weak self] s, error in self?.captureStopped(s, error: error) }
+        // S6: a PC's two screens share what it holds down (a drag from one to the
+        // other), set before this screen takes input
+        if let other = streams[ScreenKey.sibling(of: key)] { stream.injector.held = other.injector.held }
         streams[key] = stream
         updateLookup()
         let fps = plannedFps(for: stream)
@@ -415,6 +421,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             stream.requestKeyframe()
             self.updatePreview()
             self.publishScreens()
+            self.arrangeSecondScreens()   // S6: a new display may have pushed one aside
             DispatchQueue.main.async { self.isEncoding = true }
         }
         publishScreens()
@@ -450,6 +457,50 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         stream.apply(caps)
         applyFrameRates()
         publishScreens()
+        if ScreenKey.monitor(of: deviceId) == 1 { arrangeSecondScreen(of: ScreenKey.device(of: deviceId)) }   // S6: it moved
+    }
+
+    /// S6: every PC's second screen beside its first (after a display came:
+    /// macOS may have moved the others). Main thread.
+    private func arrangeSecondScreens() {
+        for key in streams.keys where ScreenKey.monitor(of: key) == 1 { arrangeSecondScreen(of: ScreenKey.device(of: key)) }
+    }
+
+    /// Tests (the loopback's real mode): each running screen's display, by screen key
+    func displayBoundsForTests() -> [String: CGRect] {
+        var bounds: [String: CGRect] = [:]
+        for (key, stream) in streams where stream.displayID != 0 { bounds[key] = CGDisplayBounds(stream.displayID) }
+        return bounds
+    }
+
+    /// SCREENS.md S6: a PC's second screen beside its first, on the side its
+    /// second monitor is (its RECEIVER_CAPS), once both run; when another
+    /// display is in the way, the two move as one (ScreenPlan.pairOrigins).
+    /// Main thread.
+    private func arrangeSecondScreen(of device: String) {
+        guard let first = streams[device], let second = streams[ScreenKey.of(device: device, monitor: 1)],
+              first.isRunning, second.isRunning, first.displayID != 0, second.displayID != 0,
+              let caps = second.lastCaps, caps.side != 0 else { return }
+        let firstBounds = CGDisplayBounds(first.displayID), secondBounds = CGDisplayBounds(second.displayID)
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        CGGetActiveDisplayList(32, &ids, &count)
+        let others = ids.prefix(Int(count)).filter { $0 != first.displayID && $0 != second.displayID }.map { CGDisplayBounds($0) }
+        guard let place = ScreenPlan.pairOrigins(first: firstBounds, second: secondBounds.size, side: caps.side,
+                                                 offset: caps.offset, others: others),
+              place.first != firstBounds.origin || place.second != secondBounds.origin else { return }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
+        if place.first != firstBounds.origin {
+            CGConfigureDisplayOrigin(config, first.displayID, Int32(place.first.x), Int32(place.first.y))
+        }
+        CGConfigureDisplayOrigin(config, second.displayID, Int32(place.second.x), Int32(place.second.y))
+        let result = CGCompleteDisplayConfiguration(config, .forSession)
+        Log.info(.display, "'\(second.name)' placed " + ["", "right of", "left of", "above", "below"][Int(caps.side)]
+                 + " '\(first.name)' at \(Int(place.second.x)),\(Int(place.second.y))"
+                 + (place.first != firstBounds.origin ? " (both moved past the other displays: '\(first.name)' at "
+                    + "\(Int(place.first.x)),\(Int(place.first.y)))" : "")
+                 + (result == .success ? "" : " (refused: \(result.rawValue))"))
     }
 
     /// The PC no longer shows its screen (it left, it was forgotten, its
@@ -785,11 +836,13 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             if case .mac = s.source { showsMac = true }
             return ScreenInfo(id: s.key, name: s.name, width: s.isRunning ? s.width : s.requestedSize.width,
                               height: s.isRunning ? s.height : s.requestedSize.height, fps: s.fps, showsMac: showsMac,
-                              controls: s.target == controlling, away: s.target == controlling && sender.controllerAway,
-                              watchers: watching[s.target] ?? [], pcShows: connected[s.target]?.watching,
+                              controls: ScreenKey.device(of: s.target) == controlling,   // S6: both of its screens
+                              away: ScreenKey.device(of: s.target) == controlling && sender.controllerAway,
+                              watchers: watching[s.target] ?? [], pcShows: connected[ScreenKey.device(of: s.target)]?.watching,
                               delayMs: numbers[s.target]?.latencyMs, rttMs: numbers[s.target]?.rttMs,
                               lossPercent: numbers[s.target]?.lossPercent,
-                              mayControl: connected[s.target] != nil && (pairingManager.permissions(for: s.target)?.control ?? false),
+                              mayControl: connected[ScreenKey.device(of: s.target)] != nil
+                                  && (pairingManager.permissions(for: ScreenKey.device(of: s.target))?.control ?? false),
                               running: s.isRunning, encodedFps: es.encodedFps, mbps: es.outputBitrateMbps)
         }.sorted { ($0.controls ? 0 : 1, $0.id == WatchPolicy.macScreenKey ? 1 : 0, $0.name)
                  < ($1.controls ? 0 : 1, $1.id == WatchPolicy.macScreenKey ? 1 : 0, $1.name) }
@@ -815,14 +868,14 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         if screen.id == WatchPolicy.macScreenKey {
             sender.stopWatchers(of: WatchPolicy.macScreenKey)
         } else if let target = stream(forKey: screen.id)?.target {
-            sender.stopScreen(deviceId: target)
+            sender.stopScreen(deviceId: ScreenKey.device(of: target))   // S6: the PC, both of its screens
         }
     }
 
     /// "Give the mouse and keyboard to …"
     func giveControl(to screen: ScreenInfo) {
         guard let target = stream(forKey: screen.id)?.target, target != WatchPolicy.macScreenKey else { return }
-        sender.giveControl(to: target)
+        sender.giveControl(to: ScreenKey.device(of: target))
     }
 
     /// "Move the front window here": the front window of the app you work in, to this screen

@@ -94,6 +94,7 @@ bool StreamReceiver::connect(const std::vector<std::string>& hosts, uint16_t por
     m_removedByMac.store(false);
     m_goodbye.store(Goodbye::Pending);
     m_macReached.store(false);   // D8
+    m_macSaidDisconnect.store(false);   // S6
     {
         std::lock_guard<std::mutex> lock(m_hostMutex);
         m_wrongHosts.clear();
@@ -104,6 +105,7 @@ bool StreamReceiver::connect(const std::vector<std::string>& hosts, uint16_t por
     m_running.store(true);
     m_state.store(State::Connecting);
 
+    m_logTag = Log::ThreadTag();   // S6: the second screen's threads tag their lines too
     m_networkThread = std::thread(&StreamReceiver::networkThread, this, hosts);
     return true;
 }
@@ -157,6 +159,7 @@ void StreamReceiver::forceReconnect() {
 // ── Network Thread ──────────────────────────────────────────────────────────
 
 void StreamReceiver::networkThread(std::vector<std::string> hosts) {
+    Log::SetThreadTag(m_logTag);
     // An exception escaping a std::thread calls std::terminate — log it instead
     try {
         runConnectionLoop(std::move(hosts));
@@ -339,6 +342,7 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
                     break;
                 case exdp::MessageType::Disconnect:
                     LOG_INFO("Net") << "Disconnect received";
+                    m_macSaidDisconnect.store(true);   // S6: a second monitor does not come back by itself
                     m_running.store(false);
                     break;
                 case exdp::MessageType::ClipboardData:
@@ -732,6 +736,7 @@ bool StreamReceiver::udpBind() {
 }
 
 void StreamReceiver::udpReceiveLoop() {
+    Log::SetThreadTag(m_logTag);
     // Packets are timed when read: a late read adds latency and looks like a
     // queue on the way (step 6), so this thread goes first. It mostly waits.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -1756,6 +1761,11 @@ bool StreamReceiver::macIdentityVerified() const {
     return m_macIdentityVerified;
 }
 
+bool StreamReceiver::macTakesSecondMonitor() const {
+    std::lock_guard<std::mutex> lock(m_handshakeMutex);
+    return m_macIdentityVerified && (m_macIdentity.features & exdp::MAC_FEATURE_SECOND_MONITOR) != 0;
+}
+
 void StreamReceiver::sendHello() {
     exdp::HelloPayload hello{};
     // Whole characters only: the field holds 63 bytes and a terminating zero
@@ -1809,6 +1819,7 @@ void StreamReceiver::sendHello() {
                          (m_hubAware ? exdp::FEATURE_HUB : 0u);
     extension.hasWantedMac = hasWanted;
     extension.wantedMac = wanted;
+    extension.monitor = m_monitor;   // S6: 1 = this PC's second monitor
     const std::vector<uint8_t> records = exdp::EncodeHelloExtension(extension);
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&hello);
     crypto::Bytes message(bytes, bytes + sizeof(hello));
@@ -2147,17 +2158,40 @@ void StreamReceiver::setScreenSize(uint32_t pixelsWide, uint32_t pixelsHigh, uin
     if (changed && isSecure()) sendReceiverCaps();
 }
 
+void StreamReceiver::setPlacement(uint8_t side, int32_t offset) {
+    if (side > exdp::MONITOR_SIDE_BELOW) side = 0;
+    const bool sideChanged = m_side.exchange(side) != side;
+    const bool offsetChanged = m_offset.exchange(offset) != offset;
+    if ((sideChanged || offsetChanged) && isSecure()) sendReceiverCaps();
+}
+
 void StreamReceiver::sendReceiverCaps() {
-    exdp::ReceiverCapsPayload caps;
+    // S6: a second monitor's connection adds where it is (28 bytes); the first
+    // one sends 20, as since S2
+    struct {
+        exdp::ReceiverCapsPayload caps;
+        exdp::ReceiverCapsPlacement placement;
+    } message{};
+    static_assert(sizeof(message) == 28, "RECEIVER_CAPS with placement is 28 bytes");
+    exdp::ReceiverCapsPayload& caps = message.caps;
     caps.flags = m_receiverCaps.load();
     caps.refreshHz = m_refreshHz.load();
     caps.pixelsWide = m_pixelsWide.load();       // SCREENS.md S2
     caps.pixelsHigh = m_pixelsHigh.load();
     caps.scalePercent = m_scalePercent.load();
-    LOGF_INFO("Net", "Telling the Mac: pointer drawn %s, screen %u Hz, %u×%u px at %u %%",
+    message.placement.side = m_monitor ? m_side.load() : 0;
+    message.placement.offset = message.placement.side ? m_offset.load() : 0;
+    static const char* const kSides[] = { "", "right of", "left of", "above", "below" };
+    const std::string where = message.placement.side
+        ? ", " + std::string(kSides[message.placement.side]) + " the first monitor (" +
+              std::to_string(message.placement.offset) + " pt along)"
+        : std::string();
+    LOGF_INFO("Net", "Telling the Mac: pointer drawn %s, screen %u Hz, %u×%u px at %u %%%s",
               (caps.flags & exdp::CAP_LOCAL_CURSOR) ? "here" : "in the video", caps.refreshHz,
-              caps.pixelsWide, caps.pixelsHigh, caps.scalePercent);
-    tcpSendMessage(exdp::MessageType::ReceiverCaps, &caps, sizeof(caps));
+              caps.pixelsWide, caps.pixelsHigh, caps.scalePercent, where.c_str());
+    tcpSendMessage(exdp::MessageType::ReceiverCaps, &message,
+                   message.placement.side ? static_cast<uint32_t>(sizeof(message))
+                                          : static_cast<uint32_t>(sizeof(exdp::ReceiverCapsPayload)));
 }
 
 bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {

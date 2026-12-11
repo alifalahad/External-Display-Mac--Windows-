@@ -70,6 +70,9 @@
 //                                 and wake after that long, as a key press would
 // SCREENS.md S7, the long run: the report adds memoryMB (this process's
 // footprint, as Activity Monitor's Memory column)"
+// SCREENS.md S6, two monitors on one PC: the report adds placements (where
+// each PC's second monitor says it is: "PC A · 2:2/-120", side/offset) and in
+// real mode displays (each screen's display as macOS arranged it)
 // and the report adds awake (this process's power assertions, as macOS lists
 // them), awakeSamples / awakeMisses (every 5 s: a PC connected without the
 // assertion is a miss), slept (seconds the Mac slept during the run: the wall
@@ -307,6 +310,7 @@ func runCommand(_ line: String) {
             + "awake=\(KeepAwake.ownAssertions().joined(separator: ";"))\nawakeSamples=\(awakeSamples)\n"   // S5
             + "awakeMisses=\(awakeMisses)\nslept=\(Int(sleptSeconds))\npcNumbers=\(pcNumbersText())\n"
             + "memoryMB=\(Int(ProcessMetrics().sample().memoryMB))\n"   // S7"
+            + "placements=\(placementsText())\ndisplays=\(displaysText())\n"   // S6
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
@@ -510,9 +514,12 @@ if !realCapture { sender.setScreens(max: maxScreens, fallbackSize: (width, heigh
 // The encoder then sends far less than its target, as in the app most of the time.
 let stillContent = environment["EXDP_CONTENT"] == "still"
 
-/// The name this Mac shows for a device ID ("mac": this Mac's own screen)
+/// The name this Mac shows for a device ID ("mac": this Mac's own screen;
+/// S6: "PC A · 2" for the key of a PC's second monitor's screen)
 func nameOf(_ deviceId: String) -> String {
-    pairing.pairedDevices.first(where: { $0.id == deviceId })?.name ?? String(deviceId.prefix(8))
+    let device = ScreenKey.device(of: deviceId)
+    let name = pairing.pairedDevices.first(where: { $0.id == device })?.name ?? String(device.prefix(8))
+    return ScreenKey.label(name, key: deviceId)
 }
 
 /// S4: "PC A<PC B,PC C;mac<PC D"
@@ -838,6 +845,38 @@ sender.onMacScreen = { wanted in
         }
     }
 }
+}
+
+// S6: where each PC's second monitor is (RECEIVER_CAPS bytes 20–27), for the
+// report; in real mode the engine places that screen beside the first as well
+var placements: [String: String] = [:]   // screen key → "side/offset" (main queue)
+func notePlacement(_ caps: ReceiverCapsPayload?, key: String) {
+    guard let caps, caps.side != 0 else { return }
+    DispatchQueue.main.async { placements[key] = "\(caps.side)/\(caps.offset)" }
+}
+let shownScreen = sender.onScreenShow
+sender.onScreenShow = { request in
+    notePlacement(request.caps, key: request.deviceId)
+    shownScreen?(request)
+}
+let screenCaps = sender.onScreenCaps
+sender.onScreenCaps = { key, caps in
+    notePlacement(caps, key: key)
+    screenCaps?(key, caps)
+}
+func placementsText() -> String {
+    placements.map { "\(nameOf($0.key)):\($0.value)" }.sorted().joined(separator: ";")
+}
+/// Real mode: each screen's display as macOS arranged it ("PC A@0,0,1280x720")
+func displaysText() -> String {
+    #if REAL_CAPTURE
+    if let engine {
+        return engine.displayBoundsForTests().map { key, b in
+            "\(nameOf(key))@\(Int(b.minX)),\(Int(b.minY)),\(Int(b.width))x\(Int(b.height))"
+        }.sorted().joined(separator: ";")
+    }
+    #endif
+    return ""
 }
 
 #if REAL_CAPTURE

@@ -152,6 +152,22 @@
 #                             2; SCREENS.md asks for 30): the assertion held all
 #                             the time, the Mac never slept, frames all along.
 #                             Not in the default list; run it without caffeinate
+# Two monitors on one PC (SCREENS.md S6):
+#   s6-two-monitors           up to 4 screens: A shows its first monitor, then
+#                             its second (the Mac said it takes one; A's pairing,
+#                             no code; left of the first), B its own: a screen
+#                             more, A's first never replaced and without a gap;
+#                             the mouse and keyboard are A's on both of its
+#                             screens (B's input dropped); F9 on B, then on A's
+#                             second monitor; B may watch both of A's screens,
+#                             A neither of its own; the second monitor moves,
+#                             drops and comes back (kept), closes (gone at once);
+#                             one PC at a time: A's second monitor hears
+#                             DISCONNECT and stays away, A's first keeps the
+#                             display, a second monitor trying anyway is turned
+#                             away after its proof; A's next connection hears
+#                             no second monitor, and with several screens again
+#                             it does
 # Reliability (SCREENS.md S7):
 #   s7-soak                   three PCs that may all watch, round and round for
 #                             EXDP_SOAK_MINUTES (default 3; SCREENS.md asks for
@@ -169,8 +185,10 @@
 #                             Mac's displays sleep 8 s (pmset displaysleepnow)
 #                             and wake: both pictures back within 3 s, on the
 #                             same screens; both power assertions held meanwhile
-# The app's own engine (EXDP_REAL_CAPTURE=1; runs s2-screens and s3-control
-# unless EXDP_MODES says otherwise): the harness is built with every file of the
+# The app's own engine (EXDP_REAL_CAPTURE=1; runs s2-screens, s3-control,
+# s4-watch, s5-hub, s5-display-sleep and s6-two-monitors — where macOS really
+# puts a PC's second screen — unless EXDP_MODES says otherwise): the harness is
+# built with every file of the
 # Mac app except its windows, as "Loopback Mac.app" (signed with this Mac's
 # Apple Development certificate when there is one, so macOS remembers what it
 # allowed), and started through `open`: ScreenCaptureEngine makes real virtual
@@ -369,6 +387,7 @@ S2_RUNS="s2-screens s2-full"
 S3_RUNS="s3-control"
 S4_RUNS="s4-watch"
 S5_RUNS="s5-hub"
+S6_RUNS="s6-two-monitors"
 S7_RUNS="s7-soak"
 # Not by default for the 32-bit receiver: under Wine (WoW64 on Rosetta) Wine
 # itself crashes in about half of these runs, inside its 32-bit layer (a page
@@ -383,11 +402,11 @@ D5_RUNS="d5-pairing"
 [ -n "${EXDP_OLD_PC_REF:-}" ] && D5_RUNS="$D5_RUNS d5-old-closed"
 FRESH_PC=("$WORK/pairings.dat" "$WORK/pairing.dat" "$WORK/device_id.dat")   # D3 file, 0.1.0/D2 file, device ID
 if [ "$REAL" = 1 ]; then
-    EXDP_MODES="${EXDP_MODES:-s2-screens s3-control s4-watch s5-hub s5-display-sleep}"
+    EXDP_MODES="${EXDP_MODES:-s2-screens s3-control s4-watch s5-hub s5-display-sleep s6-two-monitors}"
     "$WORK/screen-content" > "$WORK/screen-content.log" 2>&1 &
     CONTENT=$!
 fi
-for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS $S3_RUNS $S4_RUNS $S5_RUNS $S7_RUNS}; do
+for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS $S3_RUNS $S4_RUNS $S5_RUNS $S6_RUNS $S7_RUNS}; do
     run=$((run + 1))
     echo; echo "=== Run: $name ==="
     rm -f "$WORK/code.txt"
@@ -552,7 +571,7 @@ PY
                    EXDP_PC_D_DIR="$(win "$WORK/pc9-f")" EXDP_PC_E_DIR="$(win "$WORK/pc9-e")" \
                    EXDP_PC_SECURITY_LOG_WIN="$(win "$WORK/pc9-security.log")" \
                    EXDP_SECRETS_FILE_WIN="$(win "$WORK/secrets.txt")" ;;
-        s2-screens|s2-full|s3-control|s4-watch|s5-hub|s5-awake|s5-display-sleep|s7-soak)
+        s2-screens|s2-full|s3-control|s4-watch|s5-hub|s5-awake|s5-display-sleep|s6-two-monitors|s7-soak)
             rm -rf "$WORK/pairings-$name" "$WORK"/pc-s2-?
             for pc in a b c d; do mkdir -p "$WORK/pc-s2-$pc"; done
             rm -f "$WORK/open-pairing" "$WORK/mac-command" "$WORK/mac-command.done" "$WORK/mac-report"
@@ -560,6 +579,7 @@ PY
             [ "$name" = s3-control ] && duration=100 && export EXDP_CONTROL_FREE_AFTER=3
             [ "$name" = s4-watch ] && duration=130
             [ "$name" = s5-hub ] && duration=90
+            [ "$name" = s6-two-monitors ] && duration=100
             [ "$name" = s5-awake ] && duration=$(( ${EXDP_AWAKE_MINUTES:-2} * 60 + 60 ))
             [ "$name" = s5-display-sleep ] && duration=60
             [ "$name" = s7-soak ] && duration=$(( ${EXDP_SOAK_MINUTES:-3} * 60 + 150 ))

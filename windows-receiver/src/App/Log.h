@@ -58,6 +58,24 @@ std::string FilePath();
 /// For LOG_EVERY_MS: true at most once per interval for one call site
 bool ShouldLogNow(std::atomic<int64_t>& lastMs, int64_t intervalMs);
 
+/// SCREENS.md S6: lines written by this thread carry the tag after their
+/// component ("[Net/2]": the second screen). A string that lives for the
+/// whole program (a literal); nullptr = none.
+void SetThreadTag(const char* tag);
+const char* ThreadTag();
+
+/// The tag for a block of code, then the one before again
+class TagScope {
+public:
+    explicit TagScope(const char* tag) : before_(ThreadTag()) { SetThreadTag(tag); }
+    ~TagScope() { SetThreadTag(before_); }
+    TagScope(const TagScope&) = delete;
+    TagScope& operator=(const TagScope&) = delete;
+
+private:
+    const char* before_;
+};
+
 namespace detail {
 extern std::atomic<int> gLevel;
 }

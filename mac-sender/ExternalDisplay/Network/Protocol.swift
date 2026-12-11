@@ -283,7 +283,15 @@ enum HandshakeExtension {
         case macId      = 0x03    // KEY_EXCHANGE: 16 bytes
         case name       = 0x04    // KEY_EXCHANGE: UTF-8, 1–63 bytes
         case wantedMac  = 0x05    // HELLO: 16 bytes, the Mac this PC is looking for (D8)
+        case monitor    = 0x06    // HELLO: 1 byte, 1 = this connection shows the PC's second monitor (SCREENS.md S6)
+        case macFeatures = 0x07   // KEY_EXCHANGE: u32 little-endian, macFeature* (S6)
     }
+
+    /// KEY_EXCHANGE macFeatures: a PC may connect a second time as its second
+    /// monitor (HELLO monitor = 1): its own screen, beside the first (SCREENS.md S6).
+    /// A Mac before S6 takes such a connection for the same PC again and lets it
+    /// replace the first: a PC opens it only to a Mac that says this.
+    static let macFeatureSecondMonitor: UInt32 = 1 << 0
 
     /// HELLO features: send the Mac's ID and name
     static let featureMacIdentity: UInt32 = 1 << 0
@@ -323,12 +331,15 @@ enum HandshakeExtension {
         /// D8: the ID of the Mac this PC wants (from its list or its records).
         /// Another Mac answers PAIR_REJECT "not this Mac", quietly.
         var wantedMac: Data? = nil
+        /// S6: 1 = this connection shows the PC's second monitor (0: its first, as before)
+        var monitor: UInt8 = 0
     }
 
     struct Mac: Equatable {
         var id: Data? = nil       // 16 bytes
         var name = ""
         var appVersion = ""
+        var features: UInt32 = 0  // S6: macFeature*
     }
 
     static func encode(_ hello: Hello) -> Data {
@@ -338,6 +349,7 @@ enum HandshakeExtension {
         features.appendLE(hello.features)
         appendRecord(&data, .features, features)
         if let wanted = hello.wantedMac, wanted.count == macIdSize { appendRecord(&data, .wantedMac, wanted) }
+        if hello.monitor != 0 { appendRecord(&data, .monitor, Data([hello.monitor])) }
         return data
     }
 
@@ -346,6 +358,11 @@ enum HandshakeExtension {
         appendText(&data, .appVersion, mac.appVersion, maxBytes: maxVersionBytes)
         if let id = mac.id, id.count == macIdSize { appendRecord(&data, .macId, id) }
         appendText(&data, .name, mac.name, maxBytes: maxNameBytes)
+        if mac.features != 0 {
+            var features = Data()
+            features.appendLE(mac.features)
+            appendRecord(&data, .macFeatures, features)
+        }
         return data
     }
 
@@ -363,6 +380,9 @@ enum HandshakeExtension {
             case .wantedMac:
                 guard value.count == macIdSize else { return false }
                 hello.wantedMac = Data(value)
+            case .monitor:
+                guard value.count == 1 else { return false }
+                hello.monitor = value[value.startIndex]
             default:
                 break   // a later version's record
             }
@@ -384,6 +404,10 @@ enum HandshakeExtension {
             case .name:
                 guard let text = text(value, maxBytes: maxNameBytes) else { return false }
                 mac.name = text
+            case .macFeatures:
+                guard value.count == 4 else { return false }
+                var offset = value.startIndex
+                mac.features = value.readLE(at: &offset)
             default:
                 break
             }
@@ -1033,6 +1057,15 @@ struct ReceiverCapsPayload: Equatable {
     var pixelsWide: UInt32 = 0
     var pixelsHigh: UInt32 = 0
     var scalePercent: UInt32 = 0
+    /// SCREENS.md S6 (bytes 20–27, from a PC's second-monitor connection): where
+    /// that monitor is next to its first — side (1 right of it, 2 left, 3 above,
+    /// 4 below; 0 = not said) and the offset along the shared edge, in the first
+    /// monitor's points (from its top for right and left, its left for above
+    /// and below). A Mac before S6 reads only the first 20 bytes.
+    var side: UInt8 = 0
+    var offset: Int32 = 0
+
+    static let sideRight: UInt8 = 1, sideLeft: UInt8 = 2, sideAbove: UInt8 = 3, sideBelow: UInt8 = 4
 
     func serialize() -> Data {
         var data = Data()
@@ -1041,6 +1074,10 @@ struct ReceiverCapsPayload: Equatable {
         data.appendLE(pixelsWide)
         data.appendLE(pixelsHigh)
         data.appendLE(scalePercent)
+        if side != 0 {
+            data.append(contentsOf: [side, 0, 0, 0])
+            data.appendLE(offset)
+        }
         return data
     }
 
@@ -1053,6 +1090,12 @@ struct ReceiverCapsPayload: Equatable {
             caps.pixelsWide = data.readLE(at: &offset)
             caps.pixelsHigh = data.readLE(at: &offset)
             caps.scalePercent = data.readLE(at: &offset)
+        }
+        if data.count >= 28 {   // S6
+            let side = data[offset]
+            caps.side = (1...4).contains(side) ? side : 0
+            offset += 4
+            caps.offset = data.readLE(at: &offset)
         }
         return caps
     }

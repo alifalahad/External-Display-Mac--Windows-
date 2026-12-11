@@ -45,6 +45,14 @@
 // limits (ViewerRates). Input from the PC in control lands on the screen it
 // shows. Starts, ends and refusals are in the security record.
 //
+// Two monitors on one PC (SCREENS.md S6): a PC may connect a second time as
+// its second monitor (HELLO monitor record; only to a Mac that says it takes
+// it, KEY_EXCHANGE macFeatures). That connection gets a screen of its own, keyed
+// by ScreenKey ("device#2"), counted against the limit like any screen, placed
+// beside its first one by the engine (RECEIVER_CAPS side and offset). Pairing,
+// rights and control stay by device: both connections' input counts while the
+// PC has control, each on its own screen.
+//
 // The Mac as a hub (SCREENS.md S5): the Mac's window lists every screen with
 // its PC's numbers (receiverNumbers), and the Mac's user may stop a PC's
 // screen (stopScreen: the PC is told, disconnected, and connects again only
@@ -250,6 +258,9 @@ fileprivate final class Peer {
     var lastScreenList: Data?          // the SCREEN_LIST it got last: sent again only when it changes (S4)
     var lastWatchers: [String]?        // the names SCREEN_WATCHERS told it last (S4)
     var hubAware = false               // HELLO feature: reads ACCESS 3 ("its screen stopped on the Mac", S5)
+    var monitor = 0                    // HELLO record: 1 = this connection shows the PC's second monitor (S6)
+    /// Its screen's key: the device ID, or "device#2" for a second monitor (S6)
+    var screenKey: String { ScreenKey.of(device: deviceId, monitor: monitor) }
     // SCREENS.md S2, while it shows a screen
     var channel: VideoChannel?         // its video: UDP, sequence numbers, parity, pacing
     var screenAnnounced = false        // the engine was asked for its screen
@@ -403,9 +414,12 @@ final class StreamSender: ObservableObject {
     /// The screens' PCs' names, also once they have gone (for "‘PC A’'s screen is gone")
     private var screenNames: [String: String] = [:]
 
+    /// The PC that has control: its first monitor's connection (S6: a second
+    /// one's input counts too, see dispatchMessage)
     private var controller: Peer? {
         guard let device = controlDevice else { return nil }
-        return showing.compactMap { peers[$0] }.first { $0.deviceId == device }
+        let shown = showing.compactMap { peers[$0] }.filter { $0.deviceId == device }
+        return shown.first { $0.monitor == 0 } ?? shown.first
     }
     /// SCREENS.md S2: 1 = one PC at a time (D4), more = a screen for each PC
     private var maxScreens = 1
@@ -687,7 +701,7 @@ final class StreamSender: ObservableObject {
     private func publishShowingState() {
         let shown = showing.compactMap { peers[$0] }
         guard !shown.isEmpty else { return publishIdleState() }
-        let names = shown.map { label($0) }.joined(separator: ", ")
+        let names = shown.map { screenLabel($0) }.joined(separator: ", ")   // S6: "PC A · 2" for its second monitor
         publishState(shown.contains { $0.channel != nil } ? .streaming(names) : .connected(names))
     }
 
@@ -757,10 +771,10 @@ final class StreamSender: ObservableObject {
             // D8: it lost its connection (its PC slept, the network dropped): kept
             // for it, so that it shows again even when another PC is back first
             keep(for: peer, size: size)
-            onScreenPause?(peer.deviceId)
+            onScreenPause?(peer.screenKey)
         } else {
             if !multiScreen { setKept([:]) }
-            removeScreen(peer.deviceId)
+            removeScreen(peer.screenKey)
             if multiScreen { admitWaiting() } else { tellDisplayFree() }   // the others may take it
         }
         // S3: the next PC has the mouse and keyboard, unless its screen is kept for it (away)
@@ -802,9 +816,9 @@ final class StreamSender: ObservableObject {
     var keepForSeconds = ConnectionPolicy.keepForSeconds
 
     private func keep(for peer: Peer, size: (width: Int, height: Int)) {
-        let name = label(peer)
+        let name = screenLabel(peer)   // S6: "PC A · 2" for its second monitor's screen
         if !multiScreen { kept = [:] }
-        kept[peer.deviceId] = KeptDisplay(deviceId: peer.deviceId, name: name,
+        kept[peer.screenKey] = KeptDisplay(deviceId: peer.screenKey, name: name,
                                           until: CACurrentMediaTime() + keepForSeconds, size: size)
         publishKept()
         Log.info(.net, "'\(name)' lost its connection: " + (multiScreen ? "its screen" : "the display")
@@ -888,7 +902,7 @@ final class StreamSender: ObservableObject {
         if let index = showing.firstIndex(of: peer.id) {
             stopVideo(peer, sendStop: false)
             showing.remove(at: index)
-            viewersChanged(peer.deviceId)   // S4: its own screen, kept or gone, is not shown on it any more
+            viewersChanged(peer.screenKey)   // S4: its own screen, kept or gone, is not shown on it any more
         }
     }
 
@@ -1044,7 +1058,7 @@ final class StreamSender: ObservableObject {
         // Every PC that shows a screen steers its own stream; only the one that
         // controls the Mac (D4: the one that shows the display; S2: the first) reaches it
         let shows = showing.contains(peer.id)
-        let controls = shows && controller === peer
+        let controls = shows && controlDevice != nil && controlDevice == peer.deviceId   // S6: either of its monitors
         switch msgType {
         case .hello:
             handleHello(payload, from: peer)
@@ -1058,7 +1072,7 @@ final class StreamSender: ObservableObject {
             if shows { handleQualityReport(payload, from: peer) }
         case .rateFeedback:
             if shows, let feedback = RateFeedbackPayload.deserialize(from: payload) {
-                onRateFeedback?(viewKey(peer), peer.deviceId, feedback)
+                onRateFeedback?(viewKey(peer), peer.screenKey, feedback)
             }
         case .inputEvent:
             // D6: only from the PC that controls the Mac, allowed, with mouse and keyboard
@@ -1099,10 +1113,12 @@ final class StreamSender: ObservableObject {
                  + (parity ? "on" : "off") + ", pacing " + (pacing ? "on" : "off")
                  + ", screen \(caps.refreshHz) Hz"
                  + (caps.pixelsWide > 0 ? ", \(caps.pixelsWide)×\(caps.pixelsHigh) px at \(caps.scalePercent) %" : "")
-                 + " ('\(label(peer))')")
+                 + (caps.side != 0 ? ", " + ["", "right of", "left of", "above", "below"][Int(caps.side)]
+                    + " its first monitor (\(caps.offset) pt along)" : "")   // S6
+                 + " ('\(screenLabel(peer))')")
         guard showing.contains(peer.id) else { return }
         peer.channel?.apply(caps)
-        if peer.screenAnnounced { onScreenCaps?(peer.deviceId, caps) } else { announceScreen(peer) }
+        if peer.screenAnnounced { onScreenCaps?(peer.screenKey, caps) } else { announceScreen(peer) }
     }
 
     private func handleInputEvent(_ payload: Data, from peer: Peer) {
@@ -1124,12 +1140,12 @@ final class StreamSender: ObservableObject {
             counters.receiverLossPercent = Double(report.packetLossPercent) / 100
         }
         // S5: every PC's, for the list of screens
-        numbersByDevice[peer.deviceId] = ReceiverNumbers(rttMs: report.rttMs > 0 ? Double(report.rttMs) : nil,
+        numbersByDevice[peer.screenKey] = ReceiverNumbers(rttMs: report.rttMs > 0 ? Double(report.rttMs) : nil,
                                                          latencyMs: report.latencyUs > 0 ? Double(report.latencyUs) / 1000 : nil,
                                                          lossPercent: Double(report.packetLossPercent) / 100,
                                                          at: CACurrentMediaTime())
         countersLock.unlock()
-        onQualityReport?(viewKey(peer), peer.deviceId, report)
+        onQualityReport?(viewKey(peer), peer.screenKey, report)
     }
 
     private func handleClipboardData(_ payload: Data) {
@@ -1173,6 +1189,7 @@ final class StreamSender: ObservableObject {
             peer.controlAware = ext.features & HandshakeExtension.featureControl != 0      // SCREENS.md S3
             peer.watchAware = ext.features & HandshakeExtension.featureWatch != 0          // SCREENS.md S4
             peer.hubAware = ext.features & HandshakeExtension.featureHub != 0              // SCREENS.md S5
+            peer.monitor = ext.monitor == 0 ? 0 : 1                                         // SCREENS.md S6
             wantedMac = ext.wantedMac
             receiverApp = ext.appVersion.isEmpty ? "unknown" : ext.appVersion
         }
@@ -1242,7 +1259,8 @@ final class StreamSender: ObservableObject {
         keyExchange.publicKey = ephemeral.publicKey.x963Representation
         if wantsIdentity {
             keyExchange.extensionData = HandshakeExtension.encode(
-                HandshakeExtension.Mac(id: macId, name: macName, appVersion: AppInstance.appVersion))
+                HandshakeExtension.Mac(id: macId, name: macName, appVersion: AppInstance.appVersion,
+                                       features: multiScreen ? HandshakeExtension.macFeatureSecondMonitor : 0))
         }
         let keyExchangeBytes = keyExchange.serialize()
 
@@ -1401,6 +1419,12 @@ final class StreamSender: ObservableObject {
             publishConnected()
             return true
         }
+        // S6: a second monitor's screen only with a screen for each PC (the PC was told in KEY_EXCHANGE;
+        // this one connected as the Mac changed over). DISCONNECT: it does not come back by itself
+        if peer.monitor != 0 && !multiScreen {
+            dismiss(peer, "a second monitor needs a screen for each PC")
+            return true
+        }
         // S5: its screen was stopped on this Mac; a PC before D6 cannot be told and comes back by itself
         if !peer.managesRights, let stopped = stoppedLately[peer.deviceId], now - stopped < refusalMemory {
             close(peer, "its screen was stopped on this Mac \(Int(now - stopped)) s ago")
@@ -1422,7 +1446,7 @@ final class StreamSender: ObservableObject {
             activate(peer)
         case .replaceActive:
             // The same PC again (a network drop): the new connection takes over at once
-            if let old = showing.compactMap({ peers[$0] }).first(where: { $0.deviceId == peer.deviceId && $0 !== peer }) {
+            if let old = showing.compactMap({ peers[$0] }).first(where: { $0.screenKey == peer.screenKey && $0 !== peer }) {
                 Log.info(.net, "'\(label(peer))' connected again: connection #\(peer.id) replaces #\(old.id)")
                 activate(peer, replacing: old)
             } else {
@@ -1460,12 +1484,12 @@ final class StreamSender: ObservableObject {
     /// (`movedFrom` was told already). `replacing`: its own older connection (a
     /// network drop), whose place it takes.
     private func activate(_ peer: Peer, movedFrom: Peer? = nil, replacing old: Peer? = nil) {
-        if kept[peer.deviceId] != nil {
+        if kept[peer.screenKey] != nil {
             Log.info(.net, "'\(label(peer))' is back: it shows " + (multiScreen ? "its screen" : "the display") + " again")
             SecurityLog.record("Display back on ‘\(label(peer))’ (it had lost its connection)")
         }
         if multiScreen {
-            kept[peer.deviceId] = nil
+            kept[peer.screenKey] = nil
             publishKept()
         } else {
             setKept([:])   // D4: whoever shows the display now, it is not kept any more
@@ -1477,7 +1501,7 @@ final class StreamSender: ObservableObject {
         }
         showing.insert(peer.id, at: min(position, showing.count))
         peer.screenAnnounced = false
-        screenNames[peer.deviceId] = label(peer)   // S4: still known once it has gone
+        screenNames[peer.screenKey] = screenLabel(peer)   // S4: still known once it has gone
         defer { publishConnected() }   // D6: who shows the display
         // S3: who has control (one at a time: the PC that shows the display);
         // every PC that shows hears it (the newcomer too)
@@ -1485,7 +1509,7 @@ final class StreamSender: ObservableObject {
         ensureController(why: "")
         if controlDevice == before { tellControl() }
         controlScreenChanged(for: peer)   // S4: back with control, it shows its own screen
-        viewersChanged(peer.deviceId)
+        viewersChanged(peer.screenKey)
         if multiScreen {
             tellWaiting()   // and to the PCs that wait, who shows now
         } else {
@@ -1513,11 +1537,24 @@ final class StreamSender: ObservableObject {
             self.maxScreens = Swift.max(1, max)
             self.fallbackSize = fallbackSize
             self.macScreenSize = macScreenSize
+            if !self.multiScreen {
+                // S6: a PC's second monitor has no place with one PC at a time. Its
+                // screen goes first (quietly: nobody else is told it is free), then
+                // DISCONNECT: it does not come back by itself (its first monitor stays)
+                for peer in self.peers.values where peer.monitor != 0 && peer.authenticated {
+                    if let index = self.showing.firstIndex(of: peer.id) {
+                        self.stopVideo(peer)
+                        self.showing.remove(at: index)
+                        self.removeScreen(peer.screenKey)
+                    }
+                    self.dismiss(peer, "this Mac shows one PC at a time now")
+                }
+            }
             while self.showing.count > self.maxScreens, let last = self.showing.last.flatMap({ self.peers[$0] }) {
                 Log.info(.net, "'\(self.label(last))' waits: this Mac shows fewer screens now")
                 self.stopVideo(last)
                 self.showing.removeLast()
-                self.removeScreen(last.deviceId)
+                self.removeScreen(last.screenKey)   // S6: its second monitor's screen is a screen of its own
                 if self.multiScreen { self.tellWaiting(last) }
                 else if last.canWait, let first = self.active {
                     self.send(last, .displayState, DisplayStatePayload(state: .inUse, otherName: self.label(first)).serialize())
@@ -1544,7 +1581,7 @@ final class StreamSender: ObservableObject {
     /// Show, replace itself, wait or busy: with the screens there are, those
     /// kept (D8), and what the encoder can still carry
     private func screenDecision(for peer: Peer) -> ConnectionPolicy.AfterProof {
-        let devices = showing.compactMap { peers[$0]?.deviceId }
+        let devices = showing.compactMap { peers[$0]?.screenKey }   // S6: a PC's second monitor is a screen of its own
         return ConnectionPolicy.afterProof(newcomerDevice: peer.deviceId, newcomerCanWait: peer.canWait,
                                            showing: devices, kept: keptDevices, maxScreens: maxScreens,
                                            fits: ScreenPlan.fits(screenSize(of: peer), besides: occupiedSizes()))
@@ -1588,7 +1625,7 @@ final class StreamSender: ObservableObject {
             return
         }
         peer.screenAnnounced = true
-        onScreenShow?(ScreenRequest(deviceId: peer.deviceId, name: label(peer), caps: peer.caps,
+        onScreenShow?(ScreenRequest(deviceId: peer.screenKey, name: screenLabel(peer), caps: peer.caps,
                                     showsMacScreen: peer.rights.showsMacScreen, ownScreenAware: peer.ownScreenAware))
     }
 
@@ -1643,7 +1680,10 @@ final class StreamSender: ObservableObject {
         let old = controlDevice
         let oldName = controlName
         guard device != old else { return }
-        let peer = device.flatMap { d in showing.compactMap { peers[$0] }.first { $0.deviceId == d } }
+        let peer = device.flatMap { d -> Peer? in   // its first monitor's connection (S6)
+            let shown = showing.compactMap { peers[$0] }.filter { $0.deviceId == d }
+            return shown.first { $0.monitor == 0 } ?? shown.first
+        }
         let fromScreen = controlScreen
         controlScreen = peer.map { viewKey($0) } ?? device   // S4: the screen it shows
         controlDevice = device
@@ -1815,11 +1855,12 @@ final class StreamSender: ObservableObject {
                     self.close(peer, "its screen stopped on this Mac", deliberate: true)
                 }
             }
-            if let kept = self.kept[deviceId] {   // away: its kept screen goes now
+            for key in [deviceId, ScreenKey.of(device: deviceId, monitor: 1)] {   // S6: both of its screens
+                guard let kept = self.kept[key] else { continue }   // away: its kept screen goes now
                 name = name ?? kept.name
-                self.kept[deviceId] = nil
+                self.kept[key] = nil
                 self.publishKept()
-                self.removeScreen(deviceId)
+                self.removeScreen(key)
                 if self.multiScreen { self.admitWaiting() } else if self.showing.isEmpty { self.tellDisplayFree() }
                 self.ensureController(why: "its screen stopped on this Mac")
             }
@@ -1832,7 +1873,8 @@ final class StreamSender: ObservableObject {
     /// "Give the mouse and keyboard to …" in the Mac's list (main thread)
     func giveControl(to deviceId: String) {
         networkQueue.async { [weak self] in
-            guard let self, let peer = self.showingPeer(deviceId), peer.authenticated, peer.allowed, peer.rights.control,
+            guard let self, let peer = self.showing.compactMap({ self.peers[$0] }).first(where: { $0.deviceId == deviceId }),
+                  peer.authenticated, peer.allowed, peer.rights.control,
                   self.controlDevice != deviceId else { return }
             self.moveControl(to: deviceId, why: "given on this Mac", byRequest: false)
         }
@@ -1852,7 +1894,10 @@ final class StreamSender: ObservableObject {
     // ── Watching another screen (SCREENS.md S4; network queue) ──────────────
 
     /// The screen a PC shows: its own (its device ID), or the one it watches
-    private func viewKey(_ peer: Peer) -> String { peer.watching ?? peer.deviceId }
+    private func viewKey(_ peer: Peer) -> String { peer.watching ?? peer.screenKey }
+
+    /// "PC A", or "PC A · 2" for its second monitor's screen (S6)
+    private func screenLabel(_ peer: Peer) -> String { ScreenKey.label(label(peer), key: peer.screenKey) }
 
     /// The PCs that show this screen now, each with its channel
     private func viewers(of screen: String) -> [Peer] {
@@ -1871,7 +1916,7 @@ final class StreamSender: ObservableObject {
     /// The name of the screen's PC, or this Mac's
     private func screenName(_ screen: String) -> String {
         if screen == WatchPolicy.macScreenKey { return macName }
-        if let owner = showingPeer(screen) { return label(owner) }
+        if let owner = showingPeer(screen) { return screenLabel(owner) }
         return kept[screen]?.name ?? screenNames[screen] ?? "another PC"
     }
 
@@ -1895,16 +1940,17 @@ final class StreamSender: ObservableObject {
     /// The other PCs' screens this PC may choose, in the order they came (WatchPolicy)
     private func watchableScreens(for peer: Peer) -> [String] {
         let shown = showing.compactMap { peers[$0] }.filter(\.authenticated).map {
-            WatchPolicy.Shown(device: $0.deviceId, watchAware: $0.watchAware, showsMacScreen: $0.rights.showsMacScreen)
+            WatchPolicy.Shown(device: $0.screenKey, owner: $0.deviceId, watchAware: $0.watchAware,
+                              showsMacScreen: $0.rights.showsMacScreen)
         }
-        return WatchPolicy.watchable(by: peer.deviceId, shown: shown)
+        return WatchPolicy.watchable(by: peer.deviceId, shown: shown)   // S6: neither of its own screens
     }
 
     /// WATCH_REQUEST: another screen, or its own again
     private func requestedWatch(by peer: Peer, _ request: WatchRequestPayload) {
         let wanted: String? = request.screenId == 0 ? nil
             : screenNumbers.first(where: { $0.value == request.screenId })?.key ?? ""
-        let answer = WatchPolicy.request(wanted: wanted, viewer: peer.deviceId,
+        let answer = WatchPolicy.request(wanted: wanted, viewer: peer.screenKey,
                                          mayWatch: peer.allowed && peer.rights.watchesOthers, multiScreen: multiScreen,
                                          showsScreen: showing.contains(peer.id) && peer.channel != nil,
                                          watchable: watchableScreens(for: peer))
@@ -1941,7 +1987,7 @@ final class StreamSender: ObservableObject {
         sendWatchState(peer)
         Log.info(.net, "'\(label(peer))' watches \(screenText(screen))" + (old.map { " (before: \(screenText($0)))" } ?? ""))
         SecurityLog.record("‘\(label(peer))’ watches \(screenText(screen))")
-        watchChanged(peer, from: old ?? peer.deviceId, to: screen)
+        watchChanged(peer, from: old ?? peer.screenKey, to: screen)
     }
 
     /// It shows its own screen again: `state` says why (own, refused, gone,
@@ -1951,14 +1997,14 @@ final class StreamSender: ObservableObject {
         guard let old = peer.watching else { return }
         peer.watching = nil
         let connected = peers[peer.id] === peer && peer.authenticated
-        if connected && !quiet { switchChannel(peer, to: peer.deviceId) }
+        if connected && !quiet { switchChannel(peer, to: peer.screenKey) }
         if connected {
             send(peer, .watchState, WatchStatePayload(state: state, kind: screenKind(old), screenId: screenNumber(old),
                                                       name: screenName(old)).serialize())
         }
         Log.info(.net, "'\(label(peer))' stopped watching \(screenText(old)) (\(why))")
         SecurityLog.record("‘\(label(peer))’ stopped watching \(screenText(old)) (\(why))")
-        watchChanged(peer, from: old, to: peer.deviceId, controlFollows: connected && !quiet)
+        watchChanged(peer, from: old, to: peer.screenKey, controlFollows: connected && !quiet)
     }
 
     /// After a PC changed the screen it shows: who shows what, the lists, the owners
@@ -2000,7 +2046,7 @@ final class StreamSender: ObservableObject {
     /// The PC that has control shows another screen: what it held is let go
     /// on the old one; the pointer and the keyboard focus go to the new one
     private func controlScreenChanged(for peer: Peer) {
-        guard controlDevice == peer.deviceId, showing.contains(peer.id) else { return }
+        guard controlDevice == peer.deviceId, peer.monitor == 0, showing.contains(peer.id) else { return }   // S6: its first
         let screen = viewKey(peer)
         guard screen != controlScreen else { return }
         let old = controlScreen
@@ -2012,8 +2058,8 @@ final class StreamSender: ObservableObject {
     /// The engine: who shows this screen now (its bitrate, its keyframes)
     private func viewersChanged(_ screen: String) {
         let shown = showing.compactMap { peers[$0] }.filter(\.authenticated)
-        let ownerShows = shown.contains { $0.deviceId == screen && $0.watching == nil }
-        let watchers = shown.filter { $0.watching == screen }.map(\.deviceId)
+        let ownerShows = shown.contains { $0.screenKey == screen && $0.watching == nil }
+        let watchers = shown.filter { $0.watching == screen }.map(\.screenKey)
         onViewers?(screen, ownerShows, watchers)
     }
 
@@ -2048,7 +2094,7 @@ final class StreamSender: ObservableObject {
                 for screen in watchableScreens(for: peer) + [WatchPolicy.macScreenKey] {
                     let size = screenSize(ofScreen: screen)
                     var state: UInt8 = 0
-                    if controlDevice == screen { state |= ScreenListPayload.Screen.controls }
+                    if controlDevice == ScreenKey.device(of: screen) { state |= ScreenListPayload.Screen.controls }
                     if peer.watching == screen { state |= ScreenListPayload.Screen.watching }
                     let watchers = shown.filter { $0.watching == screen }.count
                     list.screens.append(ScreenListPayload.Screen(
@@ -2067,13 +2113,13 @@ final class StreamSender: ObservableObject {
     private func tellWatchers() {
         let shown = showing.compactMap { peers[$0] }.filter(\.authenticated)
         for owner in shown where owner.watchAware {
-            let names = shown.filter { $0.watching == owner.deviceId }.map { label($0) }.sorted()
+            let names = shown.filter { $0.watching == owner.screenKey }.map { screenLabel($0) }.sorted()
             if owner.lastWatchers == names || (owner.lastWatchers == nil && names.isEmpty) { continue }
             owner.lastWatchers = names
             send(owner, .screenWatchers, ScreenWatchersPayload(names: names).serialize())
         }
         var map: [String: [String]] = [:]
-        for peer in shown { if let screen = peer.watching { map[screen, default: []].append(label(peer)) } }
+        for peer in shown { if let screen = peer.watching { map[screen, default: []].append(screenLabel(peer)) } }
         for key in map.keys { map[key]?.sort() }
         DispatchQueue.main.async { [weak self] in
             if self?.watchers != map { self?.watchers = map }
@@ -2085,7 +2131,7 @@ final class StreamSender: ObservableObject {
     func watcherTooSlow(deviceId: String, screen: String) {
         networkQueue.async { [weak self] in
             guard let self else { return }
-            for peer in self.peers.values where peer.deviceId == deviceId && peer.watching == screen {
+            for peer in self.peers.values where peer.screenKey == deviceId && peer.watching == screen {
                 self.endWatching(peer, .tooSlow, why: "its connection is too slow for that screen")
             }
         }
@@ -2343,7 +2389,7 @@ final class StreamSender: ObservableObject {
         }
         countersLock.unlock()
         let why = !peer.allowed ? "not allowed yet" : !showing.contains(peer.id) ? "it does not show the display"
-            : controller !== peer ? "another PC has the mouse and keyboard"
+            : controlDevice != peer.deviceId ? "another PC has the mouse and keyboard"
             : kind == .input ? "view only" : "no clipboard"
         Log.every(10, key: "dropped-\(kind)-\(peer.id)", .info, .input,
                   "Dropped \(kind == .input ? "input" : "clipboard") from '\(label(peer))': \(why)")
@@ -2384,15 +2430,31 @@ final class StreamSender: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self else { return }
             for peer in Array(self.peers.values) where peer.deviceId == deviceId { self.forget(peer) }
-            if self.kept[deviceId] != nil {   // D8: it will not come back
-                self.kept[deviceId] = nil
+            for key in [deviceId, ScreenKey.of(device: deviceId, monitor: 1)] where self.kept[key] != nil {   // D8, S6
+                self.kept[key] = nil   // it will not come back
                 self.publishKept()
-                self.removeScreen(deviceId)
+                self.removeScreen(key)
                 if self.multiScreen { self.admitWaiting() } else if self.showing.isEmpty { self.tellDisplayFree() }
                 self.ensureController(why: "forgotten on this Mac")   // S3: control was kept for it
             }
             self.allowedLately[deviceId] = nil
             self.refusedLately[deviceId] = nil
+        }
+    }
+
+    /// S6: DISCONNECT: a PC's second monitor that has no place on this Mac does
+    /// not come back by itself. The PC hangs up on it; closed here after a
+    /// second otherwise. Not at once: closing with its messages unread would
+    /// reset the connection, and the PC would lose the DISCONNECT still in its
+    /// buffer (it may be busy with the handshake's keys)
+    private func dismiss(_ peer: Peer, _ why: String) {
+        guard peers[peer.id] === peer else { return }
+        peer.rejected = true   // nothing more is read from it
+        Log.info(.net, "Connection #\(peer.id) ('\(screenLabel(peer))'): \(why) — DISCONNECT")
+        send(peer, .disconnect, Data())
+        networkQueue.asyncAfter(deadline: .now() + 1.0) { [weak self, weak peer] in
+            guard let self, let peer else { return }
+            self.close(peer, why, deliberate: true)
         }
     }
 
@@ -2612,7 +2674,7 @@ final class StreamSender: ObservableObject {
 
     /// The PC with this device ID that shows a screen now
     private func showingPeer(_ deviceId: String) -> Peer? {
-        showing.compactMap { peers[$0] }.first { $0.deviceId == deviceId }
+        showing.compactMap { peers[$0] }.first { $0.screenKey == deviceId }   // S6: by screen key
     }
 
     private func startVideo(deviceId: String, width: Int, height: Int, fps: Int, bitrate: Int) {
@@ -2676,9 +2738,9 @@ final class StreamSender: ObservableObject {
         channel.udp.cancel()
         peer.channel = nil
         countersLock.lock()
-        if pacers[peer.deviceId] === channel.pacer {
-            pacers[peer.deviceId] = nil
-            channelRates[peer.deviceId] = nil
+        if pacers[peer.screenKey] === channel.pacer {
+            pacers[peer.screenKey] = nil
+            channelRates[peer.screenKey] = nil
         }
         countersLock.unlock()
     }
@@ -2702,7 +2764,7 @@ final class StreamSender: ObservableObject {
                     channel.needsKeyframe = false
                 }
                 self.sendVideoFrame(frameData, isKeyframe: isKeyframe, timing: timing, channel: channel, session: session,
-                                    deviceId: peer.deviceId)
+                                    deviceId: peer.screenKey)
             }
         }
     }

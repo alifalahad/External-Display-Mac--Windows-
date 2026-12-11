@@ -34,6 +34,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/App/MacFinder.cpp
     src/App/MacAddress.cpp
     src/App/NetworkInfo.cpp
+    src/App/MonitorLayout.cpp
     src/App/ReceiverApp.cpp
     src/Renderer/D3D11Renderer.cpp
     src/Performance/ClockSync.cpp
@@ -110,7 +111,8 @@ endif()
 # Tests (Phase 20):
 #   cmake -B build -DEXDP_BUILD_TESTS=ON && cmake --build build --config Release
 #   .\build\PipelineMetricsTests.exe   metrics, clock sync, benchmark files, payload layout
-#   .\build\AppLogicTests.exe          options, status texts, the Mac list, logging, replay window, keyframe gate
+#   .\build\AppLogicTests.exe          options, status texts, the Mac list, logging, replay window, keyframe gate,
+#                                      the second monitor (S6)
 #   .\build\SecureChannelTests.exe     protocol v2 crypto against the Mac's vectors (Windows only)
 #   .\build\PointerTests.exe           pointer drawn here: wire layout, scaling, rules, Windows cursor
 #   .\build\DisplayTests.exe           swap chain plan, present mode, DPI awareness, stream colours
@@ -136,6 +138,7 @@ if(EXDP_BUILD_TESTS)
         src/App/StatusText.cpp
         src/App/MacAddress.cpp
         src/App/MacChooser.cpp
+        src/App/MonitorLayout.cpp
         src/App/Log.cpp
         src/Decoder/KeyframeGate.cpp
     )

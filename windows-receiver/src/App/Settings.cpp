@@ -34,6 +34,8 @@ ReceiverSettings ParseSettings(const std::string& text) {
             if (exdp::MacIdFromHex(line.substr(12), id)) settings.lastMacId = exdp::MacIdToHex(id);
         } else if (line.rfind("pc_name=", 0) == 0) {
             settings.pcName = exdp::SanitizeName(line.substr(8));
+        } else if (line.rfind("second_screen=", 0) == 0) {
+            settings.secondScreen = line.substr(14) == "1";
         } else if (!line.empty()) {
             settings.otherLines.push_back(line);
         }
@@ -46,6 +48,7 @@ std::string FormatSettings(const ReceiverSettings& settings) {
     if (!settings.lastMacName.empty()) text += "last_mac=" + OneLine(settings.lastMacName) + "\n";
     if (!settings.lastMacId.empty()) text += "last_mac_id=" + OneLine(settings.lastMacId) + "\n";
     if (!settings.pcName.empty()) text += "pc_name=" + OneLine(settings.pcName) + "\n";
+    if (settings.secondScreen) text += "second_screen=1\n";
     for (const std::string& line : settings.otherLines) text += OneLine(line) + "\n";
     return text;
 }

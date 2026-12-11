@@ -77,7 +77,7 @@ Checked in the code after DEVICES.md D9 (commit 32e1e00).
 | 7 | Two PCs see the same screen | Not possible | S4 (done) |
 | 8 | The Mac's window | Statistics for one stream. No list of screens | S5 (done) |
 | 9 | PCs that only watch | The Mac may go to sleep: the app allows idle system sleep, and only forwarded input counts as activity | S5 (done) |
-| 10 | A PC with two monitors | One window, one stream | S6 |
+| 10 | A PC with two monitors | One window, one stream | S6 (done) |
 | 11 | *Remove* on the Mac | The virtual display stays, invisible, with any windows on it, until the app quits: `VirtualDisplayManager` keeps one reference too many (found in S1) | S2 (done) |
 
 ## How it should work when the steps are done
@@ -130,7 +130,7 @@ top of those:
 | S3 | One PC controls, the others watch | **done here, to test on the Mac and 2 PCs** | control moves with F9; no fights over the pointer | M | 1 Mac, 2 PCs |
 | S4 | Watch another screen | **done here, to test on the Mac and 2 PCs** | presentations, help, the Mac's own screen on a PC | M | 1 Mac, 2 PCs |
 | S5 | The Mac as a hub | **done here, to test on the Mac and 2 PCs** | the list of screens, sending windows, staying awake | M | 1 Mac, 1–2 PCs |
-| S6 | Two monitors on one PC *(optional)* | **postponed** (2026-12-10: no PC with two monitors to test it yet) | two screens for one PC | M | a PC with two monitors |
+| S6 | Two monitors on one PC *(optional)* | **done here, to test on a PC with two monitors** | two screens for one PC | M | a PC with two monitors |
 | S7 | Reliability, security and the guide | **done here, to test on the Mac and 2 PCs** | a 30-minute run with three PCs; the threat table | M | 2 PCs, an hour |
 
 Effort: S = one session, M = a few sessions, L = several sessions.
@@ -532,8 +532,62 @@ matches what the PCs show. A window sent to a PC appears on that PC's screen.
 
 **Prompt:** `Start S6`
 
-**Status: postponed** (2026-12-10). It needs a PC with two monitors to test (a laptop with an
-external monitor counts); S7 went first.
+**Status: done here, to test on a PC with two monitors** (the checklist in
+[docs/TESTING.md](docs/TESTING.md#two-monitors-on-one-pc-screensmd-s6); postponed on 2026-12-10,
+built on 2026-12-11). What was built:
+- **F10 on the PC** shows a second screen of the Mac on the PC's other monitor, and closes it. The
+  PC remembers it (`second_screen=1` in `receiver-settings.txt`): next time it opens by itself once
+  the Mac shows the PC's screen. A notice says what F10 did or why it waits (one monitor, not
+  connected yet, a Mac that does not take it); once per run, a PC with two monitors is told that
+  F10 is there. Unplugging the monitor closes it, plugging it in brings it back.
+- **The second connection.** The second screen is a second `ReceiverApp` on a window of its own on
+  that monitor (its own renderer, decoder, connection and input), run by the first one's loop. It
+  uses the first one's pairing (no code, the same device ID), says "monitor 1" in HELLO and where
+  that monitor is next to the first in RECEIVER_CAPS (bytes 20–27: side and offset, again when the
+  monitors are rearranged). It never pairs or chooses a Mac and carries no clipboard. F6 there lists
+  the Mac's screens to watch on that monitor; F3 applies to both screens; Esc quits. Its log lines
+  say `/2`. With two screens the loop never waits for one monitor's refresh while the other has a
+  frame.
+- **Only to a Mac that takes it.** A Mac before S6 would take the second connection for the same PC
+  connecting again, and let the two replace each other. The Mac says in its KEY_EXCHANGE
+  (macFeatures bit 0, only with a screen for each PC) that it takes a second monitor, and the PC
+  opens the second connection only after that handshake was proven. When the Mac's user goes to one
+  PC at a time, the second monitor's connection gets DISCONNECT and stays away, and the first keeps
+  its screen; a second monitor connecting anyway is sent DISCONNECT after its proof.
+- **On the Mac** the second monitor's screen is a screen of its own ("PC A · 2"; its key the device
+  ID with "#2"), counted against the four. It replaces only its own connection (a network drop) and
+  is kept for it like any screen. Rights, control and Paired PCs stay per PC: the mouse and keyboard
+  work on both screens of the PC that has them, each screen's input lands on it, F9 on either asks
+  for them, *Stop this screen* stops the PC. Another PC may watch either screen; the PC's own two are
+  not in its own list. The Mac puts the second screen beside the first as the PC's monitors are
+  (`CGConfigureDisplayOrigin`); when another display is in that spot (a second monitor left of the
+  first, with the first right of the Mac's own screen), both move together past the other displays.
+  The two screens' input injectors share the buttons and keys held, so a drag from one screen to the
+  other stays a drag.
+- **Found on the way:** the Mac's DISCONNECT closed the connection at once, and the PC, still busy
+  with the handshake's keys, lost it (closing with unread data resets a connection): the Mac now
+  waits for the PC to hang up, a second at most. Going to one PC at a time removed a screen by its
+  device ID instead of its screen key.
+- **Tests:** Mac 162 (`TwoMonitorTests`, 6: screen keys, a second connection replacing only its
+  own, where the second screen goes and when both move together, the HELLO, KEY_EXCHANGE and
+  RECEIVER_CAPS bytes, the watch lists); Windows AppLogic 400 (which monitor, side and offset at
+  100 % and 150 %, corners, three monitors; when the second screen opens and closes; F10's notices
+  and card; log tags), Identity 84 (the records' bytes, `second_screen=1`), Pointer 76
+  (RECEIVER_CAPS with the place), all eleven programs in 64 and 32 bits. The loopback
+  `s6-two-monitors` (above; its checklist in [docs/TESTING.md](docs/TESTING.md)) passed in 64 and
+  32 bits; the whole suite with it, 40 of 40; the 32-bit receiver (`pair`, `paired`, S2–S6), 7 of
+  7. The app's own engine with real virtual displays (`EXDP_REAL_CAPTURE=1`, on mains power): every
+  check of behaviour passed — macOS put the second screen left of the first, 120 points up, then
+  above it, 40 along, when the monitor "moved"; made again, the screen came back where it was by
+  itself (macOS remembers a display by its serial number). The 100 ms gap checks did not pass at
+  the moments a display is added or removed (347–437 ms for the other screens; no capture
+  restarted): macOS pauses every capture while it rearranges its displays, as in S5's real runs.
+  Not checked here: the receiver's two windows on a real PC (Wine cannot run its graphics).
+- **Limits:** one second monitor per PC (a third monitor shows nothing); the second screen's window
+  is full screen on its monitor (F11 makes it a window); Windows may draw its taskbar over the
+  second screen while the first is the active window (docs/TROUBLESHOOTING.md); opening or closing
+  it pauses the other screens' pictures for about a third of a second (macOS rearranging its
+  displays, as when any PC's screen comes or goes).
 
 **Why.** Row 10 (from R19). A PC with two monitors should be two screens.
 
@@ -579,8 +633,8 @@ the other works without a jump.
 - **The guides:** INSTALL (several PCs in short), TROUBLESHOOTING (the Mac is full — corrected —
   and "my PC's screen is missing"), PROTOCOL (which HELLO bit came with which step), ARCHITECTURE
   (reliability), the README.
-- **Not done here:** two real PCs for an hour (the checklist), S6 (postponed), and the app's real
-  engine on mains power (S5's run on battery passed every check of behaviour but not the 100 ms
+- **Not done here:** two real PCs for an hour (the checklist), S6 (postponed then; done since,
+  above), and the app's real engine on mains power (S5's run on battery passed every check of behaviour but not the 100 ms
   gap checks).
 
 **Build.**

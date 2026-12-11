@@ -38,16 +38,24 @@ enum WatchPolicy {
 
     /// A PC that shows a screen now, as the lists need it
     struct Shown: Equatable {
-        let device: String
+        let device: String          // the screen's key (S6: "device#2" for a PC's second monitor)
+        var owner: String           // its PC's device ID
         let watchAware: Bool        // HELLO bit 7: its user is told who watches
         let showsMacScreen: Bool    // it shows this Mac's screen: that one is listed as the Mac's
+
+        init(device: String, owner: String? = nil, watchAware: Bool, showsMacScreen: Bool) {
+            self.device = device
+            self.owner = owner ?? device
+            self.watchAware = watchAware
+            self.showsMacScreen = showsMacScreen
+        }
     }
 
-    /// The other PCs' screens `viewer` may choose (this Mac's own comes on top
-    /// of these): not its own, not one whose user cannot be told, not a PC
-    /// that shows this Mac's screen
+    /// The other PCs' screens `viewer` (a device ID) may choose (this Mac's own
+    /// comes on top of these): not its own (S6: neither of them), not one whose
+    /// user cannot be told, not a PC that shows this Mac's screen
     static func watchable(by viewer: String, shown: [Shown]) -> [String] {
-        shown.filter { $0.device != viewer && $0.watchAware && !$0.showsMacScreen }.map(\.device)
+        shown.filter { $0.owner != viewer && $0.watchAware && !$0.showsMacScreen }.map(\.device)
     }
 
     enum Answer: Equatable {

@@ -25,7 +25,8 @@ copy and paste between the two machines. Several laptops at once each get a scre
   (**F6**), and the PC whose screen it watches is told. The Mac's window lists every screen with
   its numbers and actions (move the front window there, give its PC the mouse and keyboard, stop
   it), the menu bar sends the front window to a PC's screen, and the Mac stays awake while PCs are
-  connected. Or one PC at a time, as before.
+  connected. A PC with two monitors shows a second screen on its other monitor (**F10**), beside
+  the first on the Mac as on the PC. Or one PC at a time, as before.
 - Hardware encoding (VideoToolbox, low-latency mode) and hardware decoding (Media Foundation
   through Direct3D 11). Frames stay on the GPU, with a software fallback.
 - Event-driven rendering with a single queued frame: nothing is drawn when nothing changed.
@@ -139,7 +140,8 @@ first PC then offers **Enter** to bring it back, and the Mac shows a notice with
 
 Controls on Windows: **Esc** quit · **F6** this Mac's screens (if it lets this PC watch), then
 another Mac · **F7** name of this PC ·
-**F9** ask for the Mac's mouse & keyboard · **F11** full screen / window · **F2** diagnostics ·
+**F9** ask for the Mac's mouse & keyboard · **F10** a second screen on the second monitor ·
+**F11** full screen / window · **F2** diagnostics ·
 **F3** mouse & keyboard to the Mac ·
 **F4** pointer drawn on the PC / in the video · **F5** present at once / on the refresh.
 
@@ -165,9 +167,9 @@ another Mac · **F7** name of this PC ·
 
 - A screen for each PC, up to four ([SCREENS.md](SCREENS.md) S2), but one Mac desktop: one PC at a
   time uses the mouse and keyboard, the others watch; F9 moves them (S3); a PC may watch another
-  screen when the Mac allows it (S4); the Mac's window is the hub for all of them (S5). A PC with
-  two monitors still gets one screen (SCREENS.md S6, postponed). A separate Mac desktop
-  for each person is not possible
+  screen when the Mac allows it (S4); the Mac's window is the hub for all of them (S5); a PC with
+  two monitors may show two screens, F10 (S6). A separate Mac desktop for each person is not
+  possible
   ([why](SCREENS.md#what-this-file-does-not-do-a-separate-mac-for-each-person)).
 - All screens share the Mac's video encoder: more screens can mean fewer frames a second each
   (measured on an M2: [PERFORMANCE.md](docs/PERFORMANCE.md#several-screens-at-once-screensmd-s1)).
