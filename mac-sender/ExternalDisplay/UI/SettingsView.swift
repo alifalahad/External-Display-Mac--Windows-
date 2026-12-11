@@ -1,8 +1,9 @@
 // =============================================================================
 // SettingsView.swift — The app's Settings window (⌘,)
 // =============================================================================
-// The everyday switches, as any Mac app keeps them: the picture's quality,
-// what is shared, how this Mac behaves while PCs are connected, and its name.
+// The everyday switches, as any Mac app keeps them: this Mac's name and
+// password as PCs use them, other networks, the picture's quality, and how
+// this Mac behaves while PCs are connected.
 // =============================================================================
 
 import SwiftUI
@@ -11,43 +12,92 @@ struct SettingsView: View {
     @ObservedObject var engine: ScreenCaptureEngine
     @AppStorage("diagnosticsLogging") private var diagnosticsLogging = false
     @State private var nameDraft = ""
-
-    /// The size of a PC's screen when its app does not say one (and of the
-    /// screen with one PC at a time)
-    static let resolutionPresets: [(String, Int, Int)] = [
-        ("1920 × 1080 (Full HD)", 1920, 1080),
-        ("1536 × 864", 1536, 864),
-        ("1366 × 768", 1366, 768),
-        ("2560 × 1440 (QHD)", 2560, 1440),
-        ("2560 × 1600", 2560, 1600),
-        ("1920 × 1200", 1920, 1200),
-    ]
+    @State private var settingPassword = false
+    @State private var removingPassword = false
+    @FocusState private var nameFocused: Bool
 
     var body: some View {
         Form {
             Section {
-                Picker("Quality", selection: $engine.qualityPreset) {
+                TextField("Name", text: $nameDraft, prompt: Text(engine.identity.computerName))
+                    .focused($nameFocused)
+                    .onSubmit { engine.setMacName(nameDraft) }
+                    .onChange(of: nameFocused) { focused in
+                        if !focused { engine.setMacName(nameDraft) }   // leaving the field saves it too
+                    }
+                    .help("What PCs list this Mac as. Empty: the computer's name")
+                LabeledContent("Password") {
+                    HStack {
+                        Text(verbatim: engine.password.setAt.map { "set " + $0.formatted(date: .abbreviated, time: .omitted) } ?? "none")
+                            .foregroundStyle(.secondary)
+                        Button(engine.password.setAt == nil ? "Set…" : "Change…") { settingPassword = true }
+                        if engine.password.setAt != nil {
+                            Button("Remove…") { removingPassword = true }
+                        }
+                    }
+                }
+            } header: {
+                Text("This Mac on your PCs")
+            } footer: {
+                note(engine.password.setAt == nil
+                     ? "With a password, a new PC connects like to a Wi-Fi network: pick this Mac there, type the password. "
+                       + "Without one, it pairs with a code shown here."
+                     : "A new PC asks for the password once. PCs that are paired already connect without it. To rename a PC: "
+                       + "the ⋯ beside its screen, or PCs → Paired PCs….")
+            }
+
+            Section {
+                LabeledContent("Another Wi-Fi or the internet") {
+                    if let address = LocalAddresses.tailnet() {
+                        Text(verbatim: "ready · \(address)").foregroundStyle(.secondary).textSelection(.enabled)
+                    } else {
+                        Link("Get Tailscale…", destination: URL(string: "https://tailscale.com/download")!)
+                    }
+                }
+            } header: {
+                Text("From other networks")
+            } footer: {
+                note(LocalAddresses.tailnet() == nil
+                     ? "PCs on this Wi-Fi find this Mac by themselves. For any other network, install Tailscale (free for "
+                       + "personal use) on this Mac and on the PC, and sign in to both with the same account: the PC then "
+                       + "lists this Mac wherever it is."
+                     : "PCs signed in to the same Tailscale account list this Mac, wherever they are.")
+            }
+
+            Section {
+                Picker("Quality", selection: $engine.qualityPreset.later()) {
                     ForEach(QualityPreset.allCases) { preset in
                         Text(preset.rawValue).tag(preset)
                     }
                 }
-                .help("Adaptive quality follows the network, up to this preset's limit")
-                Toggle("Preview while streaming", isOn: $engine.previewWhileStreaming)
+                .help("Adaptive quality follows the network, up to this preset's limit. 120 FPS needs a PC screen at 120 Hz")
+                Toggle("Preview while streaming", isOn: $engine.previewWhileStreaming.later())
                     .help("The preview copies frames from the GPU; leave it off to save CPU and battery")
             } header: {
                 Text("Picture")
             } footer: {
-                Text(verbatim: "\(engine.qualityPreset.rawValue): \(engine.qualityPreset.summary)."
-                     + (engine.isCapturing ? " Now \(engine.frameRateNote)." : "")
-                     + " 120 FPS needs a PC screen at 120 Hz and an encoder that keeps up.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                note("\(engine.qualityPreset.rawValue): \(engine.qualityPreset.summary)."
+                     + (engine.isCapturing && !engine.screens.isEmpty ? " Now \(engine.frameRateNote)." : ""))
             }
 
             Section("While PCs are connected") {
-                Toggle("Share the clipboard", isOn: $engine.shareClipboard)
+                Picker("Several PCs", selection: $engine.screenForEachPC.later()) {
+                    Text("A screen for each").tag(true)
+                    Text("One at a time").tag(false)
+                }
+                .help("A screen for each: up to \(ScreenPlan.maxScreens) PCs at once. One at a time: the others wait (Enter "
+                      + "on a PC moves the display there). Changing it reconnects the PCs.")
+                if engine.availableDisplays.count > 1 {
+                    Picker("Mirror this Mac's", selection: $engine.selectedDisplayIndex.later()) {
+                        ForEach(Array(engine.availableDisplays.enumerated()), id: \.offset) { index, display in
+                            Text("Display \(display.displayID) — \(display.width) × \(display.height)").tag(index)
+                        }
+                    }
+                    .help("Which display a PC that mirrors this Mac shows")
+                }
+                Toggle("Share the clipboard", isOn: $engine.shareClipboard.later())
                     .help("Copy and paste between the Mac and the PC (text). Off: nothing is shared either way")
-                Toggle("Keep this Mac awake", isOn: $engine.keepAwakeForPCs)   // SCREENS.md S5
+                Toggle("Keep this Mac awake", isOn: $engine.keepAwakeForPCs.later())   // SCREENS.md S5
                     .help("While a PC is connected, this Mac does not go to sleep when idle, also when the PCs only "
                           + "watch" + (KeepAwake.screensStopWhenDisplaySleeps ? ", and its own screen stays on while a PC "
                                        + "shows a screen (the PCs' screens stop while it sleeps). This Mac then does not lock "
@@ -55,57 +105,78 @@ struct SettingsView: View {
                           + " Closing the lid still puts a MacBook to sleep.")
             }
 
-            Section("Screens") {
-                if engine.availableDisplays.count > 1 {
-                    Picker("Mirror this Mac's", selection: $engine.selectedDisplayIndex) {
-                        ForEach(Array(engine.availableDisplays.enumerated()), id: \.offset) { index, display in
-                            Text("Display \(display.displayID) — \(display.width) × \(display.height)").tag(index)
-                        }
-                    }
-                    .help("Which display a PC that mirrors this Mac shows")
-                }
-                Picker("Size for older PC apps", selection: sizeSelection) {
-                    ForEach(0..<Self.resolutionPresets.count, id: \.self) { i in
-                        Text(Self.resolutionPresets[i].0).tag(i)
-                    }
-                }
-                .help(engine.screenForEachPC ? "For a PC whose app does not say its screen's size. Others get their own size."
-                                             : "The size of the screen the PCs show")
-            }
-
             Section {
-                TextField("Name shown on PCs", text: $nameDraft, prompt: Text(engine.identity.computerName))
-                    .onSubmit { engine.setMacName(nameDraft) }
-                Toggle("Detailed log", isOn: $diagnosticsLogging)
-                    .onChange(of: diagnosticsLogging) { enabled in
-                        Log.diagnosticsEnabled = enabled
+                HStack {
+                    Toggle("Detailed log", isOn: $diagnosticsLogging)
+                        .onChange(of: diagnosticsLogging) { enabled in
+                            Log.diagnosticsEnabled = enabled
+                        }
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Log.filePath)])
                     }
-                Button("Show Log in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Log.filePath)])
                 }
-            } header: {
-                Text("This Mac")
-            } footer: {
-                Text(verbatim: "Press Return to use the name. Empty: the computer's name. PCs tell two Macs with one "
-                     + "name apart by this Mac's ID, \(engine.identity.shortTag)….")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480)
+        .frame(width: 500)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear { nameDraft = engine.identity.chosenName }
+        .sheet(isPresented: $settingPassword) {
+            PasswordSheet(isChange: engine.password.setAt != nil) { engine.setPassword($0) }
+        }
+        .confirmationDialog("Remove the password?", isPresented: $removingPassword) {
+            Button("Remove", role: .destructive) { engine.removePassword() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("New PCs then need the code this Mac shows. PCs that are paired stay paired.")
+        }
     }
 
-    private var sizeSelection: Binding<Int> {
-        Binding(
-            get: {
-                Self.resolutionPresets.firstIndex { $0.1 == engine.defaultScreenWidth && $0.2 == engine.defaultScreenHeight } ?? 0
-            },
-            set: { index in
-                engine.defaultScreenWidth = Self.resolutionPresets[index].1
-                engine.defaultScreenHeight = Self.resolutionPresets[index].2
-            })
+    private func note(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// "Password for new PCs": typed in sight, as a Wi-Fi network's is — it is
+/// told to others anyway, and a slip would lock them out
+struct PasswordSheet: View {
+    var isChange = false
+    let save: (String) -> Bool
+    @State private var text = ""
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let problem = PasswordPairing.problem(with: text)
+        VStack(alignment: .leading, spacing: 12) {
+            Text(isChange ? "New password" : "Password for new PCs")
+                .font(.headline)
+            TextField("Password", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .onSubmit { if problem == nil { finish() } }
+            Text(text.isEmpty ? "At least \(PasswordPairing.minLength) characters. Whoever knows it can use this Mac from their "
+                 + "PC, so choose one nobody would guess. This Mac cannot show it again."
+                 : problem ?? "Type this password on the PC when it asks.")
+                .font(.callout)
+                .foregroundStyle(text.isEmpty || problem == nil ? Color.secondary : Color.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { finish() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(problem != nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+    }
+
+    private func finish() {
+        if save(text) { dismiss() }
     }
 }

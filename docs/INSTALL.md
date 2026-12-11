@@ -4,7 +4,8 @@ External Display makes a Windows PC a second screen for a Mac, over Wi-Fi. You n
 
 - a Mac with macOS 13 (Ventura) or newer;
 - a Windows 10 or 11 PC (64-bit);
-- both on the same network (not a guest Wi-Fi).
+- both on the same network (not a guest Wi-Fi) — or, for any other network, Tailscale on both
+  ([below](#from-another-network)).
 
 Download both apps from the project's GitHub **Releases** page:
 **ExternalDisplay-….dmg** for the Mac, **ExternalDisplay-…-Setup.exe** for the PC (or the
@@ -49,22 +50,42 @@ Download both apps from the project's GitHub **Releases** page:
    it can see is wrong: no network, a *Public* network, or the firewall. Once connected, it
    remembers the address for next time.
 
-## Pair them (once)
+## Connect them (once)
 
+**With a password (easiest):** on the Mac, Settings (⌘,) → *This Mac on your PCs* → Password →
+**Set…**. On the PC, choose the Mac and type that password, as for a Wi-Fi network. Nothing to
+click on the Mac. A wrong password is said to be wrong; after five wrong ones the Mac takes none
+for a minute (then longer).
+
+**With a code (no password set):**
 1. The Mac shows a 6-digit code, with the PC's name and address.
 2. Type the code on the PC.
 3. Click **Pair** on the Mac. If the name or address is not your PC's, click **Not my PC**.
 
-From then on they connect without a code. The first PC pairs this way as soon as the Mac app
-starts listening; every later PC needs one click first ([below](#pairing-a-second-pc)).
+Either way, from then on they connect without a password or code. Without a password, the first
+PC pairs this way as soon as the Mac app starts listening; every later PC needs one click first
+([below](#pairing-a-second-pc)).
+
+## From another network
+
+PCs on the Mac's Wi-Fi find it by themselves. For a PC anywhere else (another Wi-Fi, mobile data):
+
+1. Install **Tailscale** (tailscale.com/download, free for personal use) on the Mac and on the PC,
+   and sign in to both with the same account.
+2. Open External Display on both. The PC lists the Mac, marked "another network (Tailscale)":
+   choose it and type the password (or pair with a code).
+
+The Mac's Settings say when Tailscale is ready on it. You can also press **A** on the PC and type
+the Mac's Tailscale name, e.g. `alifs-macbook-air`.
 
 ## Choosing between Macs
 
 The PC lists every Mac that runs the app on this network, and every Mac it is paired with:
 
 - **The order:** Macs that answer on this network come first, then paired Macs it remembers from
-  elsewhere ("last known address"). The Mac used last is at the top, marked "last used"; each
-  row says "paired" or "new".
+  elsewhere ("not seen here now"). The Mac used last is at the top, marked "used last"; each row
+  says under its name whether it is paired, asks for its password (a lock), needs a code, or is on
+  another network (Tailscale).
 - **Choose** with ↑ ↓ and **Enter**, a click, or the row's number. **F6** brings the list back
   from anywhere, also during a session.
 - **By itself:** with one Mac it connects after a second. With several, it counts down 3 seconds
@@ -72,7 +93,7 @@ The PC lists every Mac that runs the app on this network, and every Mac it is pa
   Several Macs, none used before: it waits for you. It never connects by itself to a Mac it has
   not paired with while a paired one is listed.
 - **Two Macs with the same name** get a short tag from their ID ("Studio · 3f2a"). Better: give
-  them different names (on the Mac: Settings, ⌘,, *Name shown on PCs*).
+  them different names (on the Mac: Settings, ⌘,, *This Mac on your PCs* → Name).
 - **Moving around** (home and office, a different Mac in each): at each place the Mac that
   answers there is chosen. The other place's Mac stays in the list with its last address.
 - **Not found** (guest Wi-Fi, offices): press **A** and type the address the Mac app shows while
@@ -237,8 +258,17 @@ Events**. On the PC: `security.log` next to the .exe.
   while another PC has them, **F10** shows a second screen on the PC's second monitor (and closes
   it), **F11** switches between full screen and a window, **F2** shows the statistics, **Esc** asks
   whether to quit (Enter: yes; Esc again: no).
-- On the Mac, Settings (⌘,) has the picture's quality, the clipboard, whether the Mac stays awake,
-  and the name PCs show for this Mac (until then, the computer's name).
+- On the Mac, Settings (⌘,) has this Mac's name and password as PCs use them, other networks, the
+  picture's quality, the clipboard, and whether the Mac stays awake.
+- **Extend or Mirror** (top of the Mac's window): each PC is one more screen, or every PC shows the
+  same as the Mac's screen. It changes at once; the PCs stay connected.
+- **Resolution:** click the size beside a PC's screen in the Mac's window. *Same as the PC* keeps
+  text as large as on the PC; a larger size gives more room. System Settings → Displays lists the
+  same sizes. Windows stay where they are.
+- **Renaming:** this Mac's name: Settings → Name. A PC's name on the Mac: the ⋯ beside its screen →
+  **Rename…** (or PCs → Paired PCs…). The name a PC calls itself: **F7** on that PC.
+- **The Dock** comes to a PC's screen (also over a full-screen app) when you move the pointer to
+  its bottom and leave it there a moment, as on the Mac.
 - If a Mac no longer accepts this PC, the PC asks "Pair again?": **Enter** for yes, **F6** to
   choose another Mac. It never forgets a Mac by itself.
 - **Quality** (the Mac's Settings) chooses Battery Saver, Balanced or High. High streams 120 frames a

@@ -43,6 +43,8 @@ enum class MessageType : uint8_t {
     // Control (TCP)
     Hello         = 0x01,
     Welcome       = 0x02,
+    Who           = 0x03,   // Win → Mac: which Mac is this? (where discovery does not reach)
+    IAm           = 0x04,   // Mac → Win: its ID, name and version (the records of KEY_EXCHANGE)
     StartStream   = 0x10,
     StopStream    = 0x11,
     Ping          = 0x20,
@@ -58,6 +60,7 @@ enum class MessageType : uint8_t {
     PairAccept    = 0x82,   // Mac → Win: Mac's HMAC; encryption starts after it
     PairReject    = 0x83,   // Mac → Win: handshake refused (reason)
     KeyReveal     = 0x84,   // Win → Mac: our ephemeral key (committed in HELLO)
+    PasswordShare = 0x85,   // Both: a share of the password exchange (Security/PasswordPairing.h)
     ReceiverCaps  = 0x90,   // Win → Mac: what this receiver can do (ReceiverCapsPayload)
     CursorShape   = 0x91,   // Mac → Win: pointer image, when it changes
     CursorPosition = 0x92,  // Mac → Win: pointer moved on the Mac
@@ -237,6 +240,8 @@ static_assert(sizeof(InputEventPayload) == 24, "InputEventPayload must be 24 byt
 enum HandshakeMode : uint8_t {
     HANDSHAKE_NEW_PAIRING = 0,   // verification code + approval on the Mac
     HANDSHAKE_PAIRED      = 1,   // stored pairing key mixed into the keys
+    HANDSHAKE_PASSWORD    = 2,   // the Mac has a password: a new PC proves it knows it
+                                 // (PASSWORD_SHARE), and is paired. Only to FEATURE_PASSWORD
 };
 
 /// KEY_EXCHANGE payload (Mac → Windows, 73 bytes)
@@ -277,6 +282,8 @@ enum PairRejectReason : uint8_t {
                                    // "Pair a new PC…" on the Mac first (a 0.1.0 PC retries quietly)
     REJECT_NOT_THIS_MAC     = 7,   // HELLO looked for another Mac (D8): an old address of the
                                    // one this PC wants; that Mac showed nothing
+    REJECT_WRONG_PASSWORD   = 8,   // not the Mac's password
+    REJECT_PASSWORD_PAUSED  = 9,   // too many wrong passwords: the Mac takes none for a while
 };
 
 /// PAIR_REJECT payload (Mac → Windows, 4 bytes)
@@ -564,6 +571,8 @@ constexpr uint32_t MAX_HANDSHAKE_PAYLOAD = 4096;
 inline bool AllowedBeforeProof(uint8_t type) {
     switch (static_cast<MessageType>(type)) {
         case MessageType::KeyExchange:
+        case MessageType::IAm:
+        case MessageType::PasswordShare:
         case MessageType::PairAccept:
         case MessageType::PairReject:
         case MessageType::Ping:
@@ -580,7 +589,9 @@ inline bool AllowedBeforeProof(uint8_t type) {
 inline bool PlaintextAllowed(MessageType type) {
     switch (type) {
         case MessageType::Hello:
+        case MessageType::Who:
         case MessageType::KeyReveal:
+        case MessageType::PasswordShare:
         case MessageType::PairConfirm:
         case MessageType::Ping:
         case MessageType::Pong:

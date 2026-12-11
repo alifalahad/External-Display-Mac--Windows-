@@ -4,12 +4,12 @@
 // Like any Mac app: a toolbar (Start/Stop, Paired PCs, Settings), the everyday
 // switches in the Settings window (⌘,; SettingsView), and one status line at
 // the bottom with Details on demand. Above them, only when there is something
-// to say: pairing, questions, who moved what. In the middle the screens the
-// PCs show (SCREENS.md S2: a screen for each PC, or one PC at a time) and a
+// to say: pairing (with a little motion, Attention.swift), questions, who
+// moved what. In the middle Extend or Mirror, the screens the PCs show and a
 // preview. SCREENS.md S5: the list of screens is the hub — each screen's
-// numbers, who has the mouse and keyboard, who watches, and per screen Move
-// the front window here, Mirror this Mac's screen, Give the mouse and
-// keyboard, Show in Displays settings, Stop this screen.
+// resolution and numbers, who has the mouse and keyboard, who watches, and per
+// screen Move the front window here, Mirror this Mac's screen, Give the mouse
+// and keyboard, Rename, Show in Displays settings, Stop this screen.
 // =============================================================================
 
 import SwiftUI
@@ -20,6 +20,8 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var showDetails = false
     @State private var stopping: ScreenInfo?   // S5: "Stop this screen?" asked
+    @State private var renaming: ScreenInfo?   // "Rename…" in a screen's menu
+    @State private var nameDraft = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -103,6 +105,15 @@ struct ContentView: View {
         }
     }
 
+    /// A button that opens Settings
+    @ViewBuilder private func openSettings(_ title: String) -> some View {
+        if #available(macOS 14.0, *) {
+            SettingsLink { Text(title) }
+        } else {
+            Button(title) { NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) }
+        }
+    }
+
     /// ⌘, opens the same window
     @ViewBuilder private var settingsButton: some View {
         if #available(macOS 14.0, *) {
@@ -145,10 +156,12 @@ struct ContentView: View {
                                        onNotMine: { engine.pairingManager.reject() })
                         .padding(.vertical, 6)
                 }
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             // Pairing open, closed after failures, or an unknown PC (DEVICES.md D5)
             if hasPairingStatus {
                 eventRow { pairingStatusRow }
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
             // May this PC connect / take the display; who connected (DEVICES.md D6)
             if let question = engine.sender.question {
@@ -178,6 +191,15 @@ struct ContentView: View {
                 eventRow { controlNotice(notice) }
             }
         }
+        .animation(.spring(response: 0.45, dampingFraction: 0.72), value: pairingOnScreen)
+        .clipped()   // a line that slides in stays below the toolbar
+    }
+
+    /// What of pairing shows now: a change slides in
+    private var pairingOnScreen: String {
+        if let request = engine.pairingManager.request { return "code " + request.deviceId }
+        if engine.sender.pairingStatus.open { return "open" }
+        return engine.sender.unknownAttempt.map { "unknown " + $0.name + $0.address } ?? "none"
     }
 
     /// One message, with a line under it
@@ -194,17 +216,21 @@ struct ContentView: View {
 
     private var screensSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Picker("Screens", selection: $engine.screenForEachPC) {
-                    Text("A screen for each PC").tag(true)
-                    Text("One PC at a time").tag(false)
+            HStack(spacing: 12) {
+                Picker("PCs show", selection: $engine.mirrorsMac.later()) {
+                    Text("Extend").tag(false)
+                    Text("Mirror").tag(true)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
-                .help("A screen for each PC: every PC that connects gets a screen of its own, up to "
-                      + "\(ScreenPlan.maxScreens). One PC at a time: the others wait (Enter on a PC moves the "
-                      + "display there). Changing it reconnects the PCs.")
+                .help("Extend: each PC is one more screen for this Mac. Mirror: every PC shows the same as this Mac's "
+                      + "screen. It changes at once, the PCs stay connected.")
+                Text(engine.mirrorsMac ? "PCs show the same as this Mac's screen" : "Each PC is one more screen for this Mac")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
                 Spacer(minLength: 12)
                 if !engine.screens.isEmpty { hubSummary }   // S5
             }
@@ -214,7 +240,12 @@ struct ContentView: View {
                                   moveHere: { engine.moveFrontWindow(to: screen) },
                                   giveControl: { engine.giveControl(to: screen) },
                                   showSettings: { engine.showDisplaySettings() },
-                                  mirror: { engine.setMirror($0, for: screen) },
+                                  mirror: engine.mirrorsMac ? nil : { engine.setMirror($0, for: screen) },
+                                  setResolution: { engine.setResolution($0, for: screen) },
+                                  rename: {
+                                      nameDraft = engine.pairingManager.shownName(for: ScreenKey.device(of: screen.id)) ?? ""
+                                      renaming = screen
+                                  },
                                   stop: { stopping = screen })
                 }
                 if let move = engine.lastWindowMove { windowMoveLine(move) }
@@ -234,33 +265,42 @@ struct ContentView: View {
                  ? "The PCs that watch it show their own screens again."
                  : "Its windows come to this Mac's screen, and the PC is disconnected until its user connects again (Enter).")
         }
+        .alert("Name of this PC", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $nameDraft)
+            Button("Save") {
+                if let screen = renaming { engine.renamePC(ScreenKey.device(of: screen.id), to: nameDraft) }
+                renaming = nil
+            }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        } message: {
+            Text("How this Mac shows it. Empty: the PC's own name.")
+        }
     }
 
-    /// S5: "2 of 4 screens · encoder up to 47 % · this Mac stays awake for its PCs"
+    /// S5: "2 of 4" screens; the encoder's load and staying awake are in its help
     private var hubSummary: some View {
         let pcScreens = engine.screens.filter { $0.id != WatchPolicy.macScreenKey }.count
         let load = ScreenPlan.load(screens: engine.screens.map { ($0.width, $0.height, $0.fps) })
-        var parts = ["\(pcScreens) of \(engine.screenForEachPC ? ScreenPlan.maxScreens : 1) screen"
-                     + (engine.screenForEachPC && ScreenPlan.maxScreens != 1 ? "s" : ""),
-                     "encoder up to \(Int((load * 100).rounded())) %"]
+        var about = "The encoder carries every screen at its frame rate: up to \(Int((load * 100).rounded())) % now (100 % "
+            + "without slowing down, measured on an M2)."
         if engine.keepingAwake.display {
-            parts.append("this Mac and its screen stay awake for its PCs")
+            about += " This Mac and its screen stay awake for its PCs."
         } else if engine.keepingAwake.system {
-            parts.append("this Mac stays awake for its PCs")
+            about += " This Mac stays awake for its PCs."
         } else if !engine.keepAwakeForPCs {
-            parts.append("this Mac may sleep when idle (Keep awake is off)")
+            about += " This Mac may sleep when idle (Settings)."
         }
         return HStack(spacing: 6) {
-            Text(verbatim: parts.joined(separator: " · "))
-                .font(.caption)
-                .foregroundStyle(load > 1 ? Color.orange : .secondary)
-                .help("The encoder carries every screen at its frame rate: up to 100 % without slowing down (measured on "
-                      + "an M2). Keep the Mac awake: while a PC is connected the Mac does not sleep when idle.")
             if engine.onBattery && engine.keepingAwake.system {
-                Label("On battery: staying awake drains it", systemImage: "battery.25")
-                    .font(.caption)
+                Image(systemName: "battery.25")
                     .foregroundStyle(.orange)
+                    .help("On battery: staying awake for the PCs drains it")
             }
+            Text(verbatim: "\(pcScreens) of \(engine.screenForEachPC ? ScreenPlan.maxScreens : 1)"
+                 + (load > 1 ? " · more than the encoder carries" : ""))
+                .font(.callout)
+                .foregroundStyle(load > 1 ? Color.orange : .secondary)
+                .help(about)
         }
     }
 
@@ -317,12 +357,20 @@ struct ContentView: View {
                 Text("Looking for displays…").foregroundStyle(.secondary)
             } else if engine.isCapturing && engine.screens.isEmpty {
                 message("display.2", "Waiting for PCs",
-                        "On a PC, open External Display and choose ‘\(engine.identity.name)’.")
-                Text(verbatim: "Not listed there? Press A on the PC and type "
+                        "On a PC, open External Display and choose ‘\(engine.identity.name)’."
+                        + (engine.password.setAt != nil ? " A new PC asks for your password." : ""))
+                if engine.password.setAt == nil {
+                    openSettings("Set a Password…")
+                    Text("New PCs then connect with it, like to a Wi-Fi network.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Text(verbatim: "Not in the PC's list? Press A there and type "
                      + LocalAddresses.whatToType(port: engine.sender.listeningPort))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
                     .textSelection(.enabled)
+                    .padding(.top, 8)
             } else if engine.isCapturing && engine.previewPaused {
                 message("display", "Showing on your PCs",
                         "Turn on “Preview while streaming” in Settings (⌘,) to see the picture here too.")
@@ -331,8 +379,9 @@ struct ContentView: View {
                 Text("Waiting for the first picture…").foregroundStyle(.secondary)
             } else {
                 message("display.2", "Press Start to share this Mac",
-                        "Every PC that connects gets "
-                        + (engine.screenForEachPC ? "a screen of its own." : "the screen, one PC at a time."))
+                        engine.mirrorsMac ? "Every PC that connects shows the same as this Mac's screen."
+                            : engine.screenForEachPC ? "Every PC that connects becomes one more screen for this Mac."
+                            : "The PC that connects becomes one more screen for this Mac, one PC at a time.")
             }
         }
         .multilineTextAlignment(.center)
@@ -456,25 +505,28 @@ struct ContentView: View {
         if status.open {
             if engine.pairingManager.request == nil {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
-                    statusLine(icon: "antenna.radiowaves.left.and.right", tint: .blue,
-                               text: pairingOpenText(status, now: context.date)) {
-                        Button("Close pairing") { engine.sender.closePairing() }
+                    AttentionBanner(icon: "antenna.radiowaves.left.and.right", title: pairingOpenTitle(status, now: context.date),
+                                    text: "On the PC, open External Display and choose ‘\(engine.identity.name)’. "
+                                          + "It then shows a code here.") {
+                        Button("Cancel") { engine.sender.closePairing() }
                     }
                 }
             }
         } else if let attempt = engine.sender.unknownAttempt {
-            statusLine(icon: "questionmark.circle", tint: .secondary,
-                       text: "An unknown PC (‘\(attempt.name)’ at \(attempt.address)) tried to connect at "
-                             + attempt.at.formatted(date: .omitted, time: .shortened)
-                             + (attempt.count > 1 ? ", \(attempt.count) times" : "") + ". Pairing is closed.") {
-                Button("Pair a new PC…") { engine.sender.openPairing() }
+            AttentionBanner(icon: "laptopcomputer", title: "‘\(attempt.name)’ wants to connect",
+                            text: "Is it your PC? Click Pair, then choose this Mac on the PC again. (\(attempt.address), "
+                                  + attempt.at.formatted(date: .omitted, time: .shortened)
+                                  + (attempt.count > 1 ? ", \(attempt.count) times)" : ")")) {
+                Button("Pair…") { engine.sender.openPairing() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                 Button {
                     engine.sender.dismissUnknownAttempt()
                 } label: {
                     Image(systemName: "xmark")
                 }
                 .buttonStyle(.borderless)
-                .help("Hide this line")
+                .help("Not my PC: hide this")
             }
         } else if status.closed == .failures, let closedAt = status.closedAt, Date().timeIntervalSince(closedAt) < 600 {
             statusLine(icon: "exclamationmark.triangle", tint: .orange,
@@ -537,11 +589,10 @@ struct ContentView: View {
         )
     }
 
-    private func pairingOpenText(_ status: PairingStatus, now: Date) -> String {
-        let todo = "On the PC, start the receiver and choose ‘\(engine.identity.name)’."
-        guard let until = status.until else { return "Pairing is open until a PC is paired. " + todo }
+    private func pairingOpenTitle(_ status: PairingStatus, now: Date) -> String {
+        guard let until = status.until else { return "Ready to pair your first PC" }
         let left = max(0, Int(until.timeIntervalSince(now).rounded()))
-        return String(format: "Pairing is open for %d:%02d. ", left / 60, left % 60) + todo
+        return String(format: "Ready to pair a PC · %d:%02d", left / 60, left % 60)
     }
 
     /// One quiet line with buttons. The text may hold names from the network:

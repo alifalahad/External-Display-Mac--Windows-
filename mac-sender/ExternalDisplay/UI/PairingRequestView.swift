@@ -18,9 +18,8 @@ struct PairingRequestView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 16) {
-            Image(systemName: request.windowsConfirmed ? "checkmark.shield.fill" : "key.fill")
-                .font(.largeTitle)
-                .foregroundStyle(request.windowsConfirmed ? .green : .yellow)
+            PulsingIcon(systemName: request.windowsConfirmed ? "checkmark.shield.fill" : "key.fill",
+                        tint: request.windowsConfirmed ? .green : .accentColor, size: 44)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: "Pair “\(request.deviceName)”?")
@@ -62,8 +61,11 @@ struct PairingRequestView: View {
             }
             .frame(minWidth: 96)
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .padding(.trailing, 14)
+        .padding(.leading, 4)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill((request.windowsConfirmed ? Color.green : .accentColor).opacity(0.10)))
     }
 
     /// "123456" → "123 456" (easier to read and type)

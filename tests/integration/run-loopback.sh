@@ -168,6 +168,16 @@
 #                             away after its proof; A's next connection hears
 #                             no second monitor, and with several screens again
 #                             it does
+# Pairing with the Mac's password:
+#   p1-password               pairing closed: without a password on the Mac a new
+#                             PC hears so; with one it is asked for it (no request
+#                             on the Mac); a wrong one; the right one pairs it and
+#                             it streams, and comes back without it; a PC before
+#                             passwords still hears "closed"; "Pair a new PC…"
+#                             still shows a code; five wrong ones close the gate;
+#                             WHO is answered with the Mac's name and ID and
+#                             nothing shows; the password is in no log; PC A's
+#                             picture never waits 100 ms for any of it
 # Reliability (SCREENS.md S7):
 #   s7-soak                   three PCs that may all watch, round and round for
 #                             EXDP_SOAK_MINUTES (default 3; SCREENS.md asks for
@@ -181,6 +191,15 @@
 #                             own Wine process: listed, not counted); memory
 #                             (the Mac's and the receivers') does not grow.
 #                             Not in the 32-bit default list (as d9-attacks)
+#   f1-follow                 real mode only (1.1): PC A's screen (1536×864): another
+#                             resolution chosen in the Mac's window, then in System
+#                             Settings, then its own again; System Settings mirrors
+#                             it to this Mac's screen and back; Mirror and Extend in
+#                             the Mac's window. Each time the PC gets the new size
+#                             and frames, on the same display; then A's pointer goes
+#                             to the bottom of its screen and stays: where the Dock
+#                             goes is noted, not counted (in this setup it stays;
+#                             tools/screens-bench.sh dockhold is the Dock's check)
 #   s5-display-sleep          real mode only (below): two PCs' screens; this
 #                             Mac's displays sleep 8 s (pmset displaysleepnow)
 #                             and wake: both pictures back within 3 s, on the
@@ -259,7 +278,8 @@ for f in Network/Protocol.swift Network/FrameParity.swift Security/PairingManage
          Encoder/QualityPreset.swift Encoder/FrameRate.swift Performance/HostClock.swift Performance/RollingWindow.swift \
          Performance/ProcessMetrics.swift App/Log.swift App/AppInstance.swift Network/ConnectionPolicy.swift \
          Security/PairingWindow.swift Network/ListeningPort.swift App/SecurityLog.swift Display/ScreenPlan.swift \
-         Network/ControlPolicy.swift Network/WatchPolicy.swift Encoder/ViewerRates.swift App/KeepAwake.swift; do
+         Network/ControlPolicy.swift Network/WatchPolicy.swift Encoder/ViewerRates.swift App/KeepAwake.swift \
+         Security/P256Map.swift Security/PasswordPairing.swift; do
     if [ -f "$MAC/$f" ]; then cp "$MAC/$f" "$WORK/mac/"; fi   # an old version has fewer files
 done
 sed -i '' -e 's/tcpPort: UInt16 = 9876/tcpPort: UInt16 = 19876/' -e 's/udpPort: UInt16 = 9877/udpPort: UInt16 = 19877/' "$WORK/mac/Protocol.swift"
@@ -338,7 +358,7 @@ build_client() {   # <source folder> <client source> <exe>
     local sources=()
     for f in Network/StreamReceiver.cpp Network/HandshakeExtension.cpp Network/FrameAssembler.cpp Network/DelayMonitor.cpp \
              Security/PairingManager.cpp Security/PairingRecord.cpp Security/PairingStore.cpp Security/PairingPolicy.cpp \
-             Security/Crypto.cpp Security/SecureChannel.cpp \
+             Security/Crypto.cpp Security/SecureChannel.cpp Security/P256Map.cpp Security/PasswordPairing.cpp Network/WhoProbe.cpp \
              Input/Pointer.cpp Decoder/KeyframeGate.cpp Decoder/H264Sps.cpp Performance/ClockSync.cpp \
              Performance/PipelineMetrics.cpp App/Log.cpp Network/UdpPort.cpp App/SecurityLog.cpp; do
         if [ -f "$1/$f" ]; then sources+=("$1/$f"); fi   # an old version has fewer files
@@ -389,6 +409,7 @@ S4_RUNS="s4-watch"
 S5_RUNS="s5-hub"
 S6_RUNS="s6-two-monitors"
 S7_RUNS="s7-soak"
+P1_RUNS="p1-password"
 # Not by default for the 32-bit receiver: under Wine (WoW64 on Rosetta) Wine
 # itself crashes in about half of these runs, inside its 32-bit layer (a page
 # fault at an address in no module, never in this code), during the relay steps.
@@ -402,11 +423,11 @@ D5_RUNS="d5-pairing"
 [ -n "${EXDP_OLD_PC_REF:-}" ] && D5_RUNS="$D5_RUNS d5-old-closed"
 FRESH_PC=("$WORK/pairings.dat" "$WORK/pairing.dat" "$WORK/device_id.dat")   # D3 file, 0.1.0/D2 file, device ID
 if [ "$REAL" = 1 ]; then
-    EXDP_MODES="${EXDP_MODES:-s2-screens s3-control s4-watch s5-hub s5-display-sleep s6-two-monitors}"
+    EXDP_MODES="${EXDP_MODES:-s2-screens s3-control s4-watch s5-hub s5-display-sleep s6-two-monitors f1-follow}"
     "$WORK/screen-content" > "$WORK/screen-content.log" 2>&1 &
     CONTENT=$!
 fi
-for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS $S3_RUNS $S4_RUNS $S5_RUNS $S6_RUNS $S7_RUNS}; do
+for name in ${EXDP_MODES:-pair paired lossy lossy-nofec fps120 narrow narrow-tiers pauses impostor wrongcode rejected tampered-id stripped stripped-hello $D3_RUNS $D4_RUNS $D5_RUNS $D6_RUNS $D7_RUNS $D8_RUNS $D9_RUNS $S2_RUNS $S3_RUNS $S4_RUNS $S5_RUNS $S6_RUNS $P1_RUNS $S7_RUNS}; do
     run=$((run + 1))
     echo; echo "=== Run: $name ==="
     rm -f "$WORK/code.txt"
@@ -571,7 +592,18 @@ PY
                    EXDP_PC_D_DIR="$(win "$WORK/pc9-f")" EXDP_PC_E_DIR="$(win "$WORK/pc9-e")" \
                    EXDP_PC_SECURITY_LOG_WIN="$(win "$WORK/pc9-security.log")" \
                    EXDP_SECRETS_FILE_WIN="$(win "$WORK/secrets.txt")" ;;
-        s2-screens|s2-full|s3-control|s4-watch|s5-hub|s5-awake|s5-display-sleep|s6-two-monitors|s7-soak)
+        p1-password)
+            rm -rf "$WORK/pairings-p1" "$WORK"/pcp-?
+            for pc in a b c d; do mkdir -p "$WORK/pcp-$pc"; done
+            rm -f "$WORK/open-pairing" "$WORK/mac-command" "$WORK/mac-command.done" "$WORK/mac-report"
+            macdir="$WORK/pairings-p1"; duration=90
+            export EXDP_PAIRING=closed EXDP_MAX_SCREENS=4 EXDP_FAILURE_PAUSE=2 EXDP_PAIRING_SECONDS=8 \
+                   EXDP_OPEN_PAIRING_FILE="$WORK/open-pairing" EXDP_OPEN_PAIRING_FILE_WIN="$(win "$WORK/open-pairing")" \
+                   EXDP_MAC_COMMAND_FILE="$WORK/mac-command" EXDP_MAC_COMMAND_FILE_WIN="$(win "$WORK/mac-command")" \
+                   EXDP_MAC_REPORT_FILE="$WORK/mac-report" EXDP_MAC_REPORT_FILE_WIN="$(win "$WORK/mac-report")" \
+                   EXDP_PC_DIR="$(win "$WORK/pcp-a")" EXDP_PC_B_DIR="$(win "$WORK/pcp-b")" \
+                   EXDP_PC_C_DIR="$(win "$WORK/pcp-c")" EXDP_PC_D_DIR="$(win "$WORK/pcp-d")" ;;
+        s2-screens|s2-full|s3-control|s4-watch|s5-hub|s5-awake|s5-display-sleep|s6-two-monitors|s7-soak|f1-follow)
             rm -rf "$WORK/pairings-$name" "$WORK"/pc-s2-?
             for pc in a b c d; do mkdir -p "$WORK/pc-s2-$pc"; done
             rm -f "$WORK/open-pairing" "$WORK/mac-command" "$WORK/mac-command.done" "$WORK/mac-report"
@@ -582,6 +614,7 @@ PY
             [ "$name" = s6-two-monitors ] && duration=100
             [ "$name" = s5-awake ] && duration=$(( ${EXDP_AWAKE_MINUTES:-2} * 60 + 60 ))
             [ "$name" = s5-display-sleep ] && duration=60
+            [ "$name" = f1-follow ] && duration=80
             [ "$name" = s7-soak ] && duration=$(( ${EXDP_SOAK_MINUTES:-3} * 60 + 150 ))
             unset EXDP_PAIRING   # a fresh Mac: open until the first PC pairs; then "Pair a new PC…"
             export EXDP_MAX_SCREENS=$([ "$name" = s2-full ] && echo 2 || echo 4) EXDP_KEEP_SECONDS=20 \
@@ -737,6 +770,16 @@ PY
             echo "  FAIL: the client wrote no secrets to look for"
             result=1
         fi
+    fi
+    if [ "$name" = p1-password ]; then
+        if grep -qF -- "sesame street" "$maclog" "$seclog" "$WORK/client-$run-$name.log" "$WORK/client-$run-$name.err" \
+                "$WORK/pairings-p1"/*.json 2>/dev/null; then
+            echo "  FAIL: the password is in a log or a file"
+            result=1
+        fi
+        for line in "Paired with the password: ‘PC A’" "gave a wrong password" "none is taken for"; do
+            grep -qF -- "$line" "$seclog" || { echo "  FAIL: not in the Mac's security record: $line"; result=1; }
+        done
     fi
     cp "$seclog" "$WORK/security-$run-$name.log" 2>/dev/null || true
     : > "$seclog" 2>/dev/null || true

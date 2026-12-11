@@ -66,6 +66,13 @@
 // as the app does (KeepAwake, with the app's rule); commands:
 //   stopscreen <name>             "Stop this screen" in the Mac's list
 //   givecontrolto <name>          "Give the mouse and keyboard to …"
+//   password [<text>]             this Mac's password for new PCs (none: removed)
+//   (real mode) resolution <name>|<w>x<h>|same   the size beside its screen in the Mac's window
+//   (real mode) systemsize <name>|<w>x<h>        the same in System Settings → Displays
+//   (real mode) systemmirror <name>|on|off       System Settings mirrors its screen to this Mac's
+//   (real mode) mirror on|off                    Extend or Mirror at the top of the Mac's window
+//   and the report adds (real mode) dock (the screen showing the Dock: a PC's name, "mac" or "none")
+//   and captured (each screen's display and the one captured: "PC A:5>5")
 //   displaysleep <seconds>        this Mac's displays sleep (pmset displaysleepnow)
 //                                 and wake after that long, as a key press would
 // SCREENS.md S7, the long run: the report adds memoryMB (this process's
@@ -158,6 +165,12 @@ sender.pairingManager = pairing
 let identity = MacIdentity(directory: pairingDir,
                            computerName: ProcessInfo.processInfo.environment["EXDP_MAC_NAME"] ?? "Loopback Mac")
 sender.setIdentity(id: identity.id, name: identity.name)
+#if REAL_CAPTURE
+let password = engine?.password ?? AccessPassword(directory: pairingDir, macId: identity.id)
+#else
+let password = AccessPassword(directory: pairingDir, macId: identity.id)
+#endif
+sender.accessPassword = password
 print("[Harness] this Mac: '\(identity.name)', ID \(identity.idHex.prefix(8))…")
 pairing.onDecision = { id, approved in sender.resolvePairing(deviceId: id, approved: approved) }
 
@@ -289,6 +302,36 @@ func runCommand(_ line: String) {
         let count = Int(fields.first ?? "") ?? Int(parts.count > 1 ? parts[1] : "") ?? 1
         maxScreens = count
         sender.setScreens(max: count, fallbackSize: (width, height), macScreenSize: (width, height))
+    #if REAL_CAPTURE
+    case "resolution", "systemsize", "systemmirror":
+        guard let engine, fields.count == 2, let id = deviceId(named: fields[0]),
+              let screen = engine.screens.first(where: { $0.id == id }) else { return print("[Harness]   no such screen") }
+        let wh = fields[1].split(separator: "x").compactMap { Int($0) }
+        let size = wh.count == 2 ? ScreenSize(width: wh[0], height: wh[1]) : nil
+        switch verb {
+        case "resolution":
+            engine.setResolution(size, for: screen)
+        case "systemsize":
+            guard let size, let display = engine.displayForTests(id)?.own,
+                  let mode = (CGDisplayCopyAllDisplayModes(display, nil) as? [CGDisplayMode])?
+                      .first(where: { $0.width == size.width && $0.height == size.height }) else { return print("[Harness]   no such mode") }
+            var config: CGDisplayConfigRef?
+            CGBeginDisplayConfiguration(&config)
+            CGConfigureDisplayWithDisplayMode(config, display, mode, nil)
+            print("[Harness]   System Settings: \(CGCompleteDisplayConfiguration(config, .forSession).rawValue)")
+        default:   // systemmirror; for this app only: undone when it quits
+            guard let display = engine.displayForTests(id)?.own else { return }
+            var config: CGDisplayConfigRef?
+            CGBeginDisplayConfiguration(&config)
+            CGConfigureDisplayMirrorOfDisplay(config, display, fields[1] == "on" ? CGMainDisplayID() : kCGNullDirectDisplay)
+            print("[Harness]   mirroring: \(CGCompleteDisplayConfiguration(config, .forAppOnly).rawValue)")
+        }
+    case "mirror":
+        engine?.mirrorsMac = (fields.first ?? (parts.count > 1 ? parts[1] : "")) == "on"
+    #endif
+    case "password":
+        if parts.count > 1 { password.set(parts[1]) } else { password.remove() }
+        sender.passwordChanged()
     case "sleep":   // D8
         let seconds = Double(fields.first ?? "") ?? Double(parts.count > 1 ? parts[1] : "") ?? 3
         sender.simulateSleep(seconds: seconds)
@@ -311,6 +354,7 @@ func runCommand(_ line: String) {
             + "awakeMisses=\(awakeMisses)\nslept=\(Int(sleptSeconds))\npcNumbers=\(pcNumbersText())\n"
             + "memoryMB=\(Int(ProcessMetrics().sample().memoryMB))\n"   // S7"
             + "placements=\(placementsText())\ndisplays=\(displaysText())\n"   // S6
+            + "dock=\(dockText())\ncaptured=\(capturedText())\npointer=\(pointerText())\n"   // 1.1, real mode
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
@@ -868,6 +912,64 @@ func placementsText() -> String {
     placements.map { "\(nameOf($0.key)):\($0.value)" }.sorted().joined(separator: ";")
 }
 /// Real mode: each screen's display as macOS arranged it ("PC A@0,0,1280x720")
+/// The screen the Dock is on (real mode): by the Dock's own windows (as the window
+/// server has them), else by the screen whose usable area leaves room for it
+func dockText() -> String {
+    #if REAL_CAPTURE
+    guard let engine else { return "" }
+    let windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []).compactMap {
+        info -> CGRect? in
+        guard (info[kCGWindowOwnerName as String] as? String) == "Dock", (info[kCGWindowLayer as String] as? Int) == 20,
+              let dict = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: dict)
+    }
+    for s in engine.screens {
+        guard let own = engine.displayForTests(s.id)?.own else { continue }
+        let bounds = CGDisplayBounds(own)
+        if windows.contains(where: { $0.intersection(bounds).width > bounds.width / 2 }) { return nameOf(s.id) }
+    }
+    for screen in NSScreen.screens {
+        let f = screen.frame, v = screen.visibleFrame
+        guard max(v.minY - f.minY, v.minX - f.minX, f.maxX - v.maxX) > 20,
+              let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { continue }
+        for s in engine.screens where engine.displayForTests(s.id)?.own == id { return nameOf(s.id) }
+        return id == CGMainDisplayID() ? "mac" : "display \(id)"
+    }
+    return "none"
+    #else
+    return ""
+    #endif
+}
+
+/// Where the pointer is, and the Dock's windows (real mode, for a test that fails)
+func pointerText() -> String {
+    #if REAL_CAPTURE
+    let at = CGEvent(source: nil)?.location ?? .zero
+    let docks = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []).compactMap {
+        info -> String? in
+        guard (info[kCGWindowOwnerName as String] as? String) == "Dock",
+              let dict = info[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: dict)
+        else { return nil }
+        return "L\(info[kCGWindowLayer as String] as? Int ?? 0) \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))"
+    }
+    return "\(Int(at.x)),\(Int(at.y)); Dock windows: " + docks.joined(separator: " | ")
+    #else
+    return ""
+    #endif
+}
+
+/// Each screen's display and the one captured (real mode): "PC A:5>1" while 5 is mirrored to 1
+func capturedText() -> String {
+    #if REAL_CAPTURE
+    guard let engine else { return "" }
+    return engine.screens.compactMap { s in
+        engine.displayForTests(s.id).map { "\(nameOf(s.id)):\($0.own)>\($0.captured)" }
+    }.sorted().joined(separator: ";")
+    #else
+    return ""
+    #endif
+}
+
 func displaysText() -> String {
     #if REAL_CAPTURE
     if let engine {

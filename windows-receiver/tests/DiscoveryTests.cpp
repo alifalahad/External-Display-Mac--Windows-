@@ -10,6 +10,7 @@
 
 #include "Discovery/MdnsMessage.h"
 #include "Discovery/ServiceTable.h"
+#include "Discovery/TailscaleStatus.h"
 
 #include <cstdio>
 #include <cstring>
@@ -401,7 +402,36 @@ static void TestDamagedPackets() {
     CHECK(survived);
 }
 
+// ── Macs on other networks (Tailscale) ──────────────────────────────────────
+
+static void TestTailscaleStatus() {
+    std::printf("Tailscale: the Macs online in `tailscale status --json`, the password flag in TXT\n");
+    const std::string json = R"({
+      "Version": "1.80.0", "Self": { "HostName": "DESKTOP-1", "OS": "windows", "TailscaleIPs": ["100.101.1.2"] },
+      "Peer": {
+        "nodekey:aa": { "HostName": "Alif\u2019s MacBook Air", "DNSName": "alifs-macbook-air.tail1.ts.net.",
+                        "OS": "macOS", "Online": true, "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.88.7.6"] },
+        "nodekey:bb": { "HostName": "Office iMac", "OS": "macOS", "Online": false, "TailscaleIPs": ["100.88.7.7"] },
+        "nodekey:cc": { "HostName": "phone", "OS": "iOS", "Online": true, "TailscaleIPs": ["100.88.7.8"] },
+        "nodekey:dd": { "HostName": "odd", "OS": "macOS", "Online": true, "TailscaleIPs": ["192.168.1.4"] }
+      }
+    })";
+    const std::vector<TailscaleMac> macs = ParseTailscaleStatus(json);
+    CHECK(macs.size() == 1);
+    if (!macs.empty()) {
+        CHECK(macs[0].machine == "Alif\xE2\x80\x99s MacBook Air" && macs[0].address == "100.88.7.6");
+    }
+    CHECK(ParseTailscaleStatus("").empty());
+    CHECK(ParseTailscaleStatus("Tailscale is stopped.").empty());
+    CHECK(ParseTailscaleStatus(R"({"Peer": {"x": {"OS": "macOS", "Online": true, "TailscaleIPs": ["100.64.0.1"]}}})").size() == 1);
+    CHECK(ParseTailscaleStatus(R"({"Peer": {"x": {"OS": "macOS", "Online": true, "TailscaleIPs": ["100.64.0.1"]}}})" "x").empty());
+    CHECK(ParseTailscaleStatus(std::string(200, '[')).empty());   // too deep: nothing, no crash
+    CHECK(ParseTxt({ "id=000102030405060708090a0b0c0d0e0f", "pw=1" }).password);
+    CHECK(!ParseTxt({ "pw=0" }).password && !ParseTxt({ "name=Studio" }).password);
+}
+
 int main() {
+    TestTailscaleStatus();
     TestRecordedAnswers();
     TestSilence();
     TestConstructedAnswers();

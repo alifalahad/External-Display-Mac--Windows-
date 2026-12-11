@@ -1369,6 +1369,7 @@ bool ReceiverApp::step() {
     updateFinding();
     handleRenameRequest();
     handlePairingPrompt();
+    handlePasswordPrompt();
     checkVerifiedMac();
     if (receiver_) {
         std::string message = receiver_->takeUserMessage();
@@ -1517,6 +1518,38 @@ void ReceiverApp::handlePairingPrompt() {
     forceRender_ = true;
 }
 
+void ReceiverApp::handlePasswordPrompt() {
+    // The Mac asks a new PC for its password, as a Wi-Fi network does
+    if (!receiver_ || isSecondScreen()) return;   // S6: only the first screen pairs (secondScreenFailed)
+    using Ask = StreamReceiver::PasswordAsk;
+    const Ask ask = receiver_->passwordAsked();
+    if (ask == Ask::None) return;
+    updateStatus(PipelineClock::NowUs());   // the card behind the dialog
+    int64_t nowUs = PipelineClock::NowUs();
+    forceRender_ = true;
+    renderIfNeeded(nowUs);
+
+    const std::string claimed = exdp::SanitizeName(receiver_->macIdentity().name);
+    const std::string mac = claimed.empty() ? macName_ : claimed;
+    std::string text;
+    const bool entered = PromptForPassword(window_.GetHandle(), mac,
+        ask == Ask::Wrong ? "That is not this Mac's password. Try again: capital letters count."
+        : ask == Ask::TooMany ? "Too many wrong passwords. The Mac takes none for a minute or more: wait, then try again."
+                              : std::string(),
+        text, [this] { return receiver_->passwordAsked() != Ask::None; });
+    if (!entered) {
+        if (receiver_->passwordAsked() == Ask::None) return;   // the session ended meanwhile
+        LOG_INFO("Pairing") << "No password given: back to the list";
+        endSession();
+        startChoosing(false);
+        return;
+    }
+    if (text.empty()) return;   // asked again
+    receiver_->submitPassword(text);
+    SecureZeroMemory(&text[0], text.size());
+    forceRender_ = true;
+}
+
 void ReceiverApp::setNote(const std::string& note) {
     if (note_ != note) {
         note_ = note;
@@ -1539,6 +1572,7 @@ AppPhase ReceiverApp::currentPhase() const {
     if (receiver_->removedByMac()) return AppPhase::RemovedByMac;      // D6: waits for Enter
     if (receiver_->accessRefused()) return AppPhase::AccessRefused;
     if (receiver_->pairingClosed()) return AppPhase::PairingClosed;   // D5: waits for Enter
+    if (receiver_->passwordAsked() != StreamReceiver::PasswordAsk::None) return AppPhase::Password;
     switch (receiver_->getState()) {
         case StreamReceiver::State::Connecting:
         case StreamReceiver::State::Reconnecting:
@@ -1675,7 +1709,16 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
     StatusStrings s = BuildStatus(in);
     StatusCard card{ WidenUtf8(s.title), WidenUtf8(s.body), WidenUtf8(s.footer), {} };
     for (const StatusRowText& row : s.rows) {
-        card.rows.push_back({ WidenUtf8(row.key), WidenUtf8(row.label), WidenUtf8(row.detail), row.highlighted });
+        StatusRow drawn;
+        drawn.key = WidenUtf8(row.key);
+        drawn.label = WidenUtf8(row.label);
+        drawn.detail = WidenUtf8(row.detail);
+        drawn.below = WidenUtf8(row.below);
+        drawn.icon = row.icon == StatusRowText::Icon::Screen ? wchar_t(0xE7F4)
+                   : row.icon == StatusRowText::Icon::Globe  ? wchar_t(0xE774) : wchar_t(0);
+        drawn.locked = row.locked;
+        drawn.highlighted = row.highlighted;
+        card.rows.push_back(drawn);
     }
     statusFirstRow_ = s.firstRow;
     if (card != status_) {
@@ -2332,7 +2375,8 @@ bool ReceiverApp::secondScreenFailed(std::string& why) const {
     }
     // (Each reason is shown to the user after "The second screen closed: ")
     StreamReceiver::PairAgainRequest question;
-    if (receiver_->pairAgainPending(question) || receiver_->removedByMac() || receiver_->pairingClosed()) {
+    if (receiver_->pairAgainPending(question) || receiver_->removedByMac() || receiver_->pairingClosed() ||
+        receiver_->passwordAsked() != StreamReceiver::PasswordAsk::None) {
         why = "the Mac does not accept this PC's key on it";
         return true;
     }

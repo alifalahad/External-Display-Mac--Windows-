@@ -478,9 +478,27 @@ void D3D11Renderer::CreateD2DResources() {
               "CreateTextFormat (list detail)");
     rowFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, statusRowKeyFormat_,
               "CreateTextFormat (list number)");
+    rowFormat(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, statusRowBelowFormat_,
+              "CreateTextFormat (list line under a name)");
+    // Windows' own icons, when its icon font is there (Windows 11: Fluent, 10: MDL2)
+    for (const wchar_t* family : { L"Segoe Fluent Icons", L"Segoe MDL2 Assets" }) {
+        UINT32 index = 0;
+        BOOL exists = FALSE;
+        if (!fonts || FAILED(fonts->FindFamilyName(family, &index, &exists)) || !exists) continue;
+        for (auto [size, format] : { std::pair<float, ComPtr<IDWriteTextFormat>*>{ 22.0f, &iconFormat_ },
+                                     std::pair<float, ComPtr<IDWriteTextFormat>*>{ 11.0f, &smallIconFormat_ } }) {
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", format->GetAddressOf()))) {
+                (*format)->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                (*format)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+        }
+        break;
+    }
     if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(statusRowFormat_.Get(), &statusRowEllipsis_))) {
         const DWRITE_TRIMMING trimming{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
         statusRowFormat_->SetTrimming(&trimming, statusRowEllipsis_.Get());
+        statusRowBelowFormat_->SetTrimming(&trimming, statusRowEllipsis_.Get());
     }
 }
 
@@ -821,10 +839,14 @@ void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
     const float rowCount = static_cast<float>(status.rows.size());
     const float listGap = status.rows.empty() ? 0.0f : 16.0f;
     const float fixedHeight = padding + titleHeight + 10.0f + bodyHeight + listGap + padding;
-    float rowHeight = 40.0f;
+    // Rows with a line under the name (the list of Macs) are taller
+    const bool twoLines = std::any_of(status.rows.begin(), status.rows.end(),
+                                      [](const StatusRow& r) { return !r.below.empty(); });
+    const float tallest = twoLines ? 58.0f : 40.0f, lowest = twoLines ? 44.0f : 26.0f;
+    float rowHeight = tallest;
     if (!status.rows.empty()) {
         const float room = h - 72.0f - fixedHeight;   // the footer keeps the bottom 56
-        rowHeight = (std::max)(26.0f, (std::min)(40.0f, room / rowCount));
+        rowHeight = (std::max)(lowest, (std::min)(tallest, room / rowCount));
     }
     const float cardHeight = fixedHeight + rowHeight * rowCount;
     const float left = (w - cardWidth) / 2.0f, top = (h - cardHeight) / 2.0f;
@@ -861,10 +883,29 @@ void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
                 highlightBrush.Get());
         }
         ID2D1SolidColorBrush* nameBrush = row.highlighted ? titleBrush.Get() : bodyBrush.Get();
+        // An icon goes where the number would be; the number then goes right
+        const bool icon = row.icon != 0 && iconFormat_;
+        if (icon) {
+            const wchar_t glyph[2] = { row.icon, 0 };
+            const D2D1_RECT_F at = D2D1::RectF(rect.left + inset, rect.top, rect.left + inset + keyWidth, rect.bottom);
+            d2dContext_->DrawText(glyph, 1, iconFormat_.Get(), at, nameBrush);
+            if (row.locked && smallIconFormat_) {
+                const wchar_t lock[2] = { 0xE72E, 0 };
+                const float mid = (rect.top + rect.bottom) / 2.0f;
+                d2dContext_->DrawText(lock, 1, smallIconFormat_.Get(),
+                                      D2D1::RectF(at.right - 8.0f, mid + 2.0f, at.right + 6.0f, mid + 16.0f), nameBrush);
+            }
+        }
+        float keyRight = rect.right - inset;
         if (!row.key.empty()) {
-            d2dContext_->DrawText(row.key.c_str(), (UINT32)row.key.size(), statusRowKeyFormat_.Get(),
-                                  D2D1::RectF(rect.left + inset, rect.top, rect.left + inset + keyWidth, rect.bottom),
-                                  row.highlighted ? titleBrush.Get() : footerBrush.Get());
+            const D2D1_RECT_F at = icon && row.detail.empty()
+                ? D2D1::RectF(rect.right - inset - keyWidth, rect.top, rect.right - inset, rect.bottom)
+                : D2D1::RectF(rect.left + inset, rect.top, rect.left + inset + keyWidth, rect.bottom);
+            if (!icon || row.detail.empty()) {
+                d2dContext_->DrawText(row.key.c_str(), (UINT32)row.key.size(), statusRowKeyFormat_.Get(), at,
+                                      footerBrush.Get());
+                if (icon) keyRight = at.left;
+            }
         }
         // The address first: the name gets the room that is left
         float detailWidth = 0;
@@ -880,9 +921,17 @@ void D3D11Renderer::DrawStatusCard(const StatusCard& status, bool overVideo) {
                                         footerBrush.Get());
         }
         const float nameLeft = rect.left + inset + keyWidth + 8.0f;
-        const float nameRight = (std::max)(nameLeft + 40.0f, rect.right - inset - detailWidth - 16.0f);
-        d2dContext_->DrawText(row.label.c_str(), (UINT32)row.label.size(), statusRowFormat_.Get(),
-                              D2D1::RectF(nameLeft, rect.top, nameRight, rect.bottom), nameBrush);
+        const float nameRight = (std::max)(nameLeft + 40.0f, (std::min)(keyRight, rect.right - inset - detailWidth) - 16.0f);
+        if (row.below.empty()) {
+            d2dContext_->DrawText(row.label.c_str(), (UINT32)row.label.size(), statusRowFormat_.Get(),
+                                  D2D1::RectF(nameLeft, rect.top, nameRight, rect.bottom), nameBrush);
+        } else {   // the name over the line under it, as in Windows' own lists
+            const float mid = (rect.top + rect.bottom) / 2.0f;
+            d2dContext_->DrawText(row.label.c_str(), (UINT32)row.label.size(), statusRowFormat_.Get(),
+                                  D2D1::RectF(nameLeft, rect.top + 4.0f, nameRight, mid + 2.0f), nameBrush);
+            d2dContext_->DrawText(row.below.c_str(), (UINT32)row.below.size(), statusRowBelowFormat_.Get(),
+                                  D2D1::RectF(nameLeft, mid, nameRight, rect.bottom - 5.0f), footerBrush.Get());
+        }
     }
 
     if (!status.footer.empty()) {

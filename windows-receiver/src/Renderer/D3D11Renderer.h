@@ -24,11 +24,15 @@
 struct StatusRow {
     std::wstring key;        // "1"–"9", or empty
     std::wstring label;      // the Mac's name
-    std::wstring detail;     // address, "last used"
+    std::wstring detail;     // on the right
+    std::wstring below;      // under the name, smaller (the list of Macs: two lines a row)
+    wchar_t icon = 0;        // a Segoe Fluent Icons / MDL2 glyph before the name (0: none)
+    bool locked = false;     // a small lock beside it: asks for a password
     bool highlighted = false;
 
     bool operator==(const StatusRow& o) const {
-        return key == o.key && label == o.label && detail == o.detail && highlighted == o.highlighted;
+        return key == o.key && label == o.label && detail == o.detail && below == o.below && icon == o.icon &&
+               locked == o.locked && highlighted == o.highlighted;
     }
     bool operator!=(const StatusRow& o) const { return !(*this == o); }
 };
@@ -187,6 +191,9 @@ private:
     ComPtr<IDWriteTextFormat>      statusRowFormat_;         // the list: name, left
     ComPtr<IDWriteTextFormat>      statusRowDetailFormat_;   // address, right
     ComPtr<IDWriteTextFormat>      statusRowKeyFormat_;      // its number
+    ComPtr<IDWriteTextFormat>      statusRowBelowFormat_;    // the line under a name
+    ComPtr<IDWriteTextFormat>      iconFormat_;              // Segoe Fluent Icons / MDL2 (null: no icons)
+    ComPtr<IDWriteTextFormat>      smallIconFormat_;         // the lock
     ComPtr<IDWriteInlineObject>    statusRowEllipsis_;       // "…" for long names
     std::vector<D2D1_RECT_F>       statusRowRects_;          // as drawn, window pixels
     void DrawStatusCard(const StatusCard& status, bool overVideo);

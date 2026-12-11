@@ -188,6 +188,7 @@ private:
     void handleRendererLoss();
     void handleStreamRestart();
     void handlePairingPrompt();
+    void handlePasswordPrompt();
     void updateOverlay(int64_t nowUs);
     void updateStatus(int64_t nowUs);
     void updatePointer();

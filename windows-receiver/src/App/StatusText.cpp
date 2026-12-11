@@ -42,6 +42,21 @@ std::string FriendlyMacName(const std::string& serviceName) {
     return serviceName.empty() ? "the Mac" : serviceName;
 }
 
+std::string MacRowText(const MacListRow& row) {
+    const FoundMac& mac = row.mac;
+    std::string text;
+    if (row.unanswered) {   // D8
+        text = "Paired  ·  did not answer at " + mac.address;
+    } else if (mac.remembered) {   // D7
+        text = "Paired  ·  not seen here now, trying " + mac.address;
+    } else {
+        text = mac.paired ? "Paired" : mac.password ? "Asks for its password" : "New  ·  pair it with a code";
+        if (row.lastUsed) text += "  ·  used last";
+    }
+    if (mac.elsewhere) text += "  ·  another network (Tailscale)";
+    return text;
+}
+
 std::string MacDisplayName(const FoundMac& mac) {
     return mac.displayName.empty() ? FriendlyMacName(mac.name) : mac.displayName;
 }
@@ -70,8 +85,8 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                           Seconds(std::ceil(in.countdownLeft)) + " s";
                 s.body = "Press any key to choose another Mac.";
             } else {
-                s.title = "Choose a Mac";
-                s.body = "Click a Mac, or use ↑ ↓ and Enter. Its number chooses it at once.";
+                s.title = "Macs sharing their screen";
+                s.body = "Choose one to connect.";
             }
             const int visible = (std::max)(1, in.visibleRows);
             const int first = (std::min)((std::max)(0, in.firstVisible), (std::max)(0, count - visible));
@@ -87,10 +102,9 @@ StatusStrings BuildStatus(const StatusInputs& in) {
                 StatusRowText text;
                 text.key = i < 9 ? std::to_string(i + 1) : std::string();
                 text.label = row.label.empty() ? MacDisplayName(row.mac) : row.label;
-                text.detail = row.mac.address +
-                              (row.unanswered ? "  ·  did not answer at its last known address"   // D8
-                               : row.mac.remembered ? "  ·  last known address" : "") +           // D7
-                              (row.mac.paired ? "  ·  paired" : "  ·  new") + (row.lastUsed ? "  ·  last used" : "");
+                text.below = MacRowText(row);
+                text.icon = row.mac.elsewhere ? StatusRowText::Icon::Globe : StatusRowText::Icon::Screen;
+                text.locked = row.mac.password && !row.mac.paired;
                 text.highlighted = i == in.highlighted;
                 s.rows.push_back(text);
             }
@@ -112,6 +126,11 @@ StatusStrings BuildStatus(const StatusInputs& in) {
         case AppPhase::Pairing:
             s.title = "Pair with " + mac;
             s.body = WithNote("Type the 6-digit code shown in the Mac app.", in.note);
+            break;
+
+        case AppPhase::Password:
+            s.title = "Connect to " + mac;
+            s.body = WithNote("Enter this Mac's password.", in.note);
             break;
 
         case AppPhase::WaitingForApproval:

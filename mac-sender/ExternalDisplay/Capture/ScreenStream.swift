@@ -18,6 +18,11 @@
 // the slowest of them within limits (ViewerRates), keyframes are merged
 // (KeyframePacer), and a watcher far too slow is reported (onTooSlow). This
 // Mac's own screen, while watched, is one too (key and target "mac").
+//
+// It shows what its display shows now: another resolution (setSize, or System
+// Settings → Displays) is captured at that size, and while macOS mirrors the
+// display to another one, that one is captured: a mirrored display has no
+// picture of its own (ScreenCaptureKit does not even list it).
 // Main thread, except where marked.
 // =============================================================================
 
@@ -37,13 +42,19 @@ final class ScreenStream: NSObject {
 
     let key: String                 // the PC's device ID, or "shared" (one PC at a time)
     let source: Source
-    let requestedSize: (width: Int, height: Int)
+    let requestedSize: (width: Int, height: Int)   // the PC's own
+    /// The sizes its own display offers (the Resolution menu); empty: this Mac's own display
+    let resolutions: [ScreenSize]
+    /// The one the Mac's user chose; nil: requestedSize
+    private(set) var chosenSize: ScreenSize?
     private(set) var name: String
     private let sender: StreamSender
     private let virtualDisplay: VirtualDisplayManager?
 
-    /// The display captured, and the capture's size (= the stream's)
+    /// Its display
     private(set) var displayID: CGDirectDisplayID = 0
+    /// The display captured (its own, or the one that is mirrored to), and the capture's size (= the stream's)
+    private(set) var capturedID: CGDirectDisplayID = 0
     private(set) var width = 0
     private(set) var height = 0
     private(set) var isRunning = false
@@ -101,12 +112,14 @@ final class ScreenStream: NSObject {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
 
     init(key: String, name: String, target: String, source: Source, size: (width: Int, height: Int),
-         preset: QualityPreset, sender: StreamSender) {
+         preset: QualityPreset, sender: StreamSender, resolutions: [ScreenSize] = [], chosenSize: ScreenSize? = nil) {
         self.key = key
         self.name = name
         self._target = target
         self.source = source
         self.requestedSize = size
+        self.resolutions = resolutions
+        self.chosenSize = chosenSize
         self.preset = preset
         self.sender = sender
         self.governor = BitrateGovernor(preset: preset)
@@ -135,8 +148,9 @@ final class ScreenStream: NSObject {
         switch source {
         case .own(let identity):
             guard let display = virtualDisplay,
-                  display.createDisplay(width: requestedSize.width, height: requestedSize.height,
-                                        refreshHz: Self.displayRefreshHz(for: preset), identity: identity) else {
+                  display.createDisplay(width: wantedSize.width, height: wantedSize.height,
+                                        refreshHz: Self.displayRefreshHz(for: preset), identity: identity,
+                                        sizes: resolutions) else {
                 return done(virtualDisplay?.errorMessage ?? "Could not make the screen")
             }
             displayID = display.virtualDisplayID
@@ -173,13 +187,64 @@ final class ScreenStream: NSObject {
         }
     }
 
+    // ── What its display shows now ──────────────────────────────────────────
+
+    /// The size its own display should have
+    var wantedSize: ScreenSize { chosenSize ?? ScreenSize(width: requestedSize.width, height: requestedSize.height) }
+
+    /// Another resolution for its own display (nil: the PC's own size); its
+    /// windows stay on it. The capture follows when macOS says the display
+    /// changed (needsCapturingAgain). False: not possible. Main thread.
+    @discardableResult
+    func setSize(_ size: ScreenSize?) -> Bool {
+        guard let display = virtualDisplay, display.isActive, !isMirrored else { return false }
+        let before = chosenSize
+        chosenSize = size
+        guard display.setSize(wantedSize) else {
+            chosenSize = before
+            return false
+        }
+        return true
+    }
+
+    /// The Mac's user chose this size in System Settings: as if chosen here
+    func sizeChosenElsewhere(_ size: ScreenSize) {
+        chosenSize = size == ScreenSize(width: requestedSize.width, height: requestedSize.height) ? nil : size
+    }
+
+    /// Mirrored to another display in System Settings (it is not a place of its own then)
+    var isMirrored: Bool { displayID != 0 && CGDisplayMirrorsDisplay(displayID) != kCGNullDirectDisplay }
+
+    /// The display whose picture a display shows: itself, or the one macOS mirrors it to
+    static func shown(on id: CGDirectDisplayID) -> CGDirectDisplayID {
+        let primary = CGDisplayMirrorsDisplay(id)
+        return primary == kCGNullDirectDisplay ? id : primary
+    }
+
+    /// A display's size as a stream's: points, even numbers (4:2:0 video)
+    static func streamSize(of id: CGDirectDisplayID) -> ScreenSize {
+        let bounds = CGDisplayBounds(id)
+        return ScreenSize(width: Int(bounds.width) & ~1, height: Int(bounds.height) & ~1)
+    }
+
+    /// Its display has another size now, or is mirrored or no longer: the
+    /// capture that runs shows something else
+    var needsCapturingAgain: Bool {
+        guard isRunning, !stopped, displayID != 0, CGDisplayIsOnline(displayID) != 0 else { return false }
+        let id = Self.shown(on: displayID)
+        let size = Self.streamSize(of: id)
+        guard size.width > 0, size.height > 0 else { return false }
+        return id != capturedID || size != ScreenSize(width: width, height: height)
+    }
+
     /// ScreenCaptureKit lists a new display a little after macOS: a few tries
     private func startCapture(attempt: Int, done: @escaping (String?) -> Void) {
         Task { [weak self] in
             guard let self else { return }
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard let display = content.displays.first(where: { $0.displayID == self.displayID }) else {
+                let id = Self.shown(on: self.displayID)
+                guard let display = content.displays.first(where: { $0.displayID == id }) else {
                     guard attempt < 15 else {
                         await MainActor.run { done("ScreenCaptureKit does not list the screen") }
                         return
@@ -188,14 +253,16 @@ final class ScreenStream: NSObject {
                     await MainActor.run { self.startCapture(attempt: attempt + 1, done: done) }
                     return
                 }
-                // Our own windows are left out: no picture of the picture
-                let excluded = content.windows.filter {
-                    $0.owningApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
-                }
-                let filter = SCContentFilter(display: display, excludingWindows: excluded)
+                // Everything on it, this app's windows too: one left out would still take the
+                // clicks of a PC that shows this Mac's screen, without being seen there
+                let filter = SCContentFilter(display: display, excludingWindows: [])
                 let (fps, pointer) = await MainActor.run { (self.fps, !self.receiverDrawsPointer) }
-                // At the display's point resolution, as before S2
-                let config = Self.streamConfiguration(width: display.width, height: display.height,
+                // At the display's point resolution, as before S2 (macOS's word: ScreenCaptureKit's
+                // list is a moment behind after a change)
+                let listed = ScreenSize(width: display.width & ~1, height: display.height & ~1)
+                let measured = Self.streamSize(of: id)
+                let size = measured.width > 0 && measured.height > 0 ? measured : listed
+                let config = Self.streamConfiguration(width: size.width, height: size.height,
                                                       fps: fps, capturePointer: pointer)
                 let stream = SCStream(filter: filter, configuration: config, delegate: self)
                 try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
@@ -206,21 +273,24 @@ final class ScreenStream: NSObject {
                         return
                     }
                     self.stream = stream
-                    self.width = display.width
-                    self.height = display.height
+                    if self.capturedID != id { self.displayRefreshHz = VirtualDisplayManager.refreshRate(of: id) }
+                    self.capturedID = id
+                    self.width = size.width
+                    self.height = size.height
                     self.statsTracker.reset()
                     self.startEncoder()
-                    self.injector.displayID = self.displayID
-                    self.injector.displayWidth = CGFloat(display.width)
-                    self.injector.displayHeight = CGFloat(display.height)
-                    let bounds = CGDisplayBounds(self.displayID)
+                    self.injector.displayID = id
+                    self.injector.displayWidth = CGFloat(size.width)
+                    self.injector.displayHeight = CGFloat(size.height)
+                    let bounds = CGDisplayBounds(id)
                     self.injector.displayOriginX = bounds.origin.x
                     self.injector.displayOriginY = bounds.origin.y
                     self.injector.echo = self.echo
                     if self.receiverDrawsPointer { self.startPointerMonitor() }
                     self.isRunning = true
-                    Log.info(.capture, "Screen of '\(self.name)' started: \(display.width)×\(display.height) @ \(fps) FPS "
-                             + "(display \(self.displayID), \(Int(self.displayRefreshHz.rounded())) Hz)")
+                    Log.info(.capture, "Screen of '\(self.name)' started: \(size.width)×\(size.height) @ \(fps) FPS "
+                             + "(display \(id)\(id == self.displayID ? "" : ", which \(self.displayID) mirrors"), "
+                             + "\(Int(self.displayRefreshHz.rounded())) Hz)")
                     done(nil)
                 }
             } catch {
@@ -310,6 +380,9 @@ final class ScreenStream: NSObject {
         requestKeyframe()
     }
 
+    /// Its PC has another name on this Mac now
+    func rename(_ newName: String) { name = newName }
+
     /// RECEIVER_CAPS: where the pointer is drawn, the refresh rate of the PC's screen
     func apply(_ caps: ReceiverCapsPayload) {
         lastCaps = caps
@@ -354,7 +427,7 @@ final class ScreenStream: NSObject {
 
     private func startPointerMonitor() {
         pointerMonitor?.stop()
-        let monitor = PointerMonitor(displayID: displayID, streamWidth: width, echo: echo)
+        let monitor = PointerMonitor(displayID: capturedID == 0 ? displayID : capturedID, streamWidth: width, echo: echo)
         monitor.onShape = { [weak self] shape in
             guard let self else { return }
             self.sender.sendCursorShape(deviceId: self.target, shape)

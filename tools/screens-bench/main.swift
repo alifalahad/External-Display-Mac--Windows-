@@ -1179,6 +1179,10 @@ case "sleep":
     runSleep(dark: positional.count > 1 ? max(3, Int(positional[1]) ?? 15) : 15)
 case "dock":
     runDock()
+case "fullscreen":    // the Dock in full screen, resolutions, mirroring
+    runFullScreen()
+case "dockhold":      // which motion at the bottom brings the Dock to a PC's screen
+    runDockHold()
 default:
     print(usage)
     exit(1)

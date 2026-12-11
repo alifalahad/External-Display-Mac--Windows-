@@ -70,10 +70,12 @@ static void TestBeforeProof() {
     std::printf("Before the proof: the handshake only, both ways\n");
     using T = exdp::MessageType;
     // From the Mac before its proof: what the Mac sends in plaintext (MessageRules.plaintextAllowed)
-    const T fromMac[] = { T::KeyExchange, T::PairAccept, T::PairReject, T::Ping, T::Pong, T::Disconnect };
+    const T fromMac[] = { T::KeyExchange, T::IAm, T::PasswordShare, T::PairAccept, T::PairReject, T::Ping, T::Pong,
+                          T::Disconnect };
     for (T t : fromMac) CHECK(exdp::AllowedBeforeProof(static_cast<uint8_t>(t)));
     // What this PC sends in plaintext: what the Mac accepts before the proof (MessageRules.allowedBeforeProof)
-    const T fromPc[] = { T::Hello, T::KeyReveal, T::PairConfirm, T::Ping, T::Pong, T::Disconnect };
+    const T fromPc[] = { T::Hello, T::Who, T::KeyReveal, T::PasswordShare, T::PairConfirm, T::Ping, T::Pong,
+                         T::Disconnect };
     for (T t : fromPc) CHECK(exdp::PlaintextAllowed(t));
     // Never before the proof: whatever moves the mouse, reads the clipboard,
     // moves the display or names other PCs
@@ -85,14 +87,14 @@ static void TestBeforeProof() {
         CHECK(!exdp::AllowedBeforeProof(static_cast<uint8_t>(t)));
         CHECK(!exdp::PlaintextAllowed(t));
     }
-    // Every byte value: six each way, nothing unknown
+    // Every byte value: eight each way, nothing unknown
     int allowed = 0, plain = 0;
     for (int v = 0; v < 256; v++) {
         if (exdp::AllowedBeforeProof(static_cast<uint8_t>(v))) allowed++;
         if (exdp::PlaintextAllowed(static_cast<T>(v))) plain++;
     }
-    CHECK(allowed == 6);
-    CHECK(plain == 6);
+    CHECK(allowed == 8);
+    CHECK(plain == 8);
     // Before the proof a message is small: a handshake message, not 4 MB
     CHECK(exdp::MAX_HANDSHAKE_PAYLOAD == 4096);
     CHECK(exdp::MAX_HANDSHAKE_PAYLOAD >= sizeof(exdp::KeyExchangePayload) + 2 * (2 + exdp::MAX_NAME_BYTES) + 18);

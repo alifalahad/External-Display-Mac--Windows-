@@ -81,19 +81,17 @@ bool ParseTypedAddress(const std::string& raw, TypedAddress& out, std::string& w
         out = typed;
         return true;
     }
-    // A Bonjour name: labels, ending in .local (a final dot is allowed)
+    // A name: Bonjour's (studio.local), a Tailscale machine's (alifs-macbook-air),
+    // or any the system can look up (a final dot is allowed)
     std::string name = text;
     if (!name.empty() && name.back() == '.') name.pop_back();
-    std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
-    const std::string suffix = ".local";
-    if (name.size() > 253 || lower.size() <= suffix.size() ||
-        lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0) {
-        why = example + " (an IPv4 address, or a name that ends in .local).";
+    if (name.empty() || name.size() > 253 ||
+        std::all_of(name.begin(), name.end(), [](char c) { return (c >= '0' && c <= '9') || c == '.'; })) {
+        why = example + " (an IPv4 address, or a computer's name).";
         return false;
     }
     size_t start = 0;
-    const std::string labels = name.substr(0, name.size() - suffix.size());
+    const std::string labels = name;
     while (start <= labels.size()) {
         const size_t dot = labels.find('.', start);
         if (!ValidLabel(labels.substr(start, dot == std::string::npos ? std::string::npos : dot - start))) {

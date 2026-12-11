@@ -22,9 +22,11 @@ final class AttackTests: XCTestCase {
 
     func testOnlyTheHandshakeBeforeTheProof() {
         // From a PC that has not proven who it is: what the receiver sends in plaintext (PlaintextAllowed)
-        let fromPc: Set<UInt8> = [0x01, 0x84, 0x81, 0x20, 0x21, 0xFF]   // HELLO, KEY_REVEAL, PAIR_CONFIRM, PING, PONG, DISCONNECT
+        // HELLO, WHO, KEY_REVEAL, PASSWORD_SHARE, PAIR_CONFIRM, PING, PONG, DISCONNECT
+        let fromPc: Set<UInt8> = [0x01, 0x03, 0x84, 0x85, 0x81, 0x20, 0x21, 0xFF]
         // What this Mac sends in plaintext: what the receiver accepts before the proof (AllowedBeforeProof)
-        let fromMac: Set<UInt8> = [0x80, 0x82, 0x83, 0x20, 0x21, 0xFF]  // KEY_EXCHANGE, PAIR_ACCEPT, PAIR_REJECT, PING, PONG, DISCONNECT
+        // I_AM, KEY_EXCHANGE, PASSWORD_SHARE, PAIR_ACCEPT, PAIR_REJECT, PING, PONG, DISCONNECT
+        let fromMac: Set<UInt8> = [0x04, 0x80, 0x85, 0x82, 0x83, 0x20, 0x21, 0xFF]
         for value in 0...255 {
             let type = UInt8(value)
             XCTAssertEqual(MessageRules.allowedBeforeProof(type), fromPc.contains(type), "type 0x\(String(type, radix: 16))")

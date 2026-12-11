@@ -317,7 +317,8 @@ static void TestMacIdentityInList() {
     in.phase = AppPhase::Choosing;
     in.rows = two.rows();
     StatusStrings s = BuildStatus(in);
-    CHECK(s.rows.size() == 3 && s.rows[1].label == "Studio  ·  0011" && s.rows[1].detail == "10.0.0.2  ·  new");
+    CHECK(s.rows.size() == 3 && s.rows[1].label == "Studio  ·  0011" && s.rows[1].below == "New  ·  pair it with a code");
+    CHECK(s.rows[1].icon == StatusRowText::Icon::Screen && !s.rows[1].locked && s.rows[1].detail.empty());
     CHECK(Contains(s.footer, "F7"));
 }
 
@@ -337,7 +338,19 @@ static void TestPairedInList() {
     in.phase = AppPhase::Choosing;
     in.rows = order.rows();
     StatusStrings s = BuildStatus(in);
-    CHECK(Contains(s.rows[0].detail, "paired") && Contains(s.rows[2].detail, "new") && Contains(s.footer, "Del"));
+    CHECK(s.rows[0].below == "Paired" && Contains(s.rows[2].below, "New") && Contains(s.footer, "Del"));
+    // A Mac with a password, one on another network (Tailscale): the list says so, a lock for the password
+    MacListRow secured{ air, false, "Air", false };
+    secured.mac.password = true;
+    secured.mac.elsewhere = true;
+    in.rows = { secured };
+    s = BuildStatus(in);
+    CHECK(s.rows[0].below == "Asks for its password  ·  another network (Tailscale)" && s.rows[0].locked &&
+          s.rows[0].icon == StatusRowText::Icon::Globe);
+    secured.mac.paired = true;   // paired already: no lock, no password
+    in.rows = { secured };
+    CHECK(BuildStatus(in).rows[0].below == "Paired  ·  another network (Tailscale)" && !BuildStatus(in).rows[0].locked);
+    in.rows = order.rows();
     // Several, none used last: nobody is chosen by itself, paired or not
     order.update({ air, zeta, studio }, 30.0);
     CHECK(!order.takeChoice(mac));
@@ -487,8 +500,8 @@ static void TestSeveralMacs() {
     in.phase = AppPhase::Choosing;
     in.rows = next.rows();
     StatusStrings s = BuildStatus(in);
-    CHECK(Contains(s.rows[1].detail, "did not answer at its last known address"));
-    CHECK(Contains(s.rows[0].detail, "last known address") && !Contains(s.rows[0].detail, "did not answer"));
+    CHECK(Contains(s.rows[1].below, "did not answer at"));
+    CHECK(Contains(s.rows[0].below, "not seen here now") && !Contains(s.rows[0].below, "did not answer"));
     CHECK(!next.takeChoice(mac));
     next.update({ homeRemembered, officeRemembered }, 11.0);
     CHECK(next.takeChoice(mac) && mac.id == office.id);
@@ -646,10 +659,10 @@ static void TestTypedAddresses() {
     CHECK(ParseTypedAddress("studio.local.:9886", t, why) && t.host == "studio.local" && t.port == 9886);
     CHECK(ParseTypedAddress("STUDIO.LOCAL", t, why) && t.isName);
     CHECK(!ParseTypedAddress("", t, why) && Contains(why, "192.168.1.20"));
-    CHECK(!ParseTypedAddress("192.168.1.256", t, why));   // neither IPv4 nor .local
-    CHECK(!ParseTypedAddress("192.168.1", t, why));
-    CHECK(!ParseTypedAddress("studio", t, why) && Contains(why, ".local"));
-    CHECK(!ParseTypedAddress("example.com", t, why));
+    CHECK(!ParseTypedAddress("192.168.1.256", t, why));   // digits only: no name, no IPv4
+    CHECK(!ParseTypedAddress("192.168.1", t, why) && Contains(why, "name"));
+    CHECK(ParseTypedAddress("alifs-macbook-air", t, why) && t.isName);   // a Tailscale machine
+    CHECK(ParseTypedAddress("mac.example.com:9876", t, why) && t.host == "mac.example.com" && t.port == 9876);
     CHECK(!ParseTypedAddress("my mac.local", t, why) && Contains(why, "letters, digits and hyphens"));
     CHECK(!ParseTypedAddress("-studio.local", t, why));
     CHECK(!ParseTypedAddress("a..local", t, why));
@@ -703,8 +716,8 @@ static void TestTypedAddresses() {
     row.mac = MergeRemembered({}, { studio })[0];
     in.rows = { row };
     const StatusStrings s = BuildStatus(in);
-    CHECK(s.rows.size() == 1 && Contains(s.rows[0].detail, "192.168.1.20") &&
-          Contains(s.rows[0].detail, "last known address") && Contains(s.footer, "A type an address"));
+    CHECK(s.rows.size() == 1 && Contains(s.rows[0].below, "192.168.1.20") &&
+          Contains(s.rows[0].below, "not seen here now") && Contains(s.footer, "A type an address"));
 }
 
 static void TestSearchHelp() {
@@ -766,10 +779,10 @@ static void TestStatusTexts() {
                 { { "ExternalDisplay-Air", "10.0.0.2", 0, "", "" }, false, "" } };
     in.highlighted = 1;
     s = BuildStatus(in);
-    CHECK(s.title == "Choose a Mac" && Contains(s.body, "Enter") && s.rows.size() == 2 && s.firstRow == 0);
-    CHECK(s.rows[0].key == "1" && s.rows[0].label == "Pro" && Contains(s.rows[0].detail, "10.0.0.3") &&
-          Contains(s.rows[0].detail, "last used") && !s.rows[0].highlighted);
-    CHECK(s.rows[1].key == "2" && s.rows[1].label == "Air" && !Contains(s.rows[1].detail, "last used") &&
+    CHECK(s.title == "Macs sharing their screen" && s.rows.size() == 2 && s.firstRow == 0);
+    CHECK(s.rows[0].key == "1" && s.rows[0].label == "Pro" && Contains(s.rows[0].below, "used last") &&
+          !s.rows[0].highlighted);
+    CHECK(s.rows[1].key == "2" && s.rows[1].label == "Air" && !Contains(s.rows[1].below, "used last") &&
           s.rows[1].highlighted);
     CHECK(Contains(s.footer, "Enter") && !Contains(s.footer, "F6"));
     in.countdownLeft = 2.2;

@@ -32,11 +32,14 @@ Integers are **little-endian**, except the two security fields marked *big-endia
 | Type | Name | Direction | Payload | Encrypted |
 |---|---|---|---|---|
 | 0x01 | HELLO | PC → Mac | 162 bytes, then an extension from D2 on (below) | no |
-| 0x80 | KEY_EXCHANGE | Mac → PC | 73 bytes, then the Mac's identity when asked (below) | no |
+| 0x03 | WHO | PC → Mac | — : which Mac is this? Before any handshake; the Mac answers I_AM and shows nothing ([below](#who-and-i_am)) | no |
+| 0x04 | I_AM | Mac → PC | the records KEY_EXCHANGE carries: ID, name, app version, macFeatures | no |
+| 0x80 | KEY_EXCHANGE | Mac → PC | 73 bytes, then the Mac's identity when asked (below). Mode 2: pair with the Mac's password ([below](#pairing-with-the-macs-password)) | no |
+| 0x85 | PASSWORD_SHARE | both | exactly 32 bytes: one side's share of the password exchange (mode 2 only) | no |
 | 0x84 | KEY_REVEAL | PC → Mac | exactly 65 bytes: PC's ephemeral public key | no |
 | 0x81 | PAIR_CONFIRM | PC → Mac | exactly 32 bytes: HMAC(confirm-win, TH) | no |
 | 0x82 | PAIR_ACCEPT | Mac → PC | 40 bytes: newlyPaired u8, 7 reserved, HMAC(confirm-mac, TH). The HMAC does not cover newlyPaired: from D9 on the PC ignores it ([below](#before-the-proof-devicesmd-d9)) | no |
-| 0x83 | PAIR_REJECT | Mac → PC | 4 bytes: reason u8 (0 generic, 1 user rejected ("Not my PC"), 2 unknown device, 3 version, 4 bad handshake, 5 busy: try again later (D4), 6 pairing closed (D5), 7 not this Mac (D8)) | no |
+| 0x83 | PAIR_REJECT | Mac → PC | 4 bytes: reason u8 (0 generic, 1 user rejected ("Not my PC"), 2 unknown device, 3 version, 4 bad handshake, 5 busy: try again later (D4), 6 pairing closed (D5), 7 not this Mac (D8), 8 wrong password, 9 too many wrong passwords: none taken for a while) | no |
 | 0x02 | WELCOME | Mac → PC | — | yes |
 | 0x10 | START_STREAM | Mac → PC | width, height, fps, bitrate, codec (u32 each). fps is the rate at the start: the Mac may change it later without a new START_STREAM (step 7) | yes |
 | 0x11 | STOP_STREAM | Mac → PC | — | yes |
@@ -125,12 +128,12 @@ length, or text that is not UTF-8 make the extension invalid, and the handshake 
 | Type | Name | In | Value |
 |---|---|---|---|
 | 0x01 | app version | HELLO, KEY_EXCHANGE | UTF-8, 1–32 bytes, e.g. "0.2.0" |
-| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8); bit 5 = it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7 and 8 (SCREENS.md S2); bit 6 = it asks for the Mac's mouse and keyboard with F9 (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3); bit 7 = it may watch other screens (SCREEN_LIST, WATCH_REQUEST, WATCH_STATE) and shows who watches its own (SCREEN_WATCHERS; SCREENS.md S4); bit 8 = it reads ACCESS 3, "the Mac's user stopped this PC's screen", and connects again only when its user asks (SCREENS.md S5) |
+| 0x02 | features | HELLO | u32: bit 0 = send the Mac's ID and name; bit 1 = this PC can wait while another shows the display (D4); bit 2 = it reads PERMISSIONS, ACCESS, FORGOTTEN and DISPLAY_STATE 4–5 (D6); bit 3 = this connection only asks to be forgotten (D6); bit 4 = it reads DISPLAY_STATE 6 and sends DISCONNECT when its user ends the session (D8); bit 5 = it says its screen's size in RECEIVER_CAPS and reads DISPLAY_STATE 7 and 8 (SCREENS.md S2); bit 6 = it asks for the Mac's mouse and keyboard with F9 (CONTROL_REQUEST) and reads CONTROL_STATE (SCREENS.md S3); bit 7 = it may watch other screens (SCREEN_LIST, WATCH_REQUEST, WATCH_STATE) and shows who watches its own (SCREEN_WATCHERS; SCREENS.md S4); bit 8 = it reads ACCESS 3, "the Mac's user stopped this PC's screen", and connects again only when its user asks (SCREENS.md S5); bit 9 = it can pair with the Mac's password (KEY_EXCHANGE mode 2, PASSWORD_SHARE) |
 | 0x03 | Mac ID | KEY_EXCHANGE | 16 bytes, random, created once on the Mac |
 | 0x04 | name | KEY_EXCHANGE | UTF-8, 1–63 bytes: the name chosen on the Mac |
 | 0x05 | wanted Mac | HELLO | 16 bytes: the ID of the Mac this PC is looking for (from its list or its records; none for a typed address). From D8 on ([below](#several-devices-devicesmd-d8)) |
 | 0x06 | monitor | HELLO | 1 byte: 1 = this connection shows the PC's second monitor. Left out for its first (0). Sent only to a Mac that said macFeatures bit 0 in this PC's last proven handshake. From SCREENS.md S6 on ([below](#two-monitors-on-one-pc-screensmd-s6)) |
-| 0x07 | macFeatures | KEY_EXCHANGE | u32 little-endian: bit 0 = this Mac takes a PC's second monitor as a screen of its own (said only while it makes a screen for each PC). Left out when 0. From S6 on |
+| 0x07 | macFeatures | KEY_EXCHANGE | u32 little-endian: bit 0 = this Mac takes a PC's second monitor as a screen of its own (said only while it makes a screen for each PC); bit 1 = a new PC may pair with this Mac's password. Left out when 0. From S6 on (also in I_AM) |
 
 **Which bytes are hashed.** Each side hashes exactly what crossed the network. The Mac hashes
 the whole HELLO it received and the whole KEY_EXCHANGE it sent. The PC hashes the whole
@@ -181,6 +184,7 @@ before connecting:
 | `name` | the name chosen on the Mac (the service name holds it too, cut to fit 63 bytes with the `ExternalDisplay-` prefix) |
 | `app` | the app version |
 | `proto` | the protocol version, `2` |
+| `pw` | `1` when a new PC pairs with the Mac's password (a lock in the PC's list) |
 
 It is only a hint for the list: the handshake proves who the Mac is. The PC reads keys without
 regard to case, uses only the first occurrence of a key (RFC 6763), drops an `id` that is not
@@ -700,6 +704,46 @@ stay per PC:
 | S6 | S6, one PC at a time | no record 0x07: F10 says the Mac shows one PC at a time |
 | S6 | before S6 | no record 0x07: no second connection; F10 says the Mac's app is older or shows one PC at a time |
 | before S6 | S6 | one connection, as before (records 0x07 skipped) |
+
+### Pairing with the Mac's password
+
+When the Mac's user set a password (Settings), a new PC whose HELLO says feature bit 9 gets
+KEY_EXCHANGE mode **2** — unless the Mac's user just clicked *Pair a new PC…*, which means a code.
+It is CPace, a password-authenticated key exchange, inside the handshake above:
+
+```
+w   = PBKDF2-HMAC-SHA256(password, "EXDP/2 password" | Mac ID, 200,000 rounds, 32 bytes)
+G   = RFC 9380 encode_to_curve(w | TH), P256_XMD:SHA-256_SSWU_NU_, DST "EXDP/2-password-P256_XMD:SHA-256_SSWU_NU_"
+PC                                                        Mac
+KEY_REVEAL (eW), PASSWORD_SHARE (A = x(a·G))  ─────────▶
+                                              ◀───────── PASSWORD_SHARE (B = x(b·G))
+        both: K = x(a·b·G)    TH' = SHA-256("EXDP/2 password" | TH | A | B)
+              keys as above, with IKM = Z | K and salt = TH'
+PAIR_CONFIRM (HMAC(K("confirm win"), TH'))    ─────────▶  wrong: PAIR_REJECT 8
+                                              ◀───────── PAIR_ACCEPT (HMAC(K("confirm mac"), TH'))
+```
+
+- The password never crosses the network. Shares are x-coordinates only (a point is lifted with
+  either y: the result's x is the same); a share that is no point of the curve ends the handshake.
+- Someone who listens learns nothing to test guesses with. Someone pretending to be the Mac, or
+  the PC, tests one guess per attempt. The Mac counts wrong ones from all PCs together: five, then
+  none for a minute, then 5, 15 and 60 minutes (PAIR_REJECT 9 meanwhile); a right one, or a day
+  without, starts afresh.
+- After PAIR_ACCEPT both sides keep K("pairing key") as after any pairing: the password is asked
+  for once. Spaces around a password do not count; the Mac keeps only `w` (a 0600 file).
+- A PC that has no password to give yet hangs up on KEY_EXCHANGE mode 2, asks its user, and
+  connects again: no connection waits for typing.
+- Vectors: `PasswordTests.swift` and `SecureChannelTests.cpp` check the same values, computed a
+  third time by an independent script; RFC 9380's own vectors check the map.
+
+### WHO and I_AM
+
+A PC that lists Macs where its own network's discovery does not reach (other networks, through
+Tailscale: `tailscale status --json` names the Macs online) asks each one WHO on a connection of
+its own, before any handshake. The Mac answers I_AM — what its Bonjour announcement would say — and
+the PC hangs up; nothing shows on the Mac. Like an announcement it is only a hint for the list: the
+handshake proves who the Mac is. A Mac app before WHO ends that connection (an unknown message
+before the proof), and the PC asks it again only after ten minutes.
 
 ## Encryption (AES-256-GCM)
 

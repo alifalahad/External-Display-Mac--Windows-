@@ -48,6 +48,8 @@ enum ExtensionType : uint8_t {
 /// the same PC again and let it replace the first: a PC opens it only to a
 /// Mac that says this, in a handshake that was proven.
 constexpr uint32_t MAC_FEATURE_SECOND_MONITOR = 1u << 0;
+/// I_AM and KEY_EXCHANGE macFeatures: a new PC may pair with this Mac's password
+constexpr uint32_t MAC_FEATURE_PASSWORD = 1u << 1;
 
 /// HELLO: send the Mac's ID and name in KEY_EXCHANGE
 constexpr uint32_t FEATURE_MAC_IDENTITY = 1u << 0;
@@ -76,6 +78,8 @@ constexpr uint32_t FEATURE_WATCH = 1u << 7;
 /// HELLO: this PC reads ACCESS 3, "the Mac's user stopped this PC's screen",
 /// and connects again only when its user asks (SCREENS.md S5)
 constexpr uint32_t FEATURE_HUB = 1u << 8;
+/// HELLO: this PC can pair with the Mac's password (KEY_EXCHANGE mode 2, PASSWORD_SHARE)
+constexpr uint32_t FEATURE_PASSWORD = 1u << 9;
 
 constexpr size_t MAC_ID_SIZE = 16;
 constexpr size_t MAX_NAME_BYTES = 63;      // as HELLO's 64-byte name field

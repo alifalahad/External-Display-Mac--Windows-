@@ -16,7 +16,8 @@ can read, inject, modify, replay and drop traffic, and can run their own copy of
 | A connected PC cannot be pushed out (D4) | A new connection must prove who it is before it can affect the PC that shows the display. Another paired PC then waits until its user asks; an unknown device never gets past the handshake. Unproven connections are few, short-lived, and an address that keeps failing waits |
 | Pairings survive pretenders (D3) | A Mac saying "I don't know you", or asking for a new pairing although the PC holds its key, only makes the PC ask the user. The key is replaced only by a pairing that succeeds, or removed by the user |
 | Devices are told apart for sure (D2) | Each Mac has a random ID. It is announced as a hint and sent in the handshake, where the transcript hash covers it; the PC trusts it only after PAIR_ACCEPT |
-| No man in the middle during pairing | Hash commitment + 6-digit code, compared by the user (typed on the PC) |
+| No man in the middle during pairing | Hash commitment + 6-digit code, compared by the user (typed on the PC); or the Mac's password, proven with CPace ([below](#pairing-with-a-password)) |
+| A password that cannot be guessed offline | It never crosses the network; each attempt tests one guess, and the Mac takes five wrong ones, then pauses (1, 5, 15, 60 minutes) |
 | Recorded traffic stays private later | Fresh ECDH keys per connection (forward secrecy); the long-term pairing key alone does not decrypt old sessions |
 | No replayed or forged video | GCM tag over header and counter; a replay window refuses repeated counters |
 | Keys at rest | Windows: DPAPI (current user). Mac: owner-only file (see limitations) |
@@ -63,6 +64,36 @@ against the real apps.
 | One PC's key used for another | 9 | Every PC has its own key; a wrong key for a known device ID gets no session — `impostor`, `d9-attacks` |
 | The owner of a watched screen not told | 19 | SCREEN_WATCHERS at once, and both security records; a PC whose app cannot be told is never listed — `s4-watch`, `WatchTests` |
 | Someone at the unattended Mac | 20 | A stated limit: the display stays on while PCs show screens; lock it by hand |
+
+## Pairing with a password
+
+Since 1.1 the Mac's user may set a password; a new PC then pairs by typing it, with no click on the
+Mac ([PROTOCOL.md](PROTOCOL.md#pairing-with-the-macs-password)). What changes for each attacker:
+
+- **Someone listening:** sees two 32-byte shares and the handshake. They give no way to test a
+  guess offline (CPace: the shares are random points of a group whose generator only the password
+  gives).
+- **A stranger's PC:** gets one guess per connection. Wrong ones are counted on the Mac from every
+  address together: five, then a pause of 1, 5, 15, 60 minutes; each is in the security record, and
+  the Mac's window says when the pause starts. A 6-character password at 5 tries an hour is out of
+  reach; choose one nobody would guess, as for a Wi-Fi network.
+- **A pretend Mac:** learns whether one guess was right per attempt the user makes — no more than
+  the user typing a wrong password into it. It never gets the password itself.
+- **Someone who copies the Mac's files:** finds `access-password.json` (0600): the PBKDF2 verifier,
+  200,000 rounds with the Mac's ID as salt, never the password. With it they could pair a PC — so
+  could they with the pairing keys beside it (limit 3).
+- **Who knows the password** gets what a newly paired PC gets: the rights the Mac gives new PCs
+  (Paired PCs changes them, *Forget…* ends them). Changing the password does not remove paired PCs.
+  Removing it brings back the code and the click.
+
+**Why not a hash of the password in the handshake.** Any value a listener sees that depends on the
+password lets them try a dictionary at leisure. CPace is the CFRG's recommended balanced PAKE; it
+needs one thing the platforms do not offer, hashing to a point of P-256, done per RFC 9380 in a
+small constant-time module on each side (`P256Map.swift`, `P256Map.cpp`), checked against the RFC's
+vectors. Everything else is CryptoKit and CNG as before.
+
+**WHO** (listing Macs on other networks) answers anyone who connects with what the Mac's Bonjour
+announcement says anyway: its ID, name, version and whether it has a password.
 
 ## Construction
 

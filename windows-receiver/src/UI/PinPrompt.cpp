@@ -12,8 +12,10 @@ namespace {
 
 constexpr const wchar_t* kClassName = L"ExternalDisplayPinPrompt";
 constexpr int kIdEdit = 100;
+constexpr int kIdShow = 101;
 constexpr UINT_PTR kValidityTimer = 1;
 constexpr size_t kPinLength = 6;
+constexpr wchar_t kDot = L'\u25CF';
 
 /// What one dialog shows
 struct PromptLayout {
@@ -23,6 +25,7 @@ struct PromptLayout {
     std::wstring hint;         // below the box (may be empty)
     std::wstring okText;
     bool code = false;         // the pairing code: big digits, centred, exactly 6
+    bool secret = false;       // a password: dots, and a box that shows it
     int limit = 0;             // characters
     int hintHeight = 40;       // at 100 %; a taller hint makes the dialog taller (D7)
 };
@@ -73,6 +76,13 @@ LRESULT CALLBACK PromptProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     switch (msg) {
     case WM_COMMAND:
+        if (st && LOWORD(wp) == kIdShow && HIWORD(wp) == BN_CLICKED) {
+            const bool show = SendMessageW(reinterpret_cast<HWND>(lp), BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SendMessageW(st->edit, EM_SETPASSWORDCHAR, show ? 0 : kDot, 0);
+            InvalidateRect(st->edit, nullptr, TRUE);
+            SetFocus(st->edit);
+            return 0;
+        }
         if (st && LOWORD(wp) == IDOK)     { Finish(hwnd, st, true);  return 0; }
         if (st && LOWORD(wp) == IDCANCEL) { Finish(hwnd, st, false); return 0; }
         break;
@@ -163,8 +173,14 @@ bool RunPrompt(HWND owner, const PromptLayout& layout, const std::function<bool(
     } else {
         CreateChild(L"STATIC", layout.message.c_str(), SS_LEFT | SS_NOPREFIX, S(20), S(14), S(320), S(22),
                     dlg, -1, uiFont);
-        st.edit = CreateChild(L"EDIT", layout.initial.c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        st.edit = CreateChild(L"EDIT", layout.initial.c_str(),
+                              WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | (layout.secret ? ES_PASSWORD : 0),
                               S(20), S(40), S(320), S(28), dlg, kIdEdit, boxFont);
+        if (layout.secret) {
+            SendMessageW(st.edit, EM_SETPASSWORDCHAR, kDot, 0);
+            CreateChild(L"BUTTON", L"Show", WS_TABSTOP | BS_AUTOCHECKBOX, S(20), S(129 + extra), S(120), S(20),
+                        dlg, kIdShow, uiFont);
+        }
         if (!layout.hint.empty()) {
             CreateChild(L"STATIC", layout.hint.c_str(), SS_LEFT | SS_NOPREFIX, S(20), S(76), S(320),
                         S(40 + extra), dlg, -1, uiFont);
@@ -230,14 +246,33 @@ bool PromptForPIN(HWND owner, const std::string& macName, std::string& outPIN,
     return true;
 }
 
+bool PromptForPassword(HWND owner, const std::string& macName, const std::string& problem, std::string& outPassword,
+                       const std::function<bool()>& stillValid) {
+    const std::wstring mac = Utf8ToWide(macName.empty() ? std::string("the Mac") : macName);
+    PromptLayout layout;
+    layout.title = L"Connect to " + mac;
+    layout.message = L"Enter this Mac's password:";
+    layout.hint = problem.empty()
+        ? std::wstring(L"It was set on the Mac, in External Display's Settings. This PC remembers the Mac afterwards.")
+        : Utf8ToWide(problem);
+    layout.okText = L"Connect";
+    layout.secret = true;
+    layout.limit = 128;
+    std::wstring text;
+    if (!RunPrompt(owner, layout, stillValid, text)) return false;
+    outPassword = WideToUtf8(text);
+    if (!text.empty()) SecureZeroMemory(&text[0], text.size() * sizeof(wchar_t));
+    return true;
+}
+
 bool PromptForMacAddress(HWND owner, const std::string& initial, const std::string& problem, std::string& outText) {
     PromptLayout layout;
     layout.title = L"Type the Mac's address";
     layout.message = L"The Mac's address (the Mac app shows it):";
     layout.initial = Utf8ToWide(initial);
     layout.hint = (problem.empty() ? std::wstring() : Utf8ToWide(problem) + L"\n\n") +
-                  L"Under \u201cIf the PC cannot find this Mac\u201d, e.g. 192.168.1.20 or "
-                  L"Alifs-MacBook-Air.local. A second copy of the app adds its port: 192.168.1.20:9886.";
+                  L"The Mac's window shows it while it waits for PCs, e.g. 192.168.1.20 or Alifs-MacBook-Air.local. "
+                  L"Through Tailscale: the Mac's name there, e.g. alifs-macbook-air.";
     layout.okText = L"Connect";
     layout.limit = 80;
     layout.hintHeight = problem.empty() ? 64 : 120;

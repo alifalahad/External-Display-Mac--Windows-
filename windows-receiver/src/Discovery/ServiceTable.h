@@ -27,9 +27,11 @@ struct TxtInfo {
     std::string name;         // name=: the name chosen on the Mac (SanitizeName)
     std::string appVersion;   // app=
     std::string protocol;     // proto=: digits
+    bool password = false;    // pw=1: a new PC is asked for the Mac's password
 
     bool operator==(const TxtInfo& o) const {
-        return macId == o.macId && name == o.name && appVersion == o.appVersion && protocol == o.protocol;
+        return macId == o.macId && name == o.name && appVersion == o.appVersion && protocol == o.protocol &&
+               password == o.password;
     }
     bool operator!=(const TxtInfo& o) const { return !(*this == o); }
 };

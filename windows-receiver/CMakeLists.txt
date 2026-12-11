@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ExternalDisplayReceiver VERSION 1.0.0 LANGUAGES CXX)
+project(ExternalDisplayReceiver VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/App/StatusText.cpp
     src/App/MacChooser.cpp
     src/App/MacFinder.cpp
+    src/App/TailnetFinder.cpp
     src/App/MacAddress.cpp
     src/App/NetworkInfo.cpp
     src/App/MonitorLayout.cpp
@@ -42,6 +43,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/Performance/SystemMonitor.cpp
     src/Network/StreamReceiver.cpp
     src/Network/UdpPort.cpp
+    src/Network/WhoProbe.cpp
     src/Network/HandshakeExtension.cpp
     src/Network/FrameAssembler.cpp
     src/Network/DelayMonitor.cpp
@@ -55,12 +57,15 @@ add_executable(${PROJECT_NAME} WIN32
     src/Discovery/MdnsMessage.cpp
     src/Discovery/ServiceTable.cpp
     src/Discovery/ServiceDiscovery.cpp
+    src/Discovery/TailscaleStatus.cpp
     src/Security/PairingManager.cpp
     src/Security/PairingRecord.cpp
     src/Security/PairingStore.cpp
     src/Security/PairingPolicy.cpp
     src/Security/Crypto.cpp
     src/Security/SecureChannel.cpp
+    src/Security/P256Map.cpp
+    src/Security/PasswordPairing.cpp
     src/UI/PinPrompt.cpp
 )
 
@@ -146,6 +151,8 @@ if(EXDP_BUILD_TESTS)
         tests/SecureChannelTests.cpp
         src/Security/Crypto.cpp
         src/Security/SecureChannel.cpp
+        src/Security/P256Map.cpp
+        src/Security/PasswordPairing.cpp
         src/Security/PairingManager.cpp
         src/Security/PairingStore.cpp
         src/Security/PairingRecord.cpp
@@ -174,6 +181,8 @@ if(EXDP_BUILD_TESTS)
         tests/DiscoveryTests.cpp
         src/Discovery/MdnsMessage.cpp
         src/Discovery/ServiceTable.cpp
+        src/Discovery/TailscaleStatus.cpp
+        src/App/MacAddress.cpp
         src/Network/HandshakeExtension.cpp
     )
     add_executable(IdentityTests

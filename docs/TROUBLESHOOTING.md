@@ -321,6 +321,23 @@ Mac was told (`Telling the Mac: pointer drawn here / in the video`).
 
 ## Mac sender
 
+### Quick answers (1.1)
+
+- **The Dock does not come to the PC's screen:** move the pointer to the very bottom of the PC's
+  screen and leave it there for a moment. The Mac moves it a little there by itself (the PC stops
+  reporting moves at its screen's edge); the Mac's log says "rests at the Dock's edge". Displays
+  must have separate Spaces (System Settings → Desktop & Dock), as by default.
+- **The resolution does not change:** choose it beside the PC's screen in the Mac's window (or in
+  System Settings → Displays for that screen). While System Settings mirrors that screen, its size
+  is the other screen's: the menu is greyed.
+- **Mirroring from System Settings:** works; the PC shows the screen being mirrored, with black
+  bars when the shapes differ. The app's own **Mirror** (top of its window) does the same without
+  System Settings.
+- **The PC is on another network:** see *From another network* in [INSTALL.md](INSTALL.md).
+- **"That is not this Mac's password":** capital letters count; spaces at either end do not. After
+  five wrong ones the Mac takes none for a minute, then 5, 15, 60 minutes; the Mac's window says so.
+  Forgot it? Set a new one on the Mac.
+
 **Mouse and keyboard from the PC do nothing.** Accessibility permission is missing (logged as a
 warning at start). System Settings → Privacy & Security → Accessibility: add the app, then
 **restart it**. A rebuilt development copy can lose the permission even though it is still

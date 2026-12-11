@@ -385,6 +385,9 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
                 case exdp::MessageType::KeyExchange:
                     keepConnection = handleKeyExchange(payload);
                     break;
+                case exdp::MessageType::PasswordShare:
+                    keepConnection = handlePasswordShare(payload);
+                    break;
                 case exdp::MessageType::PairAccept:
                     keepConnection = handlePairAccept(payload);
                     break;
@@ -408,6 +411,8 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
             std::lock_guard<std::mutex> lock(m_handshakeMutex);
             m_ephemeral.reset();
             m_handshakeKeys.reset();
+            m_passwordExchange.reset();
+            m_sharedSecret.clear();
         }
         {
             std::lock_guard<std::mutex> lock(m_sendMutex);
@@ -422,6 +427,7 @@ void StreamReceiver::runConnectionLoop(std::vector<std::string> hosts) {
         if (!m_running.load() || !m_autoReconnect.load()) break;
         if (waitForPairAgainAnswer()) continue;   // D3: the user agreed, at once
         if (waitForPairingRetry()) continue;      // D5: Enter after "pairing closed", at once
+        if (waitForPassword()) continue;          // the user typed the Mac's password: at once
         if (!m_running.load()) break;
         waitBeforeReconnect();
     }
@@ -1751,6 +1757,54 @@ void StreamReceiver::retryPairing() {
     m_pairingRetry.store(true);
 }
 
+// ── Pairing with the Mac's password ─────────────────────────────────────────
+
+bool StreamReceiver::waitForPassword() {
+    if (m_passwordAsk.load() == PasswordAsk::None) return false;
+    m_state.store(State::Reconnecting);
+    while (m_running.load() && m_passwordAsk.load() != PasswordAsk::None) Sleep(50);
+    return m_running.load();
+}
+
+void StreamReceiver::submitPassword(const std::string& password) {
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        m_password = password;
+    }
+    LOG_INFO("Pairing") << "Trying the password typed";
+    m_passwordAsk.store(PasswordAsk::None);   // waitForPassword goes on
+}
+
+void StreamReceiver::forgetPassword() {
+    std::lock_guard<std::mutex> lock(m_handshakeMutex);
+    if (!m_password.empty()) SecureZeroMemory(&m_password[0], m_password.size());
+    m_password.clear();
+}
+
+bool StreamReceiver::handlePasswordShare(const std::vector<uint8_t>& payload) {
+    std::unique_ptr<password::Exchange> exchange;
+    crypto::Bytes shared;
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        exchange = std::move(m_passwordExchange);
+        shared.swap(m_sharedSecret);
+    }
+    if (!exchange) return false;   // not asked for
+    auto keys = exchange->finish(shared, payload.data(), payload.size());
+    if (!keys) {
+        LOG_ERROR("Pairing") << "The Mac's part of the password exchange is malformed — not trusting this connection";
+        return false;
+    }
+    const crypto::Bytes mac = KeySchedule::Confirmation(keys->confirmWin, keys->transcriptHash);
+    {
+        std::lock_guard<std::mutex> lock(m_handshakeMutex);
+        m_handshakeKeys = std::move(keys);
+        m_handshakeIsNewPairing = true;
+    }
+    tcpSendMessage(exdp::MessageType::PairConfirm, mac.data(), static_cast<uint32_t>(mac.size()));
+    return true;
+}
+
 exdp::MacIdentity StreamReceiver::macIdentity() const {
     std::lock_guard<std::mutex> lock(m_handshakeMutex);
     return m_macIdentity;
@@ -1816,7 +1870,8 @@ void StreamReceiver::sendHello() {
                          (m_ownScreen ? exdp::FEATURE_OWN_SCREEN : 0u) |
                          (m_ownScreen && m_controlRequests ? exdp::FEATURE_CONTROL : 0u) |
                          (m_ownScreen && m_watchScreens ? exdp::FEATURE_WATCH : 0u) |
-                         (m_hubAware ? exdp::FEATURE_HUB : 0u);
+                         (m_hubAware ? exdp::FEATURE_HUB : 0u) |
+                         (m_passwordPairing ? exdp::FEATURE_PASSWORD : 0u);
     extension.hasWantedMac = hasWanted;
     extension.wantedMac = wanted;
     extension.monitor = m_monitor;   // S6: 1 = this PC's second monitor
@@ -1930,6 +1985,38 @@ bool StreamReceiver::handleKeyExchange(const std::vector<uint8_t>& payload) {
         // D6: a Mac from before D6 that does not know this PC: nothing to remove there
         finishGoodbye(Goodbye::AlreadyForgotten);
         return false;
+    }
+    if (kx.mode == exdp::HANDSHAKE_PASSWORD) {
+        // A Mac with a password, which does not know this PC. Whoever answers here learns
+        // nothing about what is typed (PasswordPairing.h), also when this PC holds a key for
+        // that Mac: the key goes only when the new pairing succeeds.
+        std::string typed;
+        {
+            std::lock_guard<std::mutex> lock(m_handshakeMutex);
+            typed = m_password;
+        }
+        if (typed.empty()) {
+            LOG_INFO("Pairing") << "The Mac asks for its password";
+            m_passwordAsk.store(PasswordAsk::Needed);
+            return false;   // asked without a connection held open: it comes again with the password
+        }
+        auto exchange = std::make_unique<password::Exchange>();
+        const crypto::Bytes verifier = password::Verifier(typed, identity.id.data(), identity.id.size());
+        SecureZeroMemory(&typed[0], typed.size());
+        if (!identity.hasId || verifier.empty() || !exchange->start(verifier, transcript)) {
+            LOG_ERROR("Pairing") << "Could not start the password exchange (Windows CNG)";
+            return false;
+        }
+        const crypto::Bytes share = exchange->share();
+        {
+            std::lock_guard<std::mutex> lock(m_handshakeMutex);
+            m_passwordExchange = std::move(exchange);
+            m_sharedSecret = shared;
+        }
+        LOG_INFO("Pairing") << "Pairing with the Mac's password";
+        tcpSendMessage(exdp::MessageType::KeyReveal, ourKey.data(), static_cast<uint32_t>(ourKey.size()));
+        tcpSendMessage(exdp::MessageType::PasswordShare, share.data(), static_cast<uint32_t>(share.size()));
+        return true;
     }
     const PairingDecision decision = m_pairingManager ? DecideAfterKeyExchange(m_pairingManager->snapshot(), facts)
                                                       : PairingDecision{};
@@ -2085,6 +2172,7 @@ bool StreamReceiver::handlePairAccept(const std::vector<uint8_t>& payload) {
         LOG_CRITICAL("Pairing") << "Could not set up AES-GCM (Windows CNG)";
         return false;
     }
+    forgetPassword();   // it did its work, if one was typed
     // The transcript is proven: what the Mac said about itself is true now
     exdp::MacIdentity identity;
     {
@@ -2248,6 +2336,16 @@ bool StreamReceiver::handlePairReject(const std::vector<uint8_t>& payload) {
             LOG_INFO("Pairing") << "The Mac is busy pairing with another PC — trying again in 2 s";
             m_macBusy.store(true);   // the card says so while this PC connects again
             m_retrySoon.store(true);
+            break;
+        case exdp::REJECT_WRONG_PASSWORD:
+            LOG_WARN("Pairing") << "The Mac says the password is wrong";
+            forgetPassword();
+            m_passwordAsk.store(PasswordAsk::Wrong);
+            break;
+        case exdp::REJECT_PASSWORD_PAUSED:
+            LOG_WARN("Pairing") << "Too many wrong passwords: the Mac takes none for a while";
+            forgetPassword();
+            m_passwordAsk.store(PasswordAsk::TooMany);
             break;
         case exdp::REJECT_PAIRING_CLOSED:
             // D5: this Mac does not know this PC, and nobody opened pairing on

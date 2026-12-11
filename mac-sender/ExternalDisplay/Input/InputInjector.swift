@@ -7,6 +7,9 @@
 // Coordinate mapping: Windows sends normalized (0.0–1.0) coords.
 // We map these to the Mac display pixel coordinates.
 //
+// The Dock: a pointer that rests at the Dock's edge of a PC's screen glides a
+// little along it (EdgeHold.swift), which brings the Dock as a hand's push does.
+//
 // Key mapping: Windows VK codes → macOS kVK keycodes.
 // Ctrl→Cmd remapping for natural Mac feel (Ctrl+C → Cmd+C).
 // =============================================================================
@@ -15,6 +18,7 @@ import Foundation
 import CoreGraphics
 import Carbon.HIToolbox
 import ApplicationServices
+import QuartzCore
 
 /// What a PC holds down, and where its pointer was last. The injectors of one
 /// PC's two screens share it (SCREENS.md S6): a drag that starts on its first
@@ -83,6 +87,15 @@ final class InputInjector {
 
     /// Whether we have Accessibility permission
     private var hasAccessibility = false
+
+    // ── The pointer at the Dock's edge (EdgeHold) ───────────────────────────
+
+    /// Held around every pointer event: the network queue's, and the ones made
+    /// here while the pointer rests at the edge (holdQueue)
+    private let pointerLock = NSLock()
+    private var hold = EdgeHold()
+    private var holdTimer: DispatchSourceTimer?
+    private static let holdQueue = DispatchQueue(label: "com.externaldisplay.edge", qos: .userInteractive)
 
     // ── Event Source ────────────────────────────────────────────────────────
 
@@ -157,11 +170,16 @@ final class InputInjector {
 
     private func handleMouseMove(_ p: InputEventPayload) {
         var point = normalizedToDisplay(x: p.x, y: p.y)
+        let bounds = displayBounds
         let delta = Self.moveDeltas(from: lastMousePos, to: point, push: (p.scrollDeltaX, p.scrollDeltaY), step: pushStep)
+        pointerLock.lock()
+        defer { pointerLock.unlock() }
+        holdAtEdge(point, bounds: bounds)
         if delta.sideways != 0 {
             pushStep += 1
-            let bounds = displayBounds
             point.x = min(max(point.x + delta.sideways, bounds.minX), bounds.maxX - 1)
+            Log.every(30, key: "edge-push", .info, .input, "The PC's mouse pushes at the edge of its screen "
+                      + "(\(Int(p.scrollDeltaX)), \(Int(p.scrollDeltaY)))")
         }
         warp(to: point)
 
@@ -180,8 +198,52 @@ final class InputInjector {
                   "Mouse → (\(String(format: "%.0f", point.x)), \(String(format: "%.0f", point.y))) [norm: \(String(format: "%.3f", p.x)), \(String(format: "%.3f", p.y))]")
     }
 
+    /// The pointer of a PC is (or is not) at the Dock's edge of its screen
+    /// now: held there while it rests (pointerLock held)
+    private func holdAtEdge(_ point: CGPoint, bounds: CGRect) {
+        guard !leftButtonDown, !rightButtonDown, !middleButtonDown else {
+            hold.end()
+            return
+        }
+        let edge = DockEdge.current
+        guard hold.moved(to: point, bounds: bounds, edge: edge, now: CACurrentMediaTime()) else { return }
+        holdTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: Self.holdQueue)
+        timer.schedule(deadline: .now() + EdgeHold.after, repeating: 1.0 / 60)
+        timer.setEventHandler { [weak self] in self?.holdTick(edge) }
+        timer.resume()
+        holdTimer = timer
+    }
+
+    /// holdQueue: the resting pointer's next little move
+    private func holdTick(_ edge: DockEdge) {
+        pointerLock.lock()
+        defer { pointerLock.unlock() }
+        switch hold.tick(now: CACurrentMediaTime(), bounds: displayBounds, edge: edge) {
+        case .wait:
+            break
+        case .done:
+            holdTimer?.cancel()
+            holdTimer = nil
+        case .push(let point, let dx, let dy):
+            Log.every(30, key: "edge-hold", .info, .input, "The PC's pointer rests at the Dock's edge (\(edge.rawValue)) "
+                      + "of its screen: the Dock comes")
+            echo?.record(point)   // not a move of the Mac's own mouse
+            CGWarpMouseCursorPosition(point)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            guard let event = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved,
+                                      mouseCursorPosition: point, mouseButton: .left) else { return }
+            event.setIntegerValueField(.mouseEventDeltaX, value: dx)
+            event.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            event.post(tap: .cghidEventTap)
+        }
+    }
+
     private func handleMouseDown(_ p: InputEventPayload) {
         let point = normalizedToDisplay(x: p.x, y: p.y)
+        pointerLock.lock()
+        defer { pointerLock.unlock() }
+        hold.end()
         warp(to: point)
 
         let button = p.button
@@ -214,6 +276,8 @@ final class InputInjector {
 
     private func handleMouseUp(_ p: InputEventPayload) {
         let point = normalizedToDisplay(x: p.x, y: p.y)
+        pointerLock.lock()
+        defer { pointerLock.unlock() }
         warp(to: point)
 
         let button = p.button
@@ -290,6 +354,9 @@ final class InputInjector {
     /// The same queue as processEvent. Returns how many were let go.
     @discardableResult
     func releaseAll() -> Int {
+        pointerLock.lock()
+        defer { pointerLock.unlock() }
+        hold.end()
         var released = 0
         let buttons: [(Bool, CGEventType, CGMouseButton)] = [
             (leftButtonDown, .leftMouseUp, .left), (rightButtonDown, .rightMouseUp, .right),

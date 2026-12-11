@@ -40,6 +40,8 @@ enum MessageType: UInt8 {
     // Control (TCP)
     case hello          = 0x01   // Win → Mac: announce with UDP port
     case welcome        = 0x02   // Mac → Win: ack with display info
+    case who            = 0x03   // Win → Mac: which Mac is this? (a list of Macs where discovery does not reach)
+    case iAm            = 0x04   // Mac → Win: its ID, name and version (the records of KEY_EXCHANGE)
     case startStream    = 0x10   // Mac → Win: begin streaming
     case stopStream     = 0x11   // Mac → Win: stop streaming
     case ping           = 0x20   // Both: latency probe
@@ -55,6 +57,7 @@ enum MessageType: UInt8 {
     case pairAccept     = 0x82   // Mac → Win: Mac's HMAC; encryption starts after it
     case pairReject     = 0x83   // Mac → Win: handshake refused (reason)
     case keyReveal      = 0x84   // Win → Mac: Windows' ephemeral key (was committed in HELLO)
+    case passwordShare  = 0x85   // Both: a share of the password exchange (PasswordPairing.swift)
     case receiverCaps   = 0x90   // Win → Mac: what the receiver can do (ReceiverCapsPayload)
     case cursorShape    = 0x91   // Mac → Win: pointer image, when it changes
     case cursorPosition = 0x92   // Mac → Win: pointer moved on the Mac
@@ -84,7 +87,7 @@ enum MessageRules {
     /// Anything else (an unknown type too) closes the connection as a failed handshake.
     static func allowedBeforeProof(_ type: UInt8) -> Bool {
         switch MessageType(rawValue: type) {
-        case .hello, .keyReveal, .pairConfirm, .ping, .pong, .disconnect: return true
+        case .hello, .who, .keyReveal, .passwordShare, .pairConfirm, .ping, .pong, .disconnect: return true
         default: return false
         }
     }
@@ -93,7 +96,7 @@ enum MessageRules {
     /// keepalives, never input, clipboard, the pointer or the names of other PCs
     static func plaintextAllowed(_ type: MessageType) -> Bool {
         switch type {
-        case .keyExchange, .pairAccept, .pairReject, .ping, .pong, .disconnect: return true
+        case .keyExchange, .iAm, .passwordShare, .pairAccept, .pairReject, .ping, .pong, .disconnect: return true
         default: return false
         }
     }
@@ -237,6 +240,8 @@ struct HelloPayload {
 enum HandshakeMode: UInt8 {
     case newPairing = 0   // unknown device: verification code + user approval
     case paired     = 1   // stored pairing key mixed into the keys
+    case password   = 2   // unknown device, and this Mac has a password: it proves it knows it
+                          // (PASSWORD_SHARE), then it is paired. Only to a PC with HELLO feature bit 9
 }
 
 /// KEY_EXCHANGE payload (Mac → Windows): 73 bytes, then this Mac's ID and
@@ -292,6 +297,8 @@ enum HandshakeExtension {
     /// A Mac before S6 takes such a connection for the same PC again and lets it
     /// replace the first: a PC opens it only to a Mac that says this.
     static let macFeatureSecondMonitor: UInt32 = 1 << 0
+    /// I_AM and KEY_EXCHANGE macFeatures: a new PC may pair with this Mac's password
+    static let macFeaturePassword: UInt32 = 1 << 1
 
     /// HELLO features: send the Mac's ID and name
     static let featureMacIdentity: UInt32 = 1 << 0
@@ -320,6 +327,8 @@ enum HandshakeExtension {
     /// HELLO: this PC reads ACCESS 3, "the Mac's user stopped this PC's
     /// screen", and connects again only when its user asks (SCREENS.md S5)
     static let featureHub: UInt32 = 1 << 8
+    /// HELLO: this PC can pair with the Mac's password (KEY_EXCHANGE mode 2, PASSWORD_SHARE)
+    static let featurePassword: UInt32 = 1 << 9
 
     static let macIdSize = 16
     static let maxNameBytes = 63
@@ -530,6 +539,8 @@ enum PairRejectReason: UInt8 {
     case busy             = 5   // another PC shows the display, or another PC pairs (D4/D5): retry later
     case pairingClosed    = 6   // an unknown PC outside the pairing time (D5): "Pair a new PC…" on the Mac first
     case notThisMac       = 7   // HELLO looked for another Mac (D8): an old address; nothing shown here
+    case wrongPassword    = 8   // the password it proved is not this Mac's
+    case passwordPaused   = 9   // too many wrong passwords: none is taken for a while
 }
 
 /// PAIR_REJECT payload (Mac → Windows, 4 bytes)

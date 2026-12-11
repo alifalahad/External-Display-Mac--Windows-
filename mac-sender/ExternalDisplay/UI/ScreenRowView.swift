@@ -3,8 +3,9 @@
 // =============================================================================
 // Two lines, so that nothing is squeezed at the window's minimum width (a row
 // in one line squeezed its texts to a letter per line once): who and what,
-// who has the mouse and keyboard and the ⋯ menu; then the live numbers — what
-// the encoder sends, its PC's delay, round trip and loss — and who watches.
+// its resolution (a menu: ScreenPlan.resolutions), who has the mouse and
+// keyboard and the ⋯ menu; then the live numbers — what the encoder sends,
+// its PC's delay, round trip and loss — and who watches.
 // Its own view, so that a test can draw it (HubTests). Names come from the
 // network: shown verbatim.
 // =============================================================================
@@ -16,7 +17,9 @@ struct ScreenRowView: View {
     var moveHere: () -> Void = {}
     var giveControl: () -> Void = {}
     var showSettings: () -> Void = {}
-    var mirror: (Bool) -> Void = { _ in }
+    var mirror: ((Bool) -> Void)?          // nil: every PC mirrors already (Mirror)
+    var setResolution: (ScreenSize?) -> Void = { _ in }
+    var rename: () -> Void = {}
     var stop: () -> Void = {}
 
     /// Two lines, so that nothing is squeezed at the window's minimum width: who
@@ -33,11 +36,14 @@ struct ScreenRowView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(1)
-                Text(verbatim: "\(screen.width)×\(screen.height)" + (screen.showsMac && !macOwn ? " · this Mac's screen" : "")
-                               + " · \(screen.fps) FPS")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if screen.resolutions.isEmpty {   // this Mac's own screen: its size is System Settings'
+                    Text(verbatim: "\(screen.width) × \(screen.height)" + (screen.showsMac && !macOwn ? " · mirrors this Mac" : ""))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    resolutionMenu
+                }
                 Spacer(minLength: 8)
                 if !macOwn {
                     Text(screen.away ? "mouse and keyboard, kept while it reconnects"
@@ -53,7 +59,7 @@ struct ScreenRowView: View {
             HStack(spacing: 8) {
                 Color.clear.frame(width: 18, height: 1)
                 if screen.running {
-                    Text(String(format: "%.0f FPS out · %.1f Mbps", screen.encodedFps, screen.mbps) + Self.pcNumbers(screen))
+                    Text(String(format: "%.0f of %d FPS · %.1f Mbps", screen.encodedFps, screen.fps, screen.mbps) + Self.pcNumbers(screen))
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -93,6 +99,33 @@ struct ScreenRowView: View {
         return text
     }
 
+    /// Its resolution, and the others it offers
+    private var resolutionMenu: some View {
+        let now = ScreenSize(width: screen.width, height: screen.height)
+        var others = screen.resolutions.filter { $0 != screen.automatic }
+        if now != screen.automatic && !others.contains(now) { others.append(now) }   // chosen in System Settings
+        let choice = Binding<ScreenSize?>(get: { now == screen.automatic ? nil : now }, set: { size in
+            DispatchQueue.main.async { setResolution(size) }
+        })
+        return Menu {
+            Picker("Resolution", selection: choice) {
+                Text("Same as the PC (\(screen.automatic.text))").tag(ScreenSize?.none)
+                ForEach(others, id: \.self) { size in
+                    Text(size.text).tag(ScreenSize?.some(size))
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Text(now.text)
+                .font(.caption)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!screen.running || screen.mirrored)
+        .help(screen.mirrored ? "System Settings mirrors this screen: its size is the other screen's"
+              : "Resolution: a larger one gives more room and smaller text. It changes at once.")
+    }
+
     /// S5: a screen's actions
     private var actions: some View {
         let macOwn = screen.id == WatchPolicy.macScreenKey
@@ -102,11 +135,12 @@ struct ScreenRowView: View {
             if !macOwn && screen.mayControl && !screen.controls {
                 Button("Give the mouse and keyboard to ‘\(screen.name)’") { giveControl() }
             }
-            if !macOwn {   // this Mac's own screen on the PC, or a screen of its own (Paired PCs has it too)
+            if !macOwn, let mirror {   // this Mac's own screen on the PC, or a screen of its own (Paired PCs has it too)
                 Button(screen.showsMac ? "Show a screen of its own instead" : "Mirror this Mac's screen on it") {
                     mirror(!screen.showsMac)
                 }
             }
+            if !macOwn { Button("Rename ‘\(screen.name)’…") { rename() } }
             Button("Show in Displays Settings") { showSettings() }
             Divider()
             Button(macOwn ? "Stop showing this Mac's screen…" : "Stop this screen…", role: .destructive) { stop() }

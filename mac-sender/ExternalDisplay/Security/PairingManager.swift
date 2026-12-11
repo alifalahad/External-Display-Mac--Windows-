@@ -193,6 +193,13 @@ final class PairingManager: ObservableObject {
         return devices[deviceId]?.shownName
     }
 
+    /// What the PC calls itself
+    func pairedName(for deviceId: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return devices[deviceId]?.name
+    }
+
     /// D8: the name the Mac shows for a PC, with the tag of the Paired PCs list
     /// when another paired PC has the same name ("Office PC · 3f2a"); a PC that
     /// is not paired yet keeps its own name, tagged when a paired PC has it.

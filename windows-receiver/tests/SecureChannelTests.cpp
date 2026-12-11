@@ -12,6 +12,8 @@
 #include "Security/Crypto.h"
 #include "Security/SecureChannel.h"
 #include "Security/ReplayWindow.h"
+#include "Security/P256Map.h"
+#include "Security/PasswordPairing.h"
 #include "Network/Protocol.h"
 #include "Network/HandshakeExtension.h"
 #include "Security/PairingManager.h"
@@ -369,8 +371,82 @@ static void TestDpapi() {
     // implementation does not, so it is not asserted here.)
 }
 
+// ── Pairing with the Mac's password ─────────────────────────────────────────
+
+static void TestP256Map() {
+    std::printf("RFC 9380: a hash as a point of the curve (P256_XMD:SHA-256_SSWU_NU_, appendix J.1.2)\n");
+    const std::string dst = "QUUX-V01-CS02-with-P256_XMD:SHA-256_SSWU_NU_";
+    CHECK_HEX(p256::PointFromHash({}, dst),
+              "04f871caad25ea3b59c16cf87c1894902f7e7b2c822c3d3f73596c5ace8ddd14d1"
+              "87b9ae23335bee057b99bac1e68588b18b5691af476234b8971bc4f011ddc99b");
+    CHECK_HEX(p256::PointFromHash({ 'a', 'b', 'c' }, dst),
+              "04fc3f5d734e8dce41ddac49f47dd2b8a57257522a865c124ed02b92b5237befa4"
+              "fe4d197ecf5a62645b9690599e1d80e82c500b22ac705a0b421fac7b47157866");
+    // Points from x: one that is on the curve (either y), and what is not
+    const Bytes point = p256::PointFromHash({ 'x' }, dst);
+    const Bytes again = p256::PointFromX(&point[1], 32);
+    CHECK(again.size() == 65 && std::equal(again.begin(), again.begin() + 33, point.begin()));
+    const Bytes p = Hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");   // not below p
+    CHECK(p256::PointFromX(p.data(), 32).empty());
+    CHECK(p256::PointFromX(point.data(), 31).empty());
+    int onCurve = 0;   // about half of all numbers are an x of the curve
+    for (uint8_t i = 1; i <= 100; i++) {
+        Bytes x(32, 0);
+        x[31] = i;
+        if (!p256::PointFromX(x.data(), 32).empty()) onCurve++;
+    }
+    CHECK(onCurve > 25 && onCurve < 75);
+}
+
+static void TestPasswordPairing() {
+    std::printf("Pairing with the Mac's password: against an independent reference, and the Mac's own test\n");
+    // Computed by a separate script (big integers); PasswordTests.swift has the same values
+    Bytes macId(16);
+    for (uint8_t i = 0; i < 16; i++) macId[i] = i;
+    const Bytes verifier = password::Verifier("correct horse", macId.data(), macId.size());
+    CHECK_HEX(verifier, "4849ce26beecbc6e62f9b07e04cf8fb44f198143c1028d76232348cf9e5d3811");
+    CHECK_HEX(password::Verifier("  correct horse \r\n", macId.data(), macId.size()), ToHex(verifier));   // spaces around it
+    CHECK(password::Verifier("correct Horse", macId.data(), macId.size()) != verifier);
+    const Bytes transcript = Hex("c8fe36d115ba12685b4d6c3447888b47caa7d7928b0fa0620c39465719ac9a8a");
+    const Bytes ecdh = Hex("7efcbdc95c17bb8ba537425395c51dc046f840222bd5de96739f307160fa900d");
+    const Bytes pcSecret = Hex("a7a3ba7c7221677ce4694b717a51a2af770fca68b0c2ac21148ebd20da86b538");
+    const Bytes pcPublic = Hex("04ce52c7715454bb41ec127420d5f3361b24edc8d7ceaec5bb02aa00b0d6ac915a"
+                               "8b28f4d4bc284029c4012fea61e8b1ff9c8395ca4d438af29cafaf5c2fbaf94d");
+    const Bytes macShare = Hex("e37a942a2c364abf323da09c59021d4610ffdd8874924815f7f3c17e196e38fa");
+    password::Exchange exchange;
+    CHECK(exchange.startWith(crypto::EcdhKeyPair::FromPrivate(pcSecret.data(), pcPublic.data()), verifier, transcript));
+    CHECK_HEX(exchange.share(), "77184f18339e22db97d5c37087202431709deae950b9cde70f7de1732af98c2c");
+    auto keys = exchange.finish(ecdh, macShare.data(), macShare.size());
+    CHECK(keys != nullptr);
+    if (keys) {
+        CHECK_HEX(keys->transcriptHash, "ea81e1d35db05f957246631188d48d893b73f4beba3f4b98d8764465d88eb717");
+        CHECK_HEX(keys->confirmWin, "b3ffc0082a5ea02eaaa04931dfc1054d5ba58545a464c14f0b55b08dc4edb598");
+        CHECK_HEX(keys->confirmMac, "58e0da1d0cca4fd176868cdf9614595cdcc135df2218b338accdf37900599b5a");
+        CHECK_HEX(keys->pairingKey, "720248a9dcf20b56bcd6b09e48812a07cea81feebb2db0d8380f9a469cff831a");
+        CHECK_HEX(KeySchedule::Confirmation(keys->confirmWin, keys->transcriptHash),
+                  "ccd5e294c369036f9a1800a28405157469e543ad85765f1b1eaf63bc57949749");
+    }
+    CHECK(exchange.finish(ecdh, macShare.data(), 31) == nullptr);   // a share of the wrong size, and one that is no point
+    Bytes noPoint(32, 0xff);
+    CHECK(exchange.finish(ecdh, noPoint.data(), noPoint.size()) == nullptr);
+
+    // Two sides with one password agree; with two they do not (the keys, so the proof)
+    auto side = [&](const char* typed) {
+        auto e = std::make_unique<password::Exchange>();
+        CHECK(e->start(password::Verifier(typed, macId.data(), macId.size()), transcript));
+        return e;
+    };
+    auto a = side("open sesame"), b = side("open sesame"), wrong = side("open sesam");
+    // (Both play the PC here, so the transcript's order differs: compare what they agreed on)
+    auto ab = a->finish(ecdh, b->share().data(), 32), aw = a->finish(ecdh, wrong->share().data(), 32);
+    CHECK(ab && aw && ab->confirmWin != aw->confirmWin);
+    CHECK(a->share() != b->share());   // new numbers every time
+}
+
 int main() {
     TestSelfTest();
+    TestP256Map();
+    TestPasswordPairing();
     TestHkdfRfc5869();
     TestHmacRfc4231();
     TestEcdhAgainstMac();

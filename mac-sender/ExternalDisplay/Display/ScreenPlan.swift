@@ -58,6 +58,15 @@ enum ScreenKey {
     }
 }
 
+/// A screen's size in points (the virtual displays have one pixel per point)
+struct ScreenSize: Hashable, Codable {
+    var width: Int
+    var height: Int
+
+    /// "1920 × 1080"
+    var text: String { "\(width) × \(height)" }
+}
+
 enum ScreenPlan {
 
     // ── Size ────────────────────────────────────────────────────────────────
@@ -81,6 +90,30 @@ enum ScreenPlan {
         w *= grow
         h *= grow
         return (Int(w.rounded()) & ~1, Int(h.rounded()) & ~1)
+    }
+
+    /// The resolutions a PC's screen offers, smallest first: its own size
+    /// (`automatic`, what `size` says), the PC's pixels one to one, and the
+    /// usual sizes of the same shape, up to one step above those pixels. They
+    /// are the modes of its virtual display: the app's Resolution menu and
+    /// System Settings → Displays list the same ones.
+    static func resolutions(automatic: ScreenSize, pixelsWide: Int = 0, pixelsHigh: Int = 0) -> [ScreenSize] {
+        let pixels = pixelsWide > 0 && pixelsHigh > 0
+            ? size(pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, scalePercent: 100, fallback: (automatic.width, automatic.height))
+            : (width: automatic.width, height: automatic.height)
+        var sizes: Set<ScreenSize> = [automatic, ScreenSize(width: pixels.width, height: pixels.height)]
+        let portrait = pixels.height > pixels.width
+        let long = Double(max(pixels.width, pixels.height)), short = Double(min(pixels.width, pixels.height))
+        for edge in [720, 768, 800, 864, 900, 960, 1080, 1200, 1440, 1600, 1800, 2160] {
+            let other = Double(edge) * long / short
+            // A whole number of 8-pixel blocks: 1280×720, 1920×1080… and no 1422×800
+            guard abs(other - other.rounded()) < 0.01, Int(other.rounded()) % 8 == 0 else { continue }
+            guard Double(edge) <= short * 1.35, Int(other.rounded()) <= (portrait ? maxHeight : maxWidth),
+                  edge <= (portrait ? maxWidth : maxHeight) else { continue }
+            let length = Int(other.rounded())
+            sizes.insert(portrait ? ScreenSize(width: edge, height: length) : ScreenSize(width: length, height: edge))
+        }
+        return sizes.sorted { ($0.width * $0.height, $0.width) < ($1.width * $1.height, $1.width) }
     }
 
     // ── Identity ────────────────────────────────────────────────────────────

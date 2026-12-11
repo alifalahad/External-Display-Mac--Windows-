@@ -218,8 +218,11 @@ fileprivate struct Handshake {
     var mode: HandshakeMode
     var ephemeral: P256.KeyAgreement.PrivateKey
     var keyExchangeBytes: Data
-    var keys: SessionKeys? = nil      // after KEY_REVEAL
+    var keys: SessionKeys? = nil      // after KEY_REVEAL (password: after its PASSWORD_SHARE)
     var windowsConfirmed = false      // new pairing: Windows entered the code
+    // Pairing with the password, between KEY_REVEAL and PASSWORD_SHARE
+    var sharedSecret: Data? = nil
+    var transcript: Data? = nil
 }
 
 /// One TCP connection from a receiver, from its first byte until it closes
@@ -428,11 +431,14 @@ final class StreamSender: ObservableObject {
     /// (for a PC that shows it): what the encoder must carry (ScreenPlan.fits)
     private var fallbackSize = (width: 1920, height: 1080)
     private var macScreenSize = (width: 1920, height: 1080)
+    /// Mirror: every PC shows this Mac's own screen (setMirrorsMac)
+    private var mirrorsMac = false
     /// Every channel's pacer and send rate, by device ID, for the statistics (countersLock)
     private var pacers: [String: PacketPacer] = [:]
     private var channelRates: [String: RateMeter] = [:]
     private var pairingPeerId: Int?                // the one new PC pairing: from its HELLO (its request shows after KEY_REVEAL)
     private var pairingWindow = PairingWindow()    // D5: unknown PCs pair only while it is open
+    private var passwordGate = PasswordGate()      // wrong passwords: only so many
     private var pairingQueue = PairingQueue()      // D5: and one at a time, in order of arrival
     private var pairingClosedAt: Date?
     private var pairingOpenUntil: Date?            // for the UI's countdown, fixed when it opens
@@ -501,6 +507,8 @@ final class StreamSender: ObservableObject {
 
     /// Pairing manager for secure authentication
     var pairingManager: PairingManager?
+    /// The password a new PC may pair with, when the Mac's user set one
+    var accessPassword: AccessPassword?
 
     /// False in tests: nothing is announced on the network
     var advertise = true
@@ -523,6 +531,16 @@ final class StreamSender: ObservableObject {
                 listener.service = self.makeService()
                 Log.info(.net, "Announcing this Mac as '\(name)'")
             }
+        }
+    }
+
+    /// The password was set, changed or removed: wrong ones before no longer
+    /// count, and the announcement says whether there is one. Any thread.
+    func passwordChanged() {
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            self.passwordGate.reset()
+            if let listener = self.tcpListener { listener.service = self.makeService() }
         }
     }
 
@@ -623,7 +641,8 @@ final class StreamSender: ObservableObject {
     }
 
     /// The Bonjour service: "ExternalDisplay-<name>" (what a 0.1.0 PC shows),
-    /// and a TXT record a PC from D2 on reads: id, name, app, proto
+    /// and a TXT record a PC from D2 on reads: id, name, app, proto, and pw when
+    /// a new PC can pair with a password
     private func makeService() -> NWListener.Service? {
         guard advertise else { return nil }
         var txt = NWTXTRecord()
@@ -631,6 +650,7 @@ final class StreamSender: ObservableObject {
         txt["app"] = AppInstance.appVersion
         if let macId { txt["id"] = macId.map { String(format: "%02x", $0) }.joined() }
         txt["name"] = macName
+        if accessPassword?.verifier != nil { txt["pw"] = "1" }
         return NWListener.Service(name: Self.serviceName(for: macName), type: ProtocolConstants.bonjourType,
                                   txtRecord: txt)
     }
@@ -1062,6 +1082,8 @@ final class StreamSender: ObservableObject {
         switch msgType {
         case .hello:
             handleHello(payload, from: peer)
+        case .who:
+            tellWho(peer)
         case .ping:
             sendPong(to: peer, sequence: header.sequence, echoTimestamp: header.timestamp)
         case .pong:
@@ -1094,6 +1116,8 @@ final class StreamSender: ObservableObject {
             if let request = WatchRequestPayload.deserialize(from: payload) { requestedWatch(by: peer, request) }   // S4
         case .keyReveal:
             handleKeyReveal(payload, from: peer)
+        case .passwordShare:
+            handlePasswordShare(payload, from: peer)
         case .pairConfirm:
             handlePairConfirm(payload, from: peer)
         case .disconnect:
@@ -1172,6 +1196,7 @@ final class StreamSender: ObservableObject {
         }
         // D2: a PC that reads extensions says so after the 162 bytes
         var wantsIdentity = false
+        var takesPassword = false
         var wantedMac: Data?
         var receiverApp = "0.1.0 or older"
         if !hello.extensionData.isEmpty {
@@ -1189,6 +1214,7 @@ final class StreamSender: ObservableObject {
             peer.controlAware = ext.features & HandshakeExtension.featureControl != 0      // SCREENS.md S3
             peer.watchAware = ext.features & HandshakeExtension.featureWatch != 0          // SCREENS.md S4
             peer.hubAware = ext.features & HandshakeExtension.featureHub != 0              // SCREENS.md S5
+            takesPassword = ext.features & HandshakeExtension.featurePassword != 0
             peer.monitor = ext.monitor == 0 ? 0 : 1                                         // SCREENS.md S6
             wantedMac = ext.wantedMac
             receiverApp = ext.appVersion.isEmpty ? "unknown" : ext.appVersion
@@ -1211,7 +1237,17 @@ final class StreamSender: ObservableObject {
             return
         }
 
-        let mode: HandshakeMode = pairingManager?.pairingKey(for: hello.deviceId) != nil ? .paired : .newPairing
+        var mode: HandshakeMode = pairingManager?.pairingKey(for: hello.deviceId) != nil ? .paired : .newPairing
+        if mode == .newPairing && !peer.goodbye && takesPassword && asksForPassword(now: CACurrentMediaTime()) {
+            mode = .password
+            let wait = passwordGate.wait(now: CACurrentMediaTime())
+            if wait > 0 {
+                Log.every(10, key: "password-paused", .info, .pairing,
+                          "'\(label(peer))' must wait: too many wrong passwords (\(Int(wait.rounded(.up))) s left)")
+                reject(peer, .passwordPaused)
+                return
+            }
+        }
         if peer.goodbye && mode == .newPairing {
             // D6: it wants to be forgotten, and this Mac does not know it (any more)
             Log.info(.pairing, "'\(label(peer))' asked to be forgotten: this Mac does not know it")
@@ -1258,9 +1294,7 @@ final class StreamSender: ObservableObject {
         keyExchange.mode = mode
         keyExchange.publicKey = ephemeral.publicKey.x963Representation
         if wantsIdentity {
-            keyExchange.extensionData = HandshakeExtension.encode(
-                HandshakeExtension.Mac(id: macId, name: macName, appVersion: AppInstance.appVersion,
-                                       features: multiScreen ? HandshakeExtension.macFeatureSecondMonitor : 0))
+            keyExchange.extensionData = HandshakeExtension.encode(identity)
         }
         let keyExchangeBytes = keyExchange.serialize()
 
@@ -1269,13 +1303,75 @@ final class StreamSender: ObservableObject {
                                    keyExchangeBytes: keyExchangeBytes)
         send(peer, .keyExchange, keyExchangeBytes)
         Log.info(.pairing, "HELLO from '\(label(peer))' at \(peer.address) (UDP port \(hello.udpPort), app \(receiverApp)) — "
-                 + (mode == .paired ? "paired receiver, authenticating" : "new receiver, pairing"))
+                 + (mode == .paired ? "paired receiver, authenticating"
+                    : mode == .password ? "new receiver: it needs the password" : "new receiver, pairing"))
 
         if showing.isEmpty { publishState(.pairing(label(peer))) }   // never over a PC that shows the display
     }
 
+    /// This Mac, as KEY_EXCHANGE and I_AM say it
+    private var identity: HandshakeExtension.Mac {
+        HandshakeExtension.Mac(id: macId, name: macName, appVersion: AppInstance.appVersion,
+                               features: (multiScreen ? HandshakeExtension.macFeatureSecondMonitor : 0)
+                                   | (accessPassword?.verifier != nil ? HandshakeExtension.macFeaturePassword : 0))
+    }
+
+    /// WHO: a PC looking for Macs where discovery does not reach (another
+    /// network) asks which Mac this is: what the Bonjour announcement says,
+    /// nothing more. It hangs up then; nothing shows here.
+    private func tellWho(_ peer: Peer) {
+        guard !peer.sawHello, !peer.authenticated else { return }
+        send(peer, .iAm, HandshakeExtension.encode(identity))
+    }
+
+    /// A new PC is asked for this Mac's password: there is one, and the Mac's
+    /// user did not just click "Pair a new PC…" (which shows a code instead)
+    private func asksForPassword(now: Double) -> Bool {
+        accessPassword?.verifier != nil && pairingWindow.secondsLeft(now: now) == nil
+    }
+
+    /// PASSWORD_SHARE, after KEY_REVEAL: this Mac's share, and the keys both
+    /// sides have if the PC knows the password (PasswordPairing). Nothing it
+    /// is sent tells whether it does: its PAIR_CONFIRM shows it to this Mac.
+    private func handlePasswordShare(_ payload: Data, from peer: Peer) {
+        guard var hs = peer.handshake, hs.mode == .password, hs.keys == nil, payload.count == PasswordPairing.shareSize,
+              let shared = hs.sharedSecret, let transcript = hs.transcript,
+              let verifier = accessPassword?.verifier else {
+            reject(peer, .badHandshake)
+            return
+        }
+        do {
+            let secret = P256.KeyAgreement.PrivateKey()
+            let share = try PasswordPairing.share(secret, generator: PasswordPairing.generator(verifier: verifier,
+                                                                                              transcriptHash: transcript))
+            let agreed = try PasswordPairing.agree(secret, peerShare: payload)
+            hs.keys = PasswordPairing.keys(sharedSecret: shared, agreed: agreed, transcript: transcript,
+                                           pcShare: payload, macShare: share)
+            peer.handshake = hs
+            send(peer, .passwordShare, share)
+        } catch {
+            Log.warning(.pairing, "Invalid password share from '\(label(peer))' — rejecting")
+            reject(peer, .badHandshake)
+        }
+    }
+
+    /// Its PAIR_CONFIRM does not match: a wrong password, counted
+    private func wrongPassword(_ peer: Peer) {
+        let closed = passwordGate.failed(now: CACurrentMediaTime())
+        let wait = Int(passwordGate.wait(now: CACurrentMediaTime()).rounded(.up))
+        Log.warning(.pairing, "'\(label(peer))' at \(peer.address) gave a wrong password"
+                    + (closed ? ": none is taken for \(wait) s" : ""))
+        SecurityLog.record("Refused: ‘\(label(peer))’ at \(peer.address) gave a wrong password"
+                           + (closed ? ". Too many: none is taken for \(wait) s" : ""))
+        if closed {
+            postDeviceNotice("Too many wrong passwords (the last from ‘\(label(peer))’ at \(peer.address)): no new PC "
+                             + "can use the password for \(wait < 120 ? "\(wait) seconds" : "\(wait / 60) minutes").")
+        }
+        reject(peer, .wrongPassword, failure: true)
+    }
+
     private func handleKeyReveal(_ payload: Data, from peer: Peer) {
-        guard var hs = peer.handshake, hs.keys == nil,
+        guard var hs = peer.handshake, hs.keys == nil, hs.transcript == nil,
               let reveal = KeyRevealPayload.deserialize(from: payload) else {
             reject(peer, .badHandshake)
             return
@@ -1290,6 +1386,12 @@ final class StreamSender: ObservableObject {
             let shared = try KeySchedule.sharedSecret(privateKey: hs.ephemeral, peerPublicKey: reveal.publicKey)
             let transcript = KeySchedule.transcriptHash(hello: hs.helloBytes, keyExchange: hs.keyExchangeBytes,
                                                         keyReveal: reveal.publicKey)
+            if hs.mode == .password {   // the keys come with its PASSWORD_SHARE, which follows
+                hs.sharedSecret = shared
+                hs.transcript = transcript
+                peer.handshake = hs
+                return
+            }
             let pairingKey = hs.mode == .paired ? pairingManager?.pairingKey(for: hs.hello.deviceId) : nil
             let keys = KeySchedule.derive(sharedSecret: shared, pairingKey: pairingKey, transcriptHash: transcript)
             hs.keys = keys
@@ -1311,7 +1413,9 @@ final class StreamSender: ObservableObject {
             return
         }
         guard KeySchedule.verify(confirm.mac, key: keys.confirmWin, transcriptHash: keys.transcriptHash) else {
-            if hs.mode == .paired {
+            if hs.mode == .password {
+                wrongPassword(peer)
+            } else if hs.mode == .paired {
                 // Its key differs from ours (it reset, or it is not who it claims): pair again
                 Log.warning(.pairing, "'\(label(peer))' failed authentication — it has to pair again")
                 SecurityLog.record(every: 60, key: "proof-\(peer.address)",
@@ -1329,6 +1433,12 @@ final class StreamSender: ObservableObject {
 
         if hs.mode == .paired {
             accept(peer, newlyPaired: false)
+        } else if hs.mode == .password {
+            // It knows the password: paired, as if its code had been approved here
+            passwordGate.reset()
+            guard accept(peer, newlyPaired: true, how: " with the password") else { return }
+            pairingManager?.savePairing(deviceId: hs.hello.deviceId, deviceName: peer.name, pairingKey: keys.pairingKey)
+            DispatchQueue.main.async { [weak self] in self?.unknownAttempt = nil }
         } else {
             hs.windowsConfirmed = true
             peer.handshake = hs
@@ -1360,7 +1470,7 @@ final class StreamSender: ObservableObject {
     /// The receiver proved who it is: ConnectionPolicy decides what it gets (D4).
     /// False when it was turned away ("busy").
     @discardableResult
-    private func accept(_ peer: Peer, newlyPaired: Bool) -> Bool {
+    private func accept(_ peer: Peer, newlyPaired: Bool, how: String = "") -> Bool {
         guard let hs = peer.handshake, let keys = hs.keys else { return false }
         let now = CACurrentMediaTime()
         // D6: what it may do, and whether the Mac's user wants to be asked first
@@ -1384,7 +1494,7 @@ final class StreamSender: ObservableObject {
         peer.session = SecureSession(keys: keys)
         peer.handshake = nil
         if pairingPeerId == peer.id { pairingPeerId = nil }
-        if newlyPaired { SecurityLog.record("Paired: ‘\(label(peer))’ at \(peer.address)") }
+        if newlyPaired { SecurityLog.record("Paired\(how): ‘\(label(peer))’ at \(peer.address)") }
         // Authenticated: a paired PC that was renamed is listed under its new name (written to
         // disk off this queue: it carries every PC's video, SCREENS.md S7)
         if !newlyPaired {
@@ -1578,6 +1688,31 @@ final class StreamSender: ObservableObject {
         }
     }
 
+    /// This PC shows this Mac's own screen: Mirror, or its own setting (Paired PCs)
+    private func showsMac(_ peer: Peer) -> Bool { mirrorsMac || peer.rights.showsMacScreen }
+
+    /// Its own screen or this Mac's (SCREENS.md S2): the engine makes the other
+    private func showOtherScreen(_ peer: Peer) {
+        guard peer.screenAnnounced else { return }   // asked for soon anyway
+        peer.screenAnnounced = false
+        stopVideo(peer)
+        announceScreen(peer)
+    }
+
+    /// Mirror: every PC shows this Mac's own screen; off (Extend): a screen of
+    /// its own, unless its setting says this Mac's. The PCs change over at
+    /// once, connected. Any thread.
+    func setMirrorsMac(_ on: Bool) {
+        networkQueue.async { [weak self] in
+            guard let self, self.mirrorsMac != on else { return }
+            let shown = self.showing.compactMap { self.peers[$0] }
+            let before = Set(shown.filter { self.showsMac($0) }.map(\.id))
+            self.mirrorsMac = on
+            for peer in shown where self.showsMac(peer) != before.contains(peer.id) { self.showOtherScreen(peer) }
+            self.tellScreens()   // S4: whose screen others may watch
+        }
+    }
+
     /// Show, replace itself, wait or busy: with the screens there are, those
     /// kept (D8), and what the encoder can still carry
     private func screenDecision(for peer: Peer) -> ConnectionPolicy.AfterProof {
@@ -1595,7 +1730,9 @@ final class StreamSender: ObservableObject {
     /// The size its screen gets (ScreenPlan.size): this Mac's own screen's for a
     /// PC that shows it
     private func screenSize(of peer: Peer) -> (width: Int, height: Int) {
-        if peer.rights.showsMacScreen { return macScreenSize }
+        // What it streams now (its resolution may be another one), else what it will get
+        if peer.channel != nil, let now = screenParams[peer.screenKey] { return (Int(now.width), Int(now.height)) }
+        if showsMac(peer) { return macScreenSize }
         return ScreenPlan.size(pixelsWide: Int(peer.caps?.pixelsWide ?? 0), pixelsHigh: Int(peer.caps?.pixelsHigh ?? 0),
                                scalePercent: Int(peer.caps?.scalePercent ?? 0), fallback: fallbackSize)
     }
@@ -1626,7 +1763,7 @@ final class StreamSender: ObservableObject {
         }
         peer.screenAnnounced = true
         onScreenShow?(ScreenRequest(deviceId: peer.screenKey, name: screenLabel(peer), caps: peer.caps,
-                                    showsMacScreen: peer.rights.showsMacScreen, ownScreenAware: peer.ownScreenAware))
+                                    showsMacScreen: showsMac(peer), ownScreenAware: peer.ownScreenAware))
     }
 
     /// Who has the mouse and keyboard, to every PC that shows a screen:
@@ -1941,7 +2078,7 @@ final class StreamSender: ObservableObject {
     private func watchableScreens(for peer: Peer) -> [String] {
         let shown = showing.compactMap { peers[$0] }.filter(\.authenticated).map {
             WatchPolicy.Shown(device: $0.screenKey, owner: $0.deviceId, watchAware: $0.watchAware,
-                              showsMacScreen: $0.rights.showsMacScreen)
+                              showsMacScreen: showsMac($0))
         }
         return WatchPolicy.watchable(by: peer.deviceId, shown: shown)   // S6: neither of its own screens
     }
@@ -2400,20 +2537,16 @@ final class StreamSender: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, let rights = self.pairingManager?.permissions(for: deviceId) else { return }
             for peer in self.peers.values where peer.deviceId == deviceId && peer.authenticated {
-                let screenChanged = peer.rights.showsMacScreen != rights.showsMacScreen
+                let before = self.showsMac(peer)
                 peer.rights = rights
+                let screenChanged = self.showsMac(peer) != before
                 if !rights.watchesOthers && peer.watching != nil {   // S4
                     self.endWatching(peer, .refused, why: "not allowed any more on this Mac")
                 }
                 if peer.managesRights && peer.allowed {
                     self.send(peer, .permissions, PermissionsPayload(self.effectiveRights(peer)).serialize())
                 }
-                if screenChanged && self.showing.contains(peer.id) && peer.screenAnnounced {
-                    // Its own screen or this Mac's (SCREENS.md S2): the engine makes the other
-                    peer.screenAnnounced = false
-                    self.stopVideo(peer)
-                    self.announceScreen(peer)
-                }
+                if screenChanged && self.showing.contains(peer.id) { self.showOtherScreen(peer) }
             }
             // S3: view only now: control goes to the next PC; allowed now and nobody has it: to this one
             let before = self.controlDevice
@@ -2421,6 +2554,19 @@ final class StreamSender: ObservableObject {
             if self.controlDevice == before { self.tellControl() }
             self.tellScreens()   // S4: may it watch now; its screen listed for others or not
             self.tellWatchers()
+        }
+    }
+
+    /// A PC got another name on this Mac: what the window says about it (any thread)
+    func namesChanged() {
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            for peer in self.showing.compactMap({ self.peers[$0] }) { self.screenNames[peer.screenKey] = self.screenLabel(peer) }
+            if let controller = self.controller { self.controlName = self.label(controller) }
+            self.publishShowingState()
+            self.publishConnected()
+            self.tellControl()
+            self.tellScreens()
         }
     }
 

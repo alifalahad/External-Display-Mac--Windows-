@@ -28,6 +28,7 @@ MacFinder::MacFinder() {
         mac.addresses = OrderByNetwork(svc.addresses.empty() ? std::vector<std::string>{ svc.ipAddress } : svc.addresses,
                                        LocalNetworks());
         mac.address = mac.addresses.front();
+        mac.password = svc.txt.password;
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& known : found_) {
             if (known.name == svc.name) {
@@ -64,8 +65,21 @@ MacFinder::~MacFinder() {
 }
 
 std::vector<FoundMac> MacFinder::found() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return found_;
+    std::vector<FoundMac> macs;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        macs = found_;
+    }
+    // A Mac that answers here needs no way round; its other address is one more to try
+    for (const FoundMac& away : tailnet_.found()) {
+        auto here = std::find_if(macs.begin(), macs.end(), [&away](const FoundMac& mac) { return mac.id == away.id; });
+        if (here == macs.end()) {
+            macs.push_back(away);
+        } else if (std::find(here->addresses.begin(), here->addresses.end(), away.address) == here->addresses.end()) {
+            here->addresses.push_back(away.address);
+        }
+    }
+    return macs;
 }
 
 std::vector<std::string> FindMacAddresses(const std::string& macId, const std::string& serviceName, int timeoutMs,

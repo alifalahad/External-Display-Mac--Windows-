@@ -27,7 +27,7 @@ struct ScreensMenu: View {
         Button("Move the front window to this Mac's screen") { engine.moveFrontWindowToMac() }
             .disabled(running.isEmpty)
         Divider()
-        Toggle("Keep the Mac awake for its PCs", isOn: $engine.keepAwakeForPCs)
+        Toggle("Keep the Mac awake for its PCs", isOn: $engine.keepAwakeForPCs.later())
         Button("Displays Settings…") { engine.showDisplaySettings() }
         if inMenuBar {
             Divider()

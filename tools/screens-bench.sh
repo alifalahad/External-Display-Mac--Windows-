@@ -16,6 +16,9 @@
 #   tools/screens-bench.sh windows              S5: the front window to a PC's screen
 #   tools/screens-bench.sh sleep                S5: a PC's screen while this Mac's display sleeps
 #   tools/screens-bench.sh dock                 does the Dock come to a PC's screen (the pointer moves)
+#   tools/screens-bench.sh fullscreen           the Dock over a full-screen app, resolutions, mirroring
+#   tools/screens-bench.sh dockhold             which motion at a PC's screen's bottom brings the Dock (~30 s)
+#                                               (about 2 minutes; screens come and go, the pointer moves)
 #
 # capture runs as an app of its own, so macOS asks for Screen Recording for
 # "Screens Bench" (System Settings → Privacy & Security → Screen & System Audio
@@ -41,7 +44,7 @@ RESULTS="$BUILD/results"
 APP_FILES=(Encoder/VideoEncoder.swift Encoder/EncoderConfig.swift Encoder/FrameRate.swift
            Encoder/QualityPreset.swift Performance/HostClock.swift Performance/RollingWindow.swift
            Performance/ProcessMetrics.swift Display/VirtualDisplayManager.swift Display/ScreenPlan.swift
-           Display/WindowRescuer.swift Input/ControlHandover.swift Input/InputInjector.swift Input/PointerMonitor.swift
+           Display/WindowRescuer.swift Input/ControlHandover.swift Input/InputInjector.swift Input/EdgeHold.swift Input/PointerMonitor.swift
            Network/Protocol.swift Display/WindowMover.swift App/KeepAwake.swift)
 
 FORCE=0
@@ -113,7 +116,18 @@ case "$MODE" in
         echo "Results: $OUT"
         echo "Every second: $CSV"
         ;;
-    control|windows|dock)
+    fullscreen)
+        SHOTS="${OUT%.txt}-shots"
+        mkdir -p "$SHOTS"
+        echo "Starting Screens Bench as an app (results: $OUT); do not use the Mac for about 2 minutes…"
+        open -W -n "$APP" --args fullscreen "shots=$SHOTS" --out="$OUT"
+        cat "$OUT"
+        echo
+        echo "Results: $OUT"
+        echo "Pictures: $SHOTS"
+        grep -q '^DONE' "$OUT"
+        ;;
+    control|windows|dock|dockhold)
         echo "Starting Screens Bench as an app (results: $OUT); do not use the Mac for about 15 s…"
         open -W -n "$APP" --args "$MODE" --out="$OUT"
         cat "$OUT"

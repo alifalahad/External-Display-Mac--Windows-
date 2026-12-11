@@ -157,6 +157,17 @@ Bytes Hkdf(const Bytes& ikm, const Bytes& salt, const std::string& info, size_t 
     return okm;
 }
 
+Bytes Pbkdf2Sha256(const std::string& password, const Bytes& salt, uint32_t rounds, size_t length) {
+    Bytes out(length);
+    if (!P().hmac || !BCRYPT_SUCCESS(BCryptDeriveKeyPBKDF2(
+            P().hmac, reinterpret_cast<PUCHAR>(const_cast<char*>(password.data())), static_cast<ULONG>(password.size()),
+            const_cast<PUCHAR>(salt.data()), static_cast<ULONG>(salt.size()), rounds, out.data(),
+            static_cast<ULONG>(out.size()), 0))) {
+        return {};
+    }
+    return out;
+}
+
 bool ConstantTimeEqual(const uint8_t* a, const uint8_t* b, size_t length) {
     uint8_t diff = 0;
     for (size_t i = 0; i < length; i++) diff |= static_cast<uint8_t>(a[i] ^ b[i]);

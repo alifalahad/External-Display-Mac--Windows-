@@ -33,6 +33,15 @@ enum LocalAddresses {
         return result.filter { !$0.hasPrefix("169.254.") } + result.filter { $0.hasPrefix("169.254.") }
     }
 
+    /// This Mac's address in a Tailscale network (100.64.0.0/10), when it is on:
+    /// the PCs of the same account reach it there from any network
+    static func tailnet(in addresses: [String] = ipv4()) -> String? {
+        addresses.first { address in
+            let parts = address.split(separator: ".").compactMap { Int($0) }
+            return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
+        }
+    }
+
     /// "Alifs-MacBook-Air.local" (the name Bonjour answers to)
     static func localHostName() -> String? {
         guard let name = SCDynamicStoreCopyLocalHostName(nil) as String?, !name.isEmpty else { return nil }

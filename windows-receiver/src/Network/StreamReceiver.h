@@ -31,6 +31,7 @@
 #include "FrameAssembler.h"
 #include "NetworkSimulator.h"
 #include "../Security/PairingManager.h"
+#include "../Security/PasswordPairing.h"
 #include "../Security/PairingPolicy.h"
 #include "../Security/SecureChannel.h"
 #include "../Performance/ClockSync.h"
@@ -251,6 +252,20 @@ public:
     /// Enter: try again now — after "pairing closed", "not allowed" or
     /// "removed this PC" (D6). Any thread.
     void retryPairing();
+
+    // ── Pairing with the Mac's password (Security/PasswordPairing.h) ──
+    enum class PasswordAsk {
+        None,
+        Needed,    // the Mac asks a new PC for its password
+        Wrong,     // the one given is not the Mac's
+        TooMany,   // too many wrong ones: the Mac takes none for a while
+    };
+    /// The Mac wants its password: nothing is tried until submitPassword. Any thread.
+    PasswordAsk passwordAsked() const { return m_passwordAsk.load(); }
+    /// What the user typed (UTF-8): tried at once, kept until the Mac answered. Any thread.
+    void submitPassword(const std::string& password);
+    /// Off: HELLO without feature bit 9, as a PC before passwords (tests). Call before connect().
+    void setPasswordPairing(bool on) { m_passwordPairing = on; }
 
     // ── What this PC may do, and being removed (DEVICES.md D6) ──
     struct Rights {
@@ -522,6 +537,7 @@ private:
     /// Handshake (protocol v2). Return false when the connection must be dropped.
     void sendHello();
     bool handleKeyExchange(const std::vector<uint8_t>& payload);
+    bool handlePasswordShare(const std::vector<uint8_t>& payload);
     bool handlePairAccept(const std::vector<uint8_t>& payload);
     bool handlePairReject(const std::vector<uint8_t>& payload);
     void setUserMessage(const std::string& text);
@@ -551,6 +567,9 @@ private:
     std::unique_ptr<crypto::EcdhKeyPair> m_ephemeral;
     crypto::Bytes m_helloBytes;                 // as sent: 162 bytes and the extension (D2)
     std::unique_ptr<SessionKeys> m_handshakeKeys;
+    std::string m_password;                               // typed, until the Mac answered
+    std::unique_ptr<password::Exchange> m_passwordExchange;   // between KEY_REVEAL and the Mac's share
+    crypto::Bytes m_sharedSecret;
     // D9: a new pairing (the code) or the stored key: what this PC did, not
     // PAIR_ACCEPT's flag (no proof covers that byte)
     bool m_handshakeIsNewPairing = false;
@@ -577,6 +596,8 @@ private:
     bool consentFor(const std::string& macId) const;                                              // with m_handshakeMutex held
     bool waitForPairAgainAnswer();
     bool waitForPairingRetry();                 // D5: until Enter after "pairing closed"
+    bool waitForPassword();                     // until the user typed the Mac's password
+    void forgetPassword();                      // the one typed: used, or wrong
     /// D8: another Mac answered at this address: skip it for this session
     void markWrongMac(const std::string& why);  // network thread
     std::atomic<bool> m_macReached{false};
@@ -598,6 +619,8 @@ private:
     std::atomic<bool> m_macBusy{false};         // PAIR_REJECT "busy" until the Mac goes on
     std::atomic<bool> m_retrySoon{false};       // busy: the next attempt in 2 s, not after the backoff
     std::atomic<bool> m_pairingClosed{false};   // D5: PAIR_REJECT "pairing closed", until Enter
+    std::atomic<PasswordAsk> m_passwordAsk{PasswordAsk::None};
+    bool m_passwordPairing = true;
     std::atomic<bool> m_pairingRetry{false};    // Enter was pressed
     // D6
     std::atomic<bool> m_rightsKnown{false};

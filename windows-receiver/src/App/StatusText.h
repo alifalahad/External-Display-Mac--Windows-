@@ -31,6 +31,7 @@ enum class AppPhase {
     ForgettingMac,       // telling a Mac to remove this PC too (D6)
     ChoosingScreen,      // F6 in a session: the screens of this Mac this PC may show (SCREENS.md S4)
     ConfirmQuit,         // Esc: quit, or stay? (over whatever was shown)
+    Password,            // the Mac asks for its password (a dialog above the card)
 };
 
 /// Why a Mac would be paired again (D3)
@@ -62,6 +63,8 @@ struct FoundMac {
     bool paired = false;       // this PC holds a key for it (D3)
     std::vector<std::string> addresses{}; // D7: every address to try, this PC's networks first
     bool remembered = false;   // D7: not found on the network: its last known addresses
+    bool password = false;     // a new PC is asked for its password
+    bool elsewhere = false;    // on another network, reached through Tailscale (TailnetFinder)
 };
 
 /// What this PC can find out about why no Mac answers (DEVICES.md D7)
@@ -128,9 +131,14 @@ struct StatusInputs {
 
 /// A row of the list on the card
 struct StatusRowText {
+    /// The picture at its start
+    enum class Icon { None, Screen, Globe };
     std::string key;                      // "1"–"9", or "" from the tenth row on
     std::string label;                    // the Mac's name
-    std::string detail;                   // "192.168.1.20 · last used"
+    std::string detail;                   // on the right: "Enter"
+    std::string below;                    // under the name: "Paired · used last"
+    Icon icon = Icon::None;
+    bool locked = false;                  // it asks for a password
     bool highlighted = false;
 };
 
@@ -147,6 +155,9 @@ StatusStrings BuildStatus(const StatusInputs& in);
 
 /// "ExternalDisplay-Alif's MacBook Air" → "Alif's MacBook Air"
 std::string FriendlyMacName(const std::string& serviceName);
+
+/// Under a Mac's name in the list: "Paired  ·  used last", "Asks for its password", …
+std::string MacRowText(const MacListRow& row);
 
 /// The name to show: the one chosen on the Mac, or (0.1.0) from its service name
 std::string MacDisplayName(const FoundMac& mac);

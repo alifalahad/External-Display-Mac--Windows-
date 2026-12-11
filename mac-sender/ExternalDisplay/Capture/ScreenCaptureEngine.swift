@@ -9,8 +9,9 @@
 //     virtual display made for that PC at its size (ScreenPlan.size), or this
 //     Mac's own display for a PC set to show it (Paired PCs). It goes when
 //     the PC leaves for good; its windows come back to this Mac's screen;
-//   - one PC at a time (as before S2): one shared virtual display at the size
-//     chosen here, shown on whichever PC shows the display (DEVICES.md D4);
+//   - one PC at a time (as before S2): one shared virtual display, at the size
+//     of the PC it was made for, shown on whichever PC shows the display
+//     (DEVICES.md D4);
 //   - all screens share the encoder: they stream at the frame rate
 //     ScreenPlan allows together, at most what each PC's screen and the
 //     preset allow (FrameRate.choose, docs/SMOOTHNESS.md step 7);
@@ -27,7 +28,12 @@
 //     awake while PCs are connected (KeepAwake);
 //   - two monitors on one PC (SCREENS.md S6): its second monitor's connection
 //     gets a screen of its own (key "device#2"), placed beside its first as the
-//     PC's monitors are (arrangeSecondScreen).
+//     PC's monitors are (arrangeSecondScreen);
+//   - Extend or Mirror (mirrorsMac): each PC an extra screen, or every PC this
+//     Mac's own screen;
+//   - resolutions: a PC's screen offers several (ScreenPlan.resolutions). One
+//     chosen here or in System Settings → Displays applies at once, and the
+//     captures follow whatever macOS does to the displays (displaysChanged).
 // UI statistics are pulled once per second (diagnosticsTimer), never pushed per frame.
 // =============================================================================
 
@@ -53,6 +59,10 @@ struct ScreenInfo: Equatable, Identifiable {
     var rttMs: Double?          // S5: its PC's round trip
     var lossPercent: Double?    // S5: its PC's packet loss
     var mayControl = false      // S5: its PC may have the mouse and keyboard (Give …)
+    var resolutions: [ScreenSize] = []   // the sizes it offers (none: this Mac's own screen)
+    var automatic = ScreenSize(width: 0, height: 0)   // its PC's own size
+    var chosen: ScreenSize?     // the one the Mac's user chose (nil: automatic)
+    var mirrored = false        // System Settings mirrors it to another display now
     var running: Bool
     var encodedFps: Double
     var mbps: Double
@@ -108,6 +118,18 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Mirror (true): every PC shows this Mac's own screen. Extend (false): a
+    /// screen of its own, except the PCs set to show this Mac's (Paired PCs).
+    /// Applies at once; the PCs stay connected.
+    @Published var mirrorsMac = UserDefaults.standard.bool(forKey: "mirrorsMac") {
+        didSet {
+            guard mirrorsMac != oldValue else { return }
+            UserDefaults.standard.set(mirrorsMac, forKey: "mirrorsMac")
+            Log.info(.app, mirrorsMac ? "Mirror: every PC shows this Mac's screen" : "Extend: a screen of its own for each PC")
+            sender.setMirrorsMac(mirrorsMac)
+        }
+    }
+
     /// SCREENS.md S3: the mouse and keyboard are free after this many minutes
     /// without input from the PC that has them (0: never): F9 on another PC
     /// then takes them without asking
@@ -137,8 +159,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     @Published private(set) var keepingAwake = KeepAwake.Wanted()
     @Published private(set) var onBattery = KeepAwake.onBattery()
 
-    /// The size of a PC's screen when the PC does not say its own (an app
-    /// before S2), and of the shared screen with one PC at a time
+    /// The size of a PC's screen when the PC does not say its own (an app before S2)
     @Published var defaultScreenWidth = UserDefaults.standard.object(forKey: "defaultScreenWidth") as? Int ?? 1920 {
         didSet { saveDefaultSize() }
     }
@@ -167,13 +188,18 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     let pairingManager = PairingManager(directory: AppInstance.dataDirectory)
 
     /// This Mac's ID and name as PCs see them (DEVICES.md D2)
-    let identity = MacIdentity(directory: AppInstance.dataDirectory, computerName: AppInstance.computerName)
+    let identity: MacIdentity
+    /// The password a new PC may pair with (Settings); none: new PCs need the code
+    let password: AccessPassword
 
     override init() {
+        identity = MacIdentity(directory: AppInstance.dataDirectory, computerName: AppInstance.computerName)
+        password = AccessPassword(directory: AppInstance.dataDirectory, macId: identity.id)
         super.init()
         // Wire pairing manager to sender immediately so it's ready
         // before any connections arrive
         sender.pairingManager = pairingManager
+        sender.accessPassword = password
         sender.setIdentity(id: identity.id, name: identity.name)
         // D5: the first start, no PC paired yet: pairing is open until one is,
         // so the first pairing stays as simple as before
@@ -183,15 +209,30 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         }
         wireScreens()
         sender.setControlFreeAfter(Double(controlFreeAfterMinutes * 60))   // S3
+        sender.setMirrorsMac(mirrorsMac)
+        displayWatch.onChange = { [weak self] in self?.displaysChanged() }
 
         // ContentView only observes the engine; re-publish nested pairing
         // changes so a request appears the moment a receiver connects.
         pairingCancellable = pairingManager.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
-        identityCancellable = identity.objectWillChange
+        identityCancellable = identity.objectWillChange.merge(with: password.objectWillChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
+        // A PC waits for this Mac's user: the Dock icon bounces once while another app is in front
+        attentionCancellable = sender.$unknownAttempt.map { $0?.at }
+            .merge(with: pairingManager.$request.map { $0 == nil ? nil : Date() })
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                guard NSApp != nil, !NSApp.isActive else { return }
+                NSApp.requestUserAttention(.informationalRequest)
+            }
+        unknownCancellable = sender.$unknownAttempt.compactMap { $0?.name }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] name in self?.notifier.post("‘\(name)’ wants to connect. Open External Display to pair it.") }
         // The connection state and "moved to … — Move back" (D4) at once
         senderChangeCancellable = sender.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -220,6 +261,8 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
 
     private var pairingCancellable: AnyCancellable?
     private var identityCancellable: AnyCancellable?
+    private var attentionCancellable: AnyCancellable?
+    private var unknownCancellable: AnyCancellable?
     private var senderChangeCancellable: AnyCancellable?
     private var noticeCancellable: AnyCancellable?
     private var stateCancellable: AnyCancellable?
@@ -247,9 +290,28 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         Log.info(.app, "'\(screen.name)' \(on ? "mirrors this Mac's screen" : "shows a screen of its own")")
     }
 
-    /// The name this Mac shows for the PC ("" = its own name again)
+    /// The name this Mac shows for the PC ("" = its own name again): at once, also while it shows a screen
     func renamePC(_ deviceId: String, to name: String) {
         pairingManager.rename(deviceId: deviceId, to: name)
+        for s in streams.values where ScreenKey.device(of: s.target) == deviceId {
+            let base = pairingManager.pairedName(for: deviceId) ?? s.name
+            s.rename(ScreenKey.label(pairingManager.label(for: deviceId, name: base), key: s.target))
+        }
+        sender.namesChanged()
+        publishScreens()
+    }
+
+    /// The password new PCs may pair with. False: it will not do (PasswordPairing.problem). Main thread.
+    @discardableResult
+    func setPassword(_ text: String) -> Bool {
+        guard password.set(text) else { return false }
+        sender.passwordChanged()
+        return true
+    }
+
+    func removePassword() {
+        password.remove()
+        sender.passwordChanged()
     }
 
     /// Forget a PC: it must pair again, and it is disconnected at once
@@ -280,6 +342,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// Clipboard sync — bidirectional, with the PC that controls the Mac
     private var clipboardSync: ClipboardSync?
     private var sleepWakeObservers: [NSObjectProtocol] = []
+    private let displayWatch = DisplayWatch()
+    /// The resolutions the Mac's user chose, by screen key (kept between runs)
+    private var chosenSizes: [String: ScreenSize] = ScreenCaptureEngine.savedSizes()
     /// Restarts of a screen whose capture stopped by itself, by key
     private var restartAttempts: [String: Int] = [:]
     /// S5: screens whose capture stopped while the displays slept: started again when they wake
@@ -378,11 +443,11 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         if request.showsMacScreen {
             let bounds = CGDisplayBounds(macDisplayID)
             size = (Int(bounds.width), Int(bounds.height))
-        } else if multi {
+        } else if !multi, let shared = streams[key], case .own = shared.source {
+            size = shared.requestedSize   // the one screen goes from PC to PC as it is, with its windows
+        } else {
             size = ScreenPlan.size(pixelsWide: Int(request.caps?.pixelsWide ?? 0), pixelsHigh: Int(request.caps?.pixelsHigh ?? 0),
                                    scalePercent: Int(request.caps?.scalePercent ?? 0), fallback: defaultSize)
-        } else {
-            size = defaultSize
         }
         let source = screenSource(for: request, key: key, size: size)
 
@@ -404,8 +469,16 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             streams[key] = nil
         }
 
+        // The resolutions it offers, and the one chosen for it (one no longer offered: the PC's own)
+        var offered: [ScreenSize] = []
+        if case .own = source {
+            let automatic = ScreenSize(width: size.width, height: size.height)
+            offered = ScreenPlan.resolutions(automatic: automatic, pixelsWide: Int(request.caps?.pixelsWide ?? 0),
+                                             pixelsHigh: Int(request.caps?.pixelsHigh ?? 0))
+        }
         let stream = ScreenStream(key: key, name: request.name, target: request.deviceId, source: source, size: size,
-                                  preset: qualityPreset, sender: sender)
+                                  preset: qualityPreset, sender: sender, resolutions: offered,
+                                  chosenSize: chosenSizes[key].flatMap { offered.contains($0) ? $0 : nil })
         if let caps = request.caps { stream.apply(caps) }
         stream.onStopped = { [weak self] s, error in self?.captureStopped(s, error: error) }
         // S6: a PC's two screens share what it holds down (a drag from one to the
@@ -432,7 +505,10 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             self.updatePreview()
             self.publishScreens()
             self.arrangeSecondScreens()   // S6: a new display may have pushed one aside
-            DispatchQueue.main.async { self.isEncoding = true }
+            DispatchQueue.main.async {
+                self.isEncoding = true
+                self.displaysChanged()   // what changed while it started
+            }
         }
         publishScreens()
     }
@@ -474,6 +550,12 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// macOS may have moved the others). Main thread.
     private func arrangeSecondScreens() {
         for key in streams.keys where ScreenKey.monitor(of: key) == 1 { arrangeSecondScreen(of: ScreenKey.device(of: key)) }
+    }
+
+    /// Tests (the loopback's real mode): a screen's own display, and what it shows now
+    func displayForTests(_ key: String) -> (own: CGDirectDisplayID, captured: CGDirectDisplayID)? {
+        guard let s = streams[key], s.displayID != 0 else { return nil }
+        return (s.displayID, s.capturedID)
     }
 
     /// Tests (the loopback's real mode): each running screen's display, by screen key
@@ -624,6 +706,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             stream.requestKeyframe()
             self.updatePreview()
             self.publishScreens()
+            if stream.needsCapturingAgain { self.displaysChanged() }   // it changed again meanwhile
         }
     }
 
@@ -638,6 +721,54 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             Log.info(.capture, "The displays are awake: capturing '\(stream.name)' again")
             resume(stream)
         }
+    }
+
+    // ── Resolutions, and what System Settings does to the displays ──────────
+
+    private static let sizesKey = "screenSizes"
+
+    private static func savedSizes() -> [String: ScreenSize] {
+        guard let data = UserDefaults.standard.data(forKey: sizesKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: ScreenSize].self, from: data)) ?? [:]
+    }
+
+    private func keepSize(_ size: ScreenSize?, for key: String) {
+        guard chosenSizes[key] != size else { return }
+        chosenSizes[key] = size
+        if let data = try? JSONEncoder().encode(chosenSizes) { UserDefaults.standard.set(data, forKey: Self.sizesKey) }
+    }
+
+    /// "Resolution" of a PC's screen: nil = the PC's own size. At once: its
+    /// windows stay on it, its PC stays connected. Main thread.
+    func setResolution(_ size: ScreenSize?, for screen: ScreenInfo) {
+        guard let stream = streams[screen.id] else { return }
+        let ok = stream.setSize(size)   // then displaysChanged captures it at that size
+        if ok { keepSize(size, for: stream.key) }
+        Log.info(.display, "Resolution of '\(stream.name)': \(size?.text ?? "the PC's own")" + (ok ? "" : " (not possible now)"))
+        publishScreens()
+    }
+
+    /// macOS changed the displays: a resolution (chosen here or in System
+    /// Settings → Displays), mirroring on or off, a monitor in or out. Every
+    /// screen whose display shows something else now is captured again. Main thread.
+    private func displaysChanged() {
+        guard isCapturing else { return }
+        applyScreenSettings()   // this Mac's own screen may have another size
+        for stream in streams.values {
+            // A resolution chosen in System Settings: kept, as if chosen here
+            if case .own = stream.source, stream.isRunning, !stream.isMirrored, CGDisplayIsInMirrorSet(stream.displayID) == 0,
+               let now = VirtualDisplayManager.size(of: stream.displayID), now != stream.wantedSize {
+                Log.info(.display, "'\(stream.name)': \(now.text) in System Settings")
+                stream.sizeChosenElsewhere(now)
+                keepSize(stream.chosenSize, for: stream.key)
+            }
+            guard stream.needsCapturingAgain else { continue }
+            Log.info(.capture, "'\(stream.name)': its display changed"
+                     + (stream.isMirrored ? " (System Settings mirrors it)" : "") + ": captured again")
+            stream.encoderTooSlow = false   // step 7: another size, another verdict
+            resume(stream)
+        }
+        publishScreens()
     }
 
     // ── Frame rates: each screen's, and the shared encoder's (S2) ───────────
@@ -853,6 +984,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
                               lossPercent: numbers[s.target]?.lossPercent,
                               mayControl: connected[ScreenKey.device(of: s.target)] != nil
                                   && (pairingManager.permissions(for: ScreenKey.device(of: s.target))?.control ?? false),
+                              resolutions: s.resolutions,
+                              automatic: ScreenSize(width: s.requestedSize.width, height: s.requestedSize.height),
+                              chosen: s.chosenSize, mirrored: s.isMirrored,
                               running: s.isRunning, encodedFps: es.encodedFps, mbps: es.outputBitrateMbps)
         }.sorted { ($0.controls ? 0 : 1, $0.id == WatchPolicy.macScreenKey ? 1 : 0, $0.name)
                  < ($1.controls ? 0 : 1, $1.id == WatchPolicy.macScreenKey ? 1 : 0, $1.name) }

@@ -34,6 +34,9 @@ inline Bytes HmacSha256(const Bytes& key, const Bytes& data) { return HmacSha256
 /// RFC 5869 HKDF-SHA256 (extract + expand); empty result on failure
 Bytes Hkdf(const Bytes& ikm, const Bytes& salt, const std::string& info, size_t length);
 
+/// PBKDF2-HMAC-SHA256 (RFC 8018); empty on failure
+Bytes Pbkdf2Sha256(const std::string& password, const Bytes& salt, uint32_t rounds, size_t length);
+
 /// Comparison that takes the same time wherever the first difference is
 bool ConstantTimeEqual(const uint8_t* a, const uint8_t* b, size_t length);
 

@@ -36,6 +36,11 @@
 //   once; whenActive() calls back once macOS lists the display.
 // - A new display starts at its highest refresh rate, whatever the order of
 //   the modes: whenActive() switches it to the one asked for.
+//
+// Resolutions: a display has a mode for each size it offers (`sizes`, at 60
+// and 120 Hz), so its user changes its resolution without it being made again
+// (its windows stay on it) — in the app (setSize) or in System Settings →
+// Displays, which ScreenCaptureEngine notices and follows.
 // =============================================================================
 
 import Foundation
@@ -75,8 +80,9 @@ final class VirtualDisplayManager: ObservableObject {
 
     /// The CGVirtualDisplay: its only strong reference, so letting go removes it
     private var virtualDisplay: AnyObject?
-    /// The refresh rate asked for: applied once macOS lists the display
+    /// The refresh rate and the size asked for: applied once macOS lists the display
     private var wantedRefreshHz: Double = 60
+    private var wantedSize = ScreenSize(width: 1920, height: 1080)
 
     /// Dispatch queue for the display's events
     private static let displayQueue = DispatchQueue(label: "com.externaldisplay.virtualdisplay")
@@ -90,14 +96,18 @@ final class VirtualDisplayManager: ObservableObject {
     /// Main thread. Makes the display and returns at once: macOS lists it a
     /// fraction of a second later (whenActive). refreshHz: 120 for a stream at
     /// up to 120 FPS (step 7), else 60; both modes are offered, so
-    /// setRefreshRate() can switch later.
+    /// setRefreshRate() can switch later. sizes: every resolution it offers
+    /// (setSize, System Settings); it starts at width × height.
     @discardableResult
-    func createDisplay(width: Int, height: Int, refreshHz: Double = 60, identity: Identity? = nil) -> Bool {
+    func createDisplay(width: Int, height: Int, refreshHz: Double = 60, identity: Identity? = nil,
+                       sizes: [ScreenSize] = []) -> Bool {
         guard virtualDisplay == nil else {
             Log.debug(.display, "Already made")
             return false
         }
         let identity = identity ?? .legacy(width: width)
+        let first = ScreenSize(width: width, height: height)
+        let offered = [first] + sizes.filter { $0 != first }
         guard let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor"),
               let modeClass = NSClassFromString("CGVirtualDisplayMode"),
               let settingsClass = NSClassFromString("CGVirtualDisplaySettings"),
@@ -109,8 +119,8 @@ final class VirtualDisplayManager: ObservableObject {
         var madeID: CGDirectDisplayID = 0
         let made: AnyObject? = autoreleasepool {
             guard let descriptor = Self.make(descriptorClass) else { return nil }
-            descriptor.setValue(width as NSNumber, forKey: "maxPixelsWide")
-            descriptor.setValue(height as NSNumber, forKey: "maxPixelsHigh")
+            descriptor.setValue((offered.map(\.width).max() ?? width) as NSNumber, forKey: "maxPixelsWide")
+            descriptor.setValue((offered.map(\.height).max() ?? height) as NSNumber, forKey: "maxPixelsHigh")
             descriptor.setValue(identity.name as NSString, forKey: "name")
             descriptor.setValue(identity.product as NSNumber, forKey: "productID")
             descriptor.setValue(identity.vendor as NSNumber, forKey: "vendorID")
@@ -126,7 +136,9 @@ final class VirtualDisplayManager: ObservableObject {
             guard let display = Self.make(displayClass, initWith: descriptor) else { return nil }
             if let settings = Self.make(settingsClass) {
                 let rates = refreshHz > 60 ? [refreshHz, 60.0] : [60.0, 120.0]
-                let modes = rates.compactMap { Self.mode(modeClass, width, height, $0) }
+                let modes = offered.flatMap { size in
+                    rates.compactMap { Self.mode(modeClass, size.width, size.height, $0) }
+                }
                 if modes.isEmpty { Log.warning(.display, "Could not make a display mode; going on without") }
                 settings.setValue(modes, forKey: "modes")
                 _ = display.perform(NSSelectorFromString("applySettings:"), with: settings)
@@ -151,6 +163,7 @@ final class VirtualDisplayManager: ObservableObject {
         }
         virtualDisplay = display
         wantedRefreshHz = refreshHz
+        wantedSize = first
         self.identity = identity
         self.width = width
         self.height = height
@@ -171,7 +184,7 @@ final class VirtualDisplayManager: ObservableObject {
         func check() {
             guard isActive, virtualDisplayID != 0 else { return done(false) }
             if Self.activeDisplayIDs().contains(virtualDisplayID) {
-                refreshHz = Self.switchRefresh(of: virtualDisplayID, to: wantedRefreshHz)
+                refreshHz = Self.switchMode(of: virtualDisplayID, to: wantedSize, hz: wantedRefreshHz)
                 return done(true)
             }
             guard CACurrentMediaTime() - started < timeout else {
@@ -205,8 +218,27 @@ final class VirtualDisplayManager: ObservableObject {
     func setRefreshRate(_ hz: Double) -> Double {
         wantedRefreshHz = hz
         guard isActive, virtualDisplayID != 0 else { return refreshHz }
-        refreshHz = Self.switchRefresh(of: virtualDisplayID, to: hz)
+        refreshHz = Self.switchMode(of: virtualDisplayID, to: nil, hz: hz)
         return refreshHz
+    }
+
+    /// Main thread. Another of its resolutions: its windows stay on it. False
+    /// when it does not offer that size (or macOS refused).
+    @discardableResult
+    func setSize(_ size: ScreenSize) -> Bool {
+        wantedSize = size
+        guard isActive, virtualDisplayID != 0 else { return false }
+        refreshHz = Self.switchMode(of: virtualDisplayID, to: size, hz: wantedRefreshHz)
+        guard let now = Self.size(of: virtualDisplayID), now == size else { return false }
+        width = size.width
+        height = size.height
+        return true
+    }
+
+    /// A display's size in points now (the resolution chosen), nil when macOS does not list it
+    static func size(of id: CGDirectDisplayID) -> ScreenSize? {
+        guard let mode = CGDisplayCopyDisplayMode(id) else { return nil }
+        return ScreenSize(width: mode.width, height: mode.height)
     }
 
     /// The refresh rate a display runs at (0: unknown)
@@ -214,28 +246,32 @@ final class VirtualDisplayManager: ObservableObject {
         CGDisplayCopyDisplayMode(id)?.refreshRate ?? 0
     }
 
-    /// Switch `id` to the mode of the same size at `hz`, if it has one
-    private static func switchRefresh(of id: CGDirectDisplayID, to hz: Double) -> Double {
+    /// Switch `id` to `size` (nil: the size it has) at `hz`; a mode it does not
+    /// have: the size at another rate, else it stays. The rate in effect after.
+    private static func switchMode(of id: CGDirectDisplayID, to size: ScreenSize?, hz: Double) -> Double {
         guard let current = CGDisplayCopyDisplayMode(id) else { return 0 }
-        if abs(current.refreshRate - hz) < 1 { return current.refreshRate }
+        let wanted = size ?? ScreenSize(width: current.width, height: current.height)
+        let sameSize = current.width == wanted.width && current.height == wanted.height
+        if sameSize && abs(current.refreshRate - hz) < 1 { return current.refreshRate }
         let modes = (CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode]) ?? []
-        guard let mode = modes.first(where: {
-            $0.width == current.width && $0.height == current.height && abs($0.refreshRate - hz) < 1
-        }) else {
-            Log.warning(.display, "No \(Int(hz)) Hz mode (this display offers "
+        let right = modes.filter { $0.width == wanted.width && $0.height == wanted.height }
+        guard let mode = right.first(where: { abs($0.refreshRate - hz) < 1 }) ?? (sameSize ? nil : right.first) else {
+            Log.warning(.display, "No \(wanted.width)×\(wanted.height) mode at \(Int(hz)) Hz (this display offers "
                         + modes.map { "\($0.width)×\($0.height) @ \(Int($0.refreshRate)) Hz" }.joined(separator: ", ")
-                        + "): staying at \(Int(current.refreshRate)) Hz")
+                        + "): staying at \(current.width)×\(current.height), \(Int(current.refreshRate)) Hz")
             return current.refreshRate
         }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return current.refreshRate }
         CGConfigureDisplayWithDisplayMode(config, id, mode, nil)
         guard CGCompleteDisplayConfiguration(config, .forSession) == .success else {
-            Log.warning(.display, "Could not switch to \(Int(hz)) Hz: staying at \(Int(current.refreshRate)) Hz")
+            Log.warning(.display, "Could not switch to \(wanted.width)×\(wanted.height), \(Int(hz)) Hz: staying at "
+                        + "\(current.width)×\(current.height), \(Int(current.refreshRate)) Hz")
             return current.refreshRate
         }
         let now = refreshRate(of: id)
-        Log.info(.display, "Refresh rate \(Int(current.refreshRate)) → \(Int(now.rounded())) Hz")
+        Log.info(.display, sameSize ? "Refresh rate \(Int(current.refreshRate)) → \(Int(now.rounded())) Hz"
+                 : "Resolution \(current.width)×\(current.height) → \(wanted.width)×\(wanted.height), \(Int(now.rounded())) Hz")
         return now
     }
 

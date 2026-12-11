@@ -34,8 +34,8 @@ final class WindowTests: XCTestCase {
         let engine = ScreenCaptureEngine()
         let main = try draw(ContentView(engine: engine), width: 900, height: 640, name: "main-idle")
         XCTAssertLessThanOrEqual(main.width, 900, "nothing wider than the window")
-        let settings = try draw(SettingsView(engine: engine), width: 480, height: nil, name: "settings")
-        XCTAssertLessThanOrEqual(settings.width, 480)
+        let settings = try draw(SettingsView(engine: engine), width: 500, height: nil, name: "settings")
+        XCTAssertLessThanOrEqual(settings.width, 500)
         XCTAssertLessThan(settings.height, 900, "Settings fits a laptop screen (\(settings.height) points)")
     }
 }

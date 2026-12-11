@@ -46,7 +46,7 @@ struct PairedPCsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("The mouse and keyboard are free after")
-                    Picker("Free after", selection: $engine.controlFreeAfterMinutes) {
+                    Picker("Free after", selection: $engine.controlFreeAfterMinutes.later()) {
                         Text("1 minute").tag(1)
                         Text("2 minutes").tag(2)
                         Text("5 minutes").tag(5)

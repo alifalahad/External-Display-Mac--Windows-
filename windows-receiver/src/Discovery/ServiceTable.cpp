@@ -44,6 +44,8 @@ TxtInfo ParseTxt(const std::vector<std::string>& strings) {
             const bool digits = !value.empty() && value.size() <= 3 &&
                                 std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
             if (digits) info.protocol = value;
+        } else if (key == "pw") {
+            info.password = value == "1";
         }
     }
     return info;
