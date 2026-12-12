@@ -41,6 +41,15 @@
 // and 120 Hz), so its user changes its resolution without it being made again
 // (its windows stay on it) — in the app (setSize) or in System Settings →
 // Displays, which ScreenCaptureEngine notices and follows.
+//
+// Retina (ROADMAP R12): with `hiDPI` on, macOS offers every size both at one
+// pixel a point and as Retina (twice the pixels each way), as long as the
+// Retina pixels fit the descriptor's maxPixels (measured with
+// `tools/screens-bench.sh sharpness screen`: the modes are handed over in
+// points; a Retina 1920×1080 needs maxPixels 3840×2160, and macOS refuses to
+// switch to a Retina 3840×2160). Its Retina modes are listed only with
+// kCGDisplayShowDuplicateLowResolutionModes. A size asked for `retina` gets
+// its Retina mode when there is one, else its 1× mode.
 // =============================================================================
 
 import Foundation
@@ -83,6 +92,7 @@ final class VirtualDisplayManager: ObservableObject {
     /// The refresh rate and the size asked for: applied once macOS lists the display
     private var wantedRefreshHz: Double = 60
     private var wantedSize = ScreenSize(width: 1920, height: 1080)
+    private var wantedRetina = false
 
     /// Dispatch queue for the display's events
     private static let displayQueue = DispatchQueue(label: "com.externaldisplay.virtualdisplay")
@@ -97,10 +107,12 @@ final class VirtualDisplayManager: ObservableObject {
     /// fraction of a second later (whenActive). refreshHz: 120 for a stream at
     /// up to 120 FPS (step 7), else 60; both modes are offered, so
     /// setRefreshRate() can switch later. sizes: every resolution it offers
-    /// (setSize, System Settings); it starts at width × height.
+    /// (setSize, System Settings); it starts at width × height, as Retina when
+    /// `retina` (R12). retinaSizes: the sizes also offered as Retina (their
+    /// pixels set maxPixels).
     @discardableResult
     func createDisplay(width: Int, height: Int, refreshHz: Double = 60, identity: Identity? = nil,
-                       sizes: [ScreenSize] = []) -> Bool {
+                       sizes: [ScreenSize] = [], retina: Bool = false, retinaSizes: [ScreenSize] = []) -> Bool {
         guard virtualDisplay == nil else {
             Log.debug(.display, "Already made")
             return false
@@ -116,11 +128,12 @@ final class VirtualDisplayManager: ObservableObject {
             return false
         }
 
+        let maxPixels = Self.maxPixels(offered: offered, retina: (retina ? [first] : []) + retinaSizes)
         var madeID: CGDirectDisplayID = 0
         let made: AnyObject? = autoreleasepool {
             guard let descriptor = Self.make(descriptorClass) else { return nil }
-            descriptor.setValue((offered.map(\.width).max() ?? width) as NSNumber, forKey: "maxPixelsWide")
-            descriptor.setValue((offered.map(\.height).max() ?? height) as NSNumber, forKey: "maxPixelsHigh")
+            descriptor.setValue(maxPixels.width as NSNumber, forKey: "maxPixelsWide")
+            descriptor.setValue(maxPixels.height as NSNumber, forKey: "maxPixelsHigh")
             descriptor.setValue(identity.name as NSString, forKey: "name")
             descriptor.setValue(identity.product as NSNumber, forKey: "productID")
             descriptor.setValue(identity.vendor as NSNumber, forKey: "vendorID")
@@ -141,6 +154,8 @@ final class VirtualDisplayManager: ObservableObject {
                 }
                 if modes.isEmpty { Log.warning(.display, "Could not make a display mode; going on without") }
                 settings.setValue(modes, forKey: "modes")
+                // R12: every size also as Retina, where its pixels fit maxPixels
+                settings.setValue(1 as NSNumber, forKey: "hiDPI")
                 _ = display.perform(NSSelectorFromString("applySettings:"), with: settings)
             }
             let idSelector = NSSelectorFromString("displayID")
@@ -164,16 +179,32 @@ final class VirtualDisplayManager: ObservableObject {
         virtualDisplay = display
         wantedRefreshHz = refreshHz
         wantedSize = first
+        wantedRetina = retina
         self.identity = identity
         self.width = width
         self.height = height
         self.virtualDisplayID = madeID
         self.isActive = true
         self.errorMessage = nil
-        Log.info(.display, "Created '\(identity.name)': \(width)×\(height), ID \(madeID), serial "
-                 + String(identity.serial, radix: 16))
+        Log.info(.display, "Created '\(identity.name)': \(width)×\(height)" + (retina ? " (Retina)" : "")
+                 + ", ID \(madeID), serial " + String(identity.serial, radix: 16)
+                 + ", up to \(maxPixels.width)×\(maxPixels.height) pixels")
         return true
     }
+
+    /// The descriptor's largest picture: the largest size offered, and twice
+    /// each Retina size (R12), within what macOS switches to (a Retina
+    /// 3840×2160 it refuses: then that size stays 1×)
+    static func maxPixels(offered: [ScreenSize], retina: [ScreenSize]) -> ScreenSize {
+        let doubled = retina.map { ScreenSize(width: $0.width * 2, height: $0.height * 2) }
+            .filter { $0.width <= retinaLimit.width && $0.height <= retinaLimit.height }
+        let all = offered + doubled
+        return ScreenSize(width: all.map(\.width).max() ?? 1920, height: all.map(\.height).max() ?? 1080)
+    }
+
+    /// The largest Retina picture asked for (macOS switched to a Retina
+    /// 1920×1080, 3840×2160 pixels, and refused a Retina 3840×2160)
+    static let retinaLimit = ScreenSize(width: 5120, height: 2880)
 
     /// Main thread. `done(true)` once macOS lists the display (and its refresh
     /// rate is the one asked for), `done(false)` after `timeout` seconds or if
@@ -184,7 +215,7 @@ final class VirtualDisplayManager: ObservableObject {
         func check() {
             guard isActive, virtualDisplayID != 0 else { return done(false) }
             if Self.activeDisplayIDs().contains(virtualDisplayID) {
-                refreshHz = Self.switchMode(of: virtualDisplayID, to: wantedSize, hz: wantedRefreshHz)
+                refreshHz = Self.switchMode(of: virtualDisplayID, to: wantedSize, retina: wantedRetina, hz: wantedRefreshHz)
                 return done(true)
             }
             guard CACurrentMediaTime() - started < timeout else {
@@ -218,17 +249,19 @@ final class VirtualDisplayManager: ObservableObject {
     func setRefreshRate(_ hz: Double) -> Double {
         wantedRefreshHz = hz
         guard isActive, virtualDisplayID != 0 else { return refreshHz }
-        refreshHz = Self.switchMode(of: virtualDisplayID, to: nil, hz: hz)
+        refreshHz = Self.switchMode(of: virtualDisplayID, to: nil, retina: wantedRetina, hz: hz)
         return refreshHz
     }
 
-    /// Main thread. Another of its resolutions: its windows stay on it. False
-    /// when it does not offer that size (or macOS refused).
+    /// Main thread. Another of its resolutions, as Retina when `retina` and
+    /// offered (R12): its windows stay on it. False when it does not offer
+    /// that size (or macOS refused).
     @discardableResult
-    func setSize(_ size: ScreenSize) -> Bool {
+    func setSize(_ size: ScreenSize, retina: Bool = false) -> Bool {
         wantedSize = size
+        wantedRetina = retina
         guard isActive, virtualDisplayID != 0 else { return false }
-        refreshHz = Self.switchMode(of: virtualDisplayID, to: size, hz: wantedRefreshHz)
+        refreshHz = Self.switchMode(of: virtualDisplayID, to: size, retina: retina, hz: wantedRefreshHz)
         guard let now = Self.size(of: virtualDisplayID), now == size else { return false }
         width = size.width
         height = size.height
@@ -241,37 +274,44 @@ final class VirtualDisplayManager: ObservableObject {
         return ScreenSize(width: mode.width, height: mode.height)
     }
 
+    /// A display's picture in pixels now: twice its points each way for a
+    /// Retina mode (R12), nil when macOS does not list it
+    static func pixelSize(of id: CGDirectDisplayID) -> ScreenSize? {
+        guard let mode = CGDisplayCopyDisplayMode(id) else { return nil }
+        return ScreenSize(width: mode.pixelWidth, height: mode.pixelHeight)
+    }
+
     /// The refresh rate a display runs at (0: unknown)
     static func refreshRate(of id: CGDirectDisplayID) -> Double {
         CGDisplayCopyDisplayMode(id)?.refreshRate ?? 0
     }
 
-    /// Switch `id` to `size` (nil: the size it has) at `hz`; a mode it does not
-    /// have: the size at another rate, else it stays. The rate in effect after.
-    private static func switchMode(of id: CGDirectDisplayID, to size: ScreenSize?, hz: Double) -> Double {
+    /// Switch `id` to `size` (nil: the size it has) at `hz`, as Retina when
+    /// `retina` and offered (DisplayModeChoice). The rate in effect after.
+    private static func switchMode(of id: CGDirectDisplayID, to size: ScreenSize?, retina: Bool, hz: Double) -> Double {
         guard let current = CGDisplayCopyDisplayMode(id) else { return 0 }
         let wanted = size ?? ScreenSize(width: current.width, height: current.height)
-        let sameSize = current.width == wanted.width && current.height == wanted.height
-        if sameSize && abs(current.refreshRate - hz) < 1 { return current.refreshRate }
-        let modes = (CGDisplayCopyAllDisplayModes(id, nil) as? [CGDisplayMode]) ?? []
-        let right = modes.filter { $0.width == wanted.width && $0.height == wanted.height }
-        guard let mode = right.first(where: { abs($0.refreshRate - hz) < 1 }) ?? (sameSize ? nil : right.first) else {
-            Log.warning(.display, "No \(wanted.width)×\(wanted.height) mode at \(Int(hz)) Hz (this display offers "
-                        + modes.map { "\($0.width)×\($0.height) @ \(Int($0.refreshRate)) Hz" }.joined(separator: ", ")
-                        + "): staying at \(current.width)×\(current.height), \(Int(current.refreshRate)) Hz")
+        // Retina modes are listed only with the low-resolution duplicates
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let modes = (CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode]) ?? []
+        let facts = modes.map(DisplayModeChoice.Facts.init)
+        guard let index = DisplayModeChoice.pick(facts, size: wanted, retina: retina, hz: hz) else {
+            Log.warning(.display, "No \(wanted.width)×\(wanted.height) mode (this display offers "
+                        + Set(facts.map(\.text)).sorted().joined(separator: ", ")
+                        + "): staying at \(DisplayModeChoice.Facts(current).text)")
             return current.refreshRate
         }
+        let mode = modes[index]
+        if DisplayModeChoice.Facts(current) == facts[index] { return current.refreshRate }
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return current.refreshRate }
         CGConfigureDisplayWithDisplayMode(config, id, mode, nil)
         guard CGCompleteDisplayConfiguration(config, .forSession) == .success else {
-            Log.warning(.display, "Could not switch to \(wanted.width)×\(wanted.height), \(Int(hz)) Hz: staying at "
-                        + "\(current.width)×\(current.height), \(Int(current.refreshRate)) Hz")
+            Log.warning(.display, "Could not switch to \(facts[index].text): staying at \(DisplayModeChoice.Facts(current).text)")
             return current.refreshRate
         }
         let now = refreshRate(of: id)
-        Log.info(.display, sameSize ? "Refresh rate \(Int(current.refreshRate)) → \(Int(now.rounded())) Hz"
-                 : "Resolution \(current.width)×\(current.height) → \(wanted.width)×\(wanted.height), \(Int(now.rounded())) Hz")
+        Log.info(.display, "\(DisplayModeChoice.Facts(current).text) → \(facts[index].text)")
         return now
     }
 
@@ -316,5 +356,57 @@ final class VirtualDisplayManager: ObservableObject {
     private func setError(_ message: String) {
         Log.error(.display, message)
         errorMessage = message
+    }
+}
+
+/// Which of a display's modes to switch to (R12), as pure rules (tested)
+enum DisplayModeChoice {
+    /// What matters of a CGDisplayMode
+    struct Facts: Equatable {
+        var width: Int, height: Int          // points
+        var pixelWidth: Int, pixelHeight: Int
+        var hz: Double
+
+        init(width: Int, height: Int, pixelWidth: Int, pixelHeight: Int, hz: Double) {
+            self.width = width
+            self.height = height
+            self.pixelWidth = pixelWidth
+            self.pixelHeight = pixelHeight
+            self.hz = hz
+        }
+
+        init(_ mode: CGDisplayMode) {
+            self.init(width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth,
+                      pixelHeight: mode.pixelHeight, hz: mode.refreshRate)
+        }
+
+        var isRetina: Bool { pixelWidth >= 2 * width && pixelHeight >= 2 * height }
+
+        /// "1536×864 Retina @ 60 Hz"
+        var text: String { "\(width)×\(height)" + (isRetina ? " Retina" : "") + " @ \(Int(hz.rounded())) Hz" }
+
+        static func == (a: Facts, b: Facts) -> Bool {
+            a.width == b.width && a.height == b.height && a.pixelWidth == b.pixelWidth
+                && a.pixelHeight == b.pixelHeight && abs(a.hz - b.hz) < 1
+        }
+    }
+
+    /// The mode for `size` (points): Retina when `retina` and offered, else
+    /// one pixel a point (else whatever it has of that size); at `hz` when
+    /// offered, else another rate. nil: no mode of that size.
+    static func pick(_ modes: [Facts], size: ScreenSize, retina: Bool, hz: Double) -> Int? {
+        let sized = modes.indices.filter { modes[$0].width == size.width && modes[$0].height == size.height }
+        func kind(_ i: Int) -> Int {   // 0 best
+            let m = modes[i]
+            if retina { return m.isRetina ? 0 : m.pixelWidth == m.width ? 1 : 2 }
+            return m.pixelWidth == m.width ? 0 : m.isRetina ? 2 : 1
+        }
+        return sized.min { a, b in
+            let ka = kind(a), kb = kind(b)
+            if ka != kb { return ka < kb }
+            let ra = abs(modes[a].hz - hz) < 1 ? 0 : 1, rb = abs(modes[b].hz - hz) < 1 ? 0 : 1
+            if ra != rb { return ra < rb }
+            return a < b
+        }
     }
 }

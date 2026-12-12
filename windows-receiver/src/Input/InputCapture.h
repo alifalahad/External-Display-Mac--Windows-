@@ -18,15 +18,12 @@ public:
 
     void setSendCallback(SendCallback cb) { m_sendCallback = std::move(cb); }
 
-    /// Set the video dimensions for coordinate mapping
-    void setVideoDimensions(uint32_t w, uint32_t h) { m_videoW = w; m_videoH = h; }
-
     /// Enable/disable input capture
     void setEnabled(bool enabled) { m_enabled = enabled; }
 
-    /// Stream width / height: mouse positions are mapped through the
-    /// letterboxed video rectangle, not the whole window (0 = whole window)
-    void setVideoAspect(float aspect) { m_videoAspect = aspect; }
+    /// The stream's size in pixels: mouse positions are mapped through the
+    /// rectangle the renderer draws into, not the whole window (0 = whole window)
+    void setVideoSize(uint32_t w, uint32_t h) { m_videoW = static_cast<float>(w); m_videoH = static_cast<float>(h); }
     bool isEnabled() const { return m_enabled; }
 
     // ── Input event handlers (called from WndProc) ──────────────────────────
@@ -55,9 +52,8 @@ private:
     void normalizeCoords(int wx, int wy, int ww, int wh, float& outX, float& outY);
 
     SendCallback m_sendCallback;
-    uint32_t m_videoW = 0, m_videoH = 0;
     bool m_enabled = false;
-    float m_videoAspect = 0.0f;
+    float m_videoW = 0.0f, m_videoH = 0.0f;
 
     // Mouse move throttle (max 120 events/sec)
     std::chrono::steady_clock::time_point m_lastMouseMove;

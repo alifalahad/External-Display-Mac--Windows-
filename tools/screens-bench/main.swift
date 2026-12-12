@@ -1151,6 +1151,7 @@ let usage = """
     screens-bench capture <screens> <W>x<H> <seconds>
     screens-bench control
     screens-bench peek | windows | sleep
+    screens-bench sharpness codec|speed|screen|latency
     Options: --out=<results file>  --csv=<file> (capture: one row a second)
     """
 
@@ -1183,6 +1184,16 @@ case "fullscreen":    // the Dock in full screen, resolutions, mirroring
     runFullScreen()
 case "dockhold":      // which motion at the bottom brings the Dock to a PC's screen
     runDockHold()
+case "sharpness":     // ROADMAP R12: how sharp text reaches a PC
+    let shots = positional.dropFirst(2).first { $0.hasPrefix("shots=") }.map { String($0.dropFirst(6)) }
+        ?? (outPath.map { ($0 as NSString).deletingPathExtension + "-shots" } ?? "sharpness-shots")
+    switch positional.count > 1 ? positional[1] : "" {
+    case "codec": runSharpnessCodec(shots: shots)
+    case "speed": runSharpnessSpeed()
+    case "screen": runSharpnessScreen(shots: shots)
+    case "latency": runSharpnessLatency()
+    default: print("screens-bench sharpness codec|speed|screen|latency [shots=<folder>]"); exit(1)
+    }
 default:
     print(usage)
     exit(1)

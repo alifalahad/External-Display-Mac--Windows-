@@ -954,7 +954,8 @@ std::string ReceiverApp::endSession() {
     streamWidth_ = streamHeight_ = 0;
     videoColorKnown_ = false;
     renderer_->ClearVideoFrame();
-    window_.SetVideoAspectRatio(0);
+    window_.SetVideoSize(0, 0);
+    if (input_) input_->setVideoSize(0, 0);
 
     // The next Mac's pointer images are made afresh
     pointer_ = PointerModel();
@@ -1462,9 +1463,8 @@ void ReceiverApp::handleStreamRestart() {
     restartDecoder(w, h);
     renderer_->SetVideoColor(videoColor_, h);   // "unspecified" depends on the height
     if (h > 0) {
-        float aspect = static_cast<float>(w) / static_cast<float>(h);
-        window_.SetVideoAspectRatio(aspect);
-        if (input_) input_->setVideoAspect(aspect);
+        window_.SetVideoSize(w, h);        // R12: drawn 1:1 when it fits, clicks mapped the same way
+        if (input_) input_->setVideoSize(w, h);
     }
     forceRender_ = true;
 }
@@ -1803,11 +1803,10 @@ void ReceiverApp::updatePointer() {
     pointer_.setForwarding(input_ && input_->isEnabled());
 
     const int w = window_.GetWidth(), h = window_.GetHeight();
-    const float aspect = window_.GetVideoAspectRatio();
     int mx = 0, my = 0;
     if (window_.TakeMouseMove(mx, my)) {
         float u = 0, v = 0;
-        WindowToVideo(mx, my, w, h, aspect, u, v);
+        WindowToVideo(mx, my, w, h, window_.GetVideoWidth(), window_.GetVideoHeight(), u, v);
         pointer_.onLocalMove(u, v);
     }
 
@@ -1819,7 +1818,7 @@ void ReceiverApp::updatePointer() {
     // Windows' own pointer, wearing the Mac's image
     HCURSOR retired = nullptr;
     if (view == PointerView::MacShape && shape) {
-        const PointerPlacement place = PlacePointer(*shape, 0, 0, w, h, aspect, streamWidth_);
+        const PointerPlacement place = PlacePointer(*shape, 0, 0, w, h, streamWidth_, streamHeight_);
         if (!macCursor_ || macCursorShapeId_ != shape->id || macCursorW_ != place.width ||
             macCursorH_ != place.height) {
             std::vector<uint8_t> pixels = ResampleBgra(shape->bgra, shape->width, shape->height,
@@ -1844,7 +1843,7 @@ void ReceiverApp::updatePointer() {
     // The pointer we draw: where the Mac says it is
     if (streaming && shape && pointer_.drawPointer()) {
         const PointerPosition mac = pointer_.macPosition();
-        const PointerPlacement place = PlacePointer(*shape, mac.x, mac.y, w, h, aspect, streamWidth_);
+        const PointerPlacement place = PlacePointer(*shape, mac.x, mac.y, w, h, streamWidth_, streamHeight_);
         if (spriteShapeId_ != shape->id || spriteW_ != place.width || spriteH_ != place.height) {
             std::vector<uint8_t> pixels = ResampleBgra(shape->bgra, shape->width, shape->height,
                                                        place.width, place.height);
@@ -1886,13 +1885,19 @@ void ReceiverApp::updateOverlay(int64_t nowUs) {
     if (receiver_) {
         in.sync = receiver_->clockEstimate();
         in.mac = receiver_->senderStats();
-        wchar_t line[256];
+        wchar_t line[320];
         const std::wstring colour = WidenUtf8(VideoColorName(videoColor_, streamHeight_));
-        swprintf(line, 256, L"%ls%ls %ux%u, %ls -> window %dx%d at %d%%\n"
+        // R12: "1:1" when the Mac sends this screen's own pixels (sharp), else how much it is scaled
+        wchar_t shown[48] = L"";
+        if (renderer_->HasVideoFrame() && streamWidth_ > 0) {
+            if (renderer_->VideoShownOneToOne()) swprintf(shown, 48, L"1:1");
+            else swprintf(shown, 48, L"scaled x%.2f", renderer_->VideoShownWidth() / static_cast<float>(streamWidth_));
+        }
+        swprintf(line, 320, L"%ls%ls %ux%u, %ls -> window %dx%d at %d%%%ls%ls\n"
                             L"Pointer %ls (F4)  present %ls (F5)",
                  StateName(receiver_->getState()), receiver_->isSecure() ? L" (encrypted)" : L"",
                  streamWidth_, streamHeight_, colour.c_str(), window_.GetWidth(), window_.GetHeight(),
-                 MulDiv(100, static_cast<int>(window_.GetDpi()), 96),
+                 MulDiv(100, static_cast<int>(window_.GetDpi()), 96), shown[0] ? L", " : L"", shown,
                  localPointerWanted_ && renderer_->CanDrawPointer() ? L"drawn here" : L"in the video",
                  renderer_->PresentsImmediately() ? L"at once" : L"on refresh");
         in.connection = std::wstring(line) + L"\nMouse and keyboard: " + WidenUtf8(controlOverlayText());   // S3

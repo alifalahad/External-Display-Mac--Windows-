@@ -13,7 +13,7 @@
 void InputCapture::normalizeCoords(int wx, int wy, int ww, int wh,
                                     float& outX, float& outY) {
     // Through the same letterbox/pillarbox rectangle the renderer draws into
-    WindowToVideo(wx, wy, ww, wh, m_videoAspect, outX, outY);
+    WindowToVideo(wx, wy, ww, wh, m_videoW, m_videoH, outX, outY);
 }
 
 uint32_t InputCapture::getModifiers() const {

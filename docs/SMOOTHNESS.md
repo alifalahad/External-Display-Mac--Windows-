@@ -264,7 +264,9 @@ frame and the ones after it.
   keyframe re-encodes. Lowering it (the earlier plan) could only cause stalls.
 - Later, for quality rather than speed: capture runs at the display's size in points, so on a
   Retina-style virtual display text is captured at 1×. Capturing at pixel size would be sharper
-  and cost more bitrate.
+  and cost more bitrate. *Done in [ROADMAP R12](../ROADMAP.md#r12--retina-hidpi-virtual-display--done-111):
+  a PC's screen is drawn as Retina and captured at the PC's own pixels, where that costs no
+  frames.*
 
 **Check.**
 - Measured on this M2 (synthetic 1080p frames at 60 FPS, the app's encoder settings):
@@ -492,7 +494,9 @@ shows. Motion is also twice as smooth.
   - the **High** preset (Balanced stays at 60, Battery Saver at 30);
   - a PC screen at 119 Hz or more (144 Hz gets 120; a 48 Hz power-saving panel still gets 60);
   - a captured display that refreshes at 120 Hz. The virtual display now has a 120 Hz and a 60 Hz
-    mode, and High switches it to 120 Hz;
+    mode, and High switches it to 120 Hz (since ROADMAP R12 Balanced too, for its 60 FPS: a
+    change waits half as long before it is drawn and captured, 13–14 ms instead of 21–23 on an
+    M2; Battery Saver stays at 60 Hz);
   - an **encoder that keeps up** at this size (`EncoderLoad`). Every encode call and every output
     is timed. If it falls behind for two seconds in a row, the stream drops to 60 FPS at this
     size and the log says why.

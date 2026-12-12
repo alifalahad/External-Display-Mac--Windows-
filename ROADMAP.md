@@ -58,7 +58,7 @@ the .exe), the Mac's `sender.log` (menu 🔍 → Show Log), and what you saw.
 | R10 | Windows: tray icon, settings window, start with Windows | no command-line options needed | M | — |
 | R11 | Control Center button *(optional)* | one click in Control Center | L | macOS 26 or newer |
 | **D — Sharper picture** | | | | |
-| R12 | Retina (HiDPI) virtual display | text as sharp as on the Mac's own screen | M | — |
+| R12 | Retina (HiDPI) virtual display — **done (1.1.1)** | text as sharp as on the Mac's own screen | M | — |
 | R13 | HEVC (H.265) option | about the same picture with less data: steadier on weak Wi-Fi | M | the PC's HEVC support (often built in) |
 | R14 | Sharper coloured text (4:4:4) — research first *(optional)* | 4:2:0 video blurs the edges of coloured text | L | — |
 | **E — More features** | | | | |
@@ -290,7 +290,7 @@ an unsigned or ad-hoc-signed app.
 
 ## D — Sharper picture
 
-### R12 — Retina (HiDPI) virtual display
+### R12 — Retina (HiDPI) virtual display — done (1.1.1)
 
 **Prompt:** `Start R12`
 
@@ -306,6 +306,40 @@ renders at twice the pixels.
 
 **Done when.** On a high-resolution PC, text looks like the Mac's own screen at the chosen size.
 The latency and bitrate cost are measured.
+
+**Done (2026-12-12).** Why text had got softer: since [SCREENS.md](SCREENS.md) S2 a PC's screen
+had one pixel a point, at the PC's logical size. A 1920×1080 PC at 125 % got 1536×864 pixels,
+and the PC stretched them by 1.25 with a bilinear filter.
+- **The PC's screen is drawn as Retina** whenever the PC shows more pixels than it has points
+  (any Windows scale above 100 %). 1536×864 points are drawn with 3072×1728 pixels, as macOS's
+  own scaled resolutions are on a Mac's built-in display.
+- **It is streamed at the PC's own pixels.** ScreenCaptureKit scales the Retina picture to
+  1920×1080, and the PC shows it 1:1. The F2 overlay says `1:1`.
+- **Mirror** fits this Mac's display into the PC's pixels from its Retina picture. A 1920×1243
+  Mac on a 1920×1080 PC is 1670×1080, shown 1:1 between bars, instead of 1920×1242 shrunk by
+  the PC. Optimized for the PC, the PC's screen leads as Retina, so this Mac's display shows a
+  Retina picture too.
+- **The PC draws a picture of its own size 1:1, on whole pixels.** Before, a fit by aspect alone
+  could give 1919.99 or an offset of 125.5, which softened every letter. A picture that must be
+  scaled (a window, an older Mac app, light streams) now uses a bicubic (Catmull-Rom) filter
+  instead of bilinear.
+- **Colour samples are read where they were taken.** H.264's usual place (what ScreenCaptureKit
+  makes, and what the stream says) is beside every second pixel, not centred. Read centred, the
+  colour sat half a pixel off coloured text's edges.
+- **Sharp only where it costs no frames.** The encoder has the PC's pixels to do: on an M2, about
+  8 ms a frame at 1920×1080 against 5 at 1536×864 (about 4 ms for each million pixels).
+  - A sharp stream has at most 1920×1200 worth of pixels. A 2880×1800 PC at 200 % gets 1920×1200
+    and stretches the rest, instead of some 20 ms a frame.
+  - A screen streams light (one pixel a point, as before) at 120 FPS, on Battery Saver, and when
+    sharp screens together would get a lower frame rate from the shared encoder.
+  - Settings → Picture → **Sharp text** switches it off.
+- **One reference frame** in the encoder: 0.1–0.6 ms less a frame on an M2, so part of the cost
+  is won back.
+- **Balanced's screens refresh at 120 Hz**, as High's always did, while still streaming 60 FPS.
+  A change waits half as long before it is drawn and captured: 13–14 ms instead of 21–23 on an
+  M2. That is more than sharp text costs. Battery Saver stays at 60 Hz.
+- Measured with `tools/screens-bench.sh sharpness codec|speed|screen|latency`; the numbers are
+  in [docs/PERFORMANCE.md](docs/PERFORMANCE.md#sharp-text-roadmap-r12).
 
 ### R13 — HEVC (H.265) option
 
@@ -328,6 +362,14 @@ and it never breaks a PC that can't decode it.
 ### R14 — Sharper coloured text (4:4:4) — research first *(optional)*
 
 **Prompt:** `Start R14 (research)`
+
+*Since R12:* the colour samples are read where they were taken (half a pixel off before), which
+fixed the faint fringe on coloured text. What remains is 4:2:0 itself: one colour sample for
+each 2×2 pixels.
+- Found meanwhile: VideoToolbox on macOS offers no 4:4:4 profile. H.264 has Baseline, Main,
+  High and Constrained High; HEVC has Main, Main 10, Main 4:2:2 10 and Monochrome.
+- So 4:4:4 means the two-stream trick. HEVC 4:2:2 (twice the colour across) works only where the
+  Mac's encoder and the PC's decoder both have it.
 
 **Why.** Video stores colour at half resolution (4:2:0). Red or blue text on a light background
 gets soft edges. Remote-desktop apps solve this with 4:4:4.

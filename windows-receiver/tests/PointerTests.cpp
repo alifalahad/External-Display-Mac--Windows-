@@ -223,27 +223,27 @@ static void TestPlacement() {
     arrow.scale = 0.5f;                                    // 1920-point display streamed at 1920 px
 
     // Stream 1920 wide on a 1920×1080 window: the arrow's Mac size, 28×40
-    PointerPlacement p = PlacePointer(arrow, 0.5f, 0.5f, 1920, 1080, 16.0f / 9.0f, 1920);
+    PointerPlacement p = PlacePointer(arrow, 0.5f, 0.5f, 1920, 1080, 1920, 1080);
     CHECK(p.width == 28 && p.height == 40);
     CHECK(p.hotspotX == 5 && p.hotspotY == 4);             // 4.5 rounds up
     CHECK(p.x == 960 - 5 && p.y == 540 - 4);               // centre pixel 959.5 / 539.5
 
     // 16:10 laptop: picture letterboxed 2560×1440 at y = 80, 4/3 larger
-    p = PlacePointer(arrow, 0.0f, 0.0f, 2560, 1600, 16.0f / 9.0f, 1920);
+    p = PlacePointer(arrow, 0.0f, 0.0f, 2560, 1600, 1920, 1080);
     CHECK(p.width == 37 && p.height == 53);
     CHECK(p.x == -p.hotspotX && p.y == 80 - p.hotspotY);   // top-left pixel of the picture
-    p = PlacePointer(arrow, 1.0f, 1.0f, 2560, 1600, 16.0f / 9.0f, 1920);
+    p = PlacePointer(arrow, 1.0f, 1.0f, 2560, 1600, 1920, 1080);
     CHECK(p.x + p.hotspotX == 2559 && p.y + p.hotspotY == 1519);   // bottom-right pixel
 
     // Unknown stream size: one stream pixel per window pixel
-    p = PlacePointer(arrow, 0.0f, 0.0f, 800, 600, 0.0f, 0);
+    p = PlacePointer(arrow, 0.0f, 0.0f, 800, 600, 0, 0);
     CHECK(p.width == 28 && p.height == 40);
 
     // Never absurdly large
     PointerShape huge = arrow;
     huge.width = huge.height = 256;
     huge.scale = 16.0f;
-    p = PlacePointer(huge, 0.5f, 0.5f, 3840, 2160, 16.0f / 9.0f, 640);
+    p = PlacePointer(huge, 0.5f, 0.5f, 3840, 2160, 640, 360);
     CHECK(p.width == 512 && p.height == 512);
 }
 

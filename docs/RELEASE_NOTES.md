@@ -3,6 +3,16 @@ screen of its own.
 
 ## New in 1.1.1
 
+- **Sharp text.** A PC's screen is drawn as Retina and sent at the PC's own pixels, which it shows
+  1:1, the way macOS's scaled resolutions look on a Mac's own screen. Before, a PC at 125 % got
+  a smaller picture that it stretched, which blurred every letter. Mirror fits the Mac's screen
+  into the PC's pixels the same way. Coloured text loses a faint colour fringe. A picture that
+  must be scaled (a window on the PC) uses a sharper filter. It costs the Mac's encoder a little
+  more time (about 3 ms a frame at 1920×1080 on an M2), so it applies where it costs no frames:
+  not at 120 FPS, not on Battery Saver, not when screens would lose frames sharing the encoder.
+  Settings → Picture → **Sharp text** turns it off. On the PC, **F2** says `1:1` when it is on.
+- **Quicker on Balanced.** A PC's screen refreshes at 120 Hz on the Mac also for Balanced's 60 FPS,
+  as on High: a change reaches the stream 8–10 ms sooner. Battery Saver stays at 60 Hz.
 - **Mirror as macOS mirrors.** In Mirror, each PC keeps a screen of its own, mirrored with the
   Mac's, so System Settings → Displays lists it again with *Optimize for*, and the app offers the
   same choice beside Extend and Mirror. **This Mac:** the PCs show the Mac's picture. **A PC:** its

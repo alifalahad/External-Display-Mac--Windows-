@@ -241,6 +241,9 @@ myself. From the PCs, send the two `bench-*-summary.txt` files.
 - **The PC:** says its monitor's size and scale (again when the window moves to another monitor
   or scale); "Watching: ‘PC A’ uses the mouse and keyboard on …" (and sends no input meanwhile);
   "… is showing all the screens it can" without a key to press.
+- *Since [ROADMAP R12](ROADMAP.md#r12--retina-hidpi-virtual-display--done-111):* a screen at
+  the PC's logical size is drawn as Retina and streamed at the PC's own pixels (a 1920×1080 PC at
+  125 %: 1536×864 points, 1920×1080 streamed, shown 1:1), where that costs no frames.
 - Tests: Mac 133 (`ScreenPlanTests`, 15); Windows AppLogic 308, Network 127, Pointer 73, Identity 67,
   Display 58; loopback `s2-screens` (three PCs, sizes 1280×720, 1536×960, 1280×720; C losing a
   fifth of its packets: A's and B's longest gap 35 and 30 ms; drop, kept, back, leave) and

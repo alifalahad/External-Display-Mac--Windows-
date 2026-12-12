@@ -325,7 +325,9 @@ struct ContentView: View {
     /// S5: "2 of 4" screens; the encoder's load and staying awake are in its help
     private var hubSummary: some View {
         let pcScreens = engine.screens.filter { $0.id != WatchPolicy.macScreenKey }.count
-        let load = ScreenPlan.load(screens: engine.screens.map { ($0.width, $0.height, $0.fps) })
+        let load = ScreenPlan.load(screens: engine.screens.map {   // R12: the pixels it encodes
+            ($0.streamWidth > 0 ? $0.streamWidth : $0.width, $0.streamHeight > 0 ? $0.streamHeight : $0.height, $0.fps)
+        })
         var about = "The encoder carries every screen at its frame rate: up to \(Int((load * 100).rounded())) % now (100 % "
             + "without slowing down, measured on an M2)."
         if engine.keepingAwake.display {

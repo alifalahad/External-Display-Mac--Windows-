@@ -61,10 +61,10 @@ struct PointerPlacement {
 
 /// Hot spot at (u, v), 0…1 across the letterboxed video. The image keeps
 /// the size it has on the Mac's screen relative to the picture.
-/// streamWidth: stream pixels across (0 = unknown: one stream pixel per
-/// window pixel).
+/// streamWidth × streamHeight: the stream's pixels (0 = unknown: the whole
+/// window, one stream pixel per window pixel).
 PointerPlacement PlacePointer(const PointerShape& shape, float u, float v,
-                              int windowW, int windowH, float videoAspect, uint32_t streamWidth);
+                              int windowW, int windowH, uint32_t streamWidth, uint32_t streamHeight);
 
 /// What Windows shows over the video
 enum class PointerView {

@@ -1032,33 +1032,64 @@ static bool Near(float a, float b) { return a - b < 1e-4f && b - a < 1e-4f; }
 
 static void TestVideoViewport() {
     std::printf("Mouse mapping: letterbox and pillarbox, edges, clamping\n");
-    // 16:9 stream on a 16:10 panel (2560x1600): bars top and bottom
-    VideoViewport v = ComputeVideoViewport(2560, 1600, 16.0f / 9.0f);
+    // 16:9 stream (1920x1080) on a 16:10 panel (2560x1600): bars top and bottom
+    VideoViewport v = ComputeVideoViewport(2560, 1600, 1920, 1080);
     CHECK(Near(v.x, 0) && Near(v.width, 2560) && Near(v.height, 1440) && Near(v.y, 80));
+    CHECK(!IsOneToOne(v, 1920, 1080));
     float x, y;
-    WindowToVideo(1280, 800, 2560, 1600, 16.0f / 9.0f, x, y);       // pixel-exact: last pixel = 1.0
+    WindowToVideo(1280, 800, 2560, 1600, 1920, 1080, x, y);         // pixel-exact: last pixel = 1.0
     CHECK(Near(x, 1280.0f / 2559.0f) && Near(y, 720.0f / 1439.0f));
-    WindowToVideo(0, 80, 2560, 1600, 16.0f / 9.0f, x, y);           // top-left of the picture
+    WindowToVideo(0, 80, 2560, 1600, 1920, 1080, x, y);             // top-left of the picture
     CHECK(Near(x, 0) && Near(y, 0));
-    WindowToVideo(2559, 1519, 2560, 1600, 16.0f / 9.0f, x, y);      // bottom-right pixel
+    WindowToVideo(2559, 1519, 2560, 1600, 1920, 1080, x, y);        // bottom-right pixel
     CHECK(Near(x, 1) && Near(y, 1));
-    WindowToVideo(100, 20, 2560, 1600, 16.0f / 9.0f, x, y);         // in the top bar → edge
+    WindowToVideo(100, 20, 2560, 1600, 1920, 1080, x, y);           // in the top bar → edge
     CHECK(Near(y, 0));
     // Stretching over the whole window (the old mapping) would give 0.725 here
-    WindowToVideo(0, 1160, 2560, 1600, 16.0f / 9.0f, x, y);
+    WindowToVideo(0, 1160, 2560, 1600, 1920, 1080, x, y);
     CHECK(Near(y, 1080.0f / 1439.0f));
 
     // 16:10 stream on a 16:9 window: bars left and right
-    v = ComputeVideoViewport(1920, 1080, 1.6f);
+    v = ComputeVideoViewport(1920, 1080, 1920, 1200);
     CHECK(Near(v.y, 0) && Near(v.height, 1080) && Near(v.width, 1728) && Near(v.x, 96));
-    WindowToVideo(50, 500, 1920, 1080, 1.6f, x, y);                 // in the left bar
+    WindowToVideo(50, 500, 1920, 1080, 1920, 1200, x, y);           // in the left bar
     CHECK(Near(x, 0));
 
-    // Unknown aspect: whole window
-    WindowToVideo(959, 539, 1919, 1079, 0.0f, x, y);
+    // Unknown size: whole window
+    WindowToVideo(959, 539, 1919, 1079, 0, 0, x, y);
     CHECK(Near(x, 0.5f) && Near(y, 0.5f));
-    WindowToVideo(-5, 99999, 100, 100, 0.0f, x, y);
+    WindowToVideo(-5, 99999, 100, 100, 0, 0, x, y);
     CHECK(Near(x, 0) && Near(y, 1));
+}
+
+static void TestOneToOne() {
+    std::printf("Sharp text (R12): this screen's own pixels drawn 1:1 on whole pixels\n");
+    // The Mac sends the PC's pixels: exactly the window
+    VideoViewport v = ComputeVideoViewport(1920, 1080, 1920, 1080);
+    CHECK(v.x == 0 && v.y == 0 && v.width == 1920 && v.height == 1080 && IsOneToOne(v, 1920, 1080));
+    // Mirror optimized for the Mac (1920x1243 fitted: 1670x1080): 1:1 between bars, whole pixels
+    v = ComputeVideoViewport(1920, 1080, 1670, 1080);
+    CHECK(IsOneToOne(v, 1670, 1080) && v.x == 125 && v.y == 0);
+    // An odd difference: the half pixel goes, not every pixel blurred by it
+    v = ComputeVideoViewport(1366, 768, 1364, 768);
+    CHECK(IsOneToOne(v, 1364, 768) && v.x == 1);
+    // A 16:9 stream on a 16:10 panel at its own size: bars top and bottom, 1:1
+    v = ComputeVideoViewport(1920, 1200, 1920, 1080);
+    CHECK(IsOneToOne(v, 1920, 1080) && v.y == 60);
+    // A stream a little larger than the window (a window's frame) is scaled, not cut
+    v = ComputeVideoViewport(1918, 1078, 1920, 1080);
+    CHECK(!IsOneToOne(v, 1920, 1080));
+    // Scaled (light: 1536x864 on 1920x1080): edges on whole pixels
+    v = ComputeVideoViewport(1920, 1080, 1536, 864);
+    CHECK(!IsOneToOne(v, 1536, 864) && v.width == 1920 && v.height == 1080);
+    v = ComputeVideoViewport(1000, 1000, 1920, 1080);
+    CHECK(v.x == 0 && v.y == std::round(v.y) && v.height == std::round(v.height) && v.width == 1000);
+    // The mouse maps through the same rectangle: the picture's first and last pixels
+    float x, y;
+    WindowToVideo(125, 0, 1920, 1080, 1670, 1080, x, y);
+    CHECK(Near(x, 0) && Near(y, 0));
+    WindowToVideo(125 + 1669, 1079, 1920, 1080, 1670, 1080, x, y);
+    CHECK(Near(x, 1) && Near(y, 1));
 }
 
 static void TestKeyframeGate() {
@@ -1201,6 +1232,7 @@ static void TestWatchTexts() {
 
 int main() {
     TestVideoViewport();
+    TestOneToOne();
     TestOptions();
     TestMacChooser();
     TestMacIdentityInList();

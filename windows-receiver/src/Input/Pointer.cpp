@@ -90,10 +90,10 @@ void UnpremultiplyBgra(std::vector<uint8_t>& pixels) {
 }
 
 PointerPlacement PlacePointer(const PointerShape& shape, float u, float v,
-                              int windowW, int windowH, float videoAspect, uint32_t streamWidth) {
+                              int windowW, int windowH, uint32_t streamWidth, uint32_t streamHeight) {
     PointerPlacement p;
     const VideoViewport vp = ComputeVideoViewport(static_cast<float>(windowW), static_cast<float>(windowH),
-                                                  videoAspect);
+                                                  static_cast<float>(streamWidth), static_cast<float>(streamHeight));
     // Window pixels per bitmap pixel
     float k = shape.scale * (streamWidth > 0 ? vp.width / static_cast<float>(streamWidth) : 1.0f);
     k = std::min(std::max(k, 0.05f), 8.0f);

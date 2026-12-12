@@ -501,7 +501,10 @@ user chooses, one PC at a time as above). Its rules:
   Mac makes its screen the logical size (pixels ÷ scale, within 640×480 and 3840×2160, even
   numbers): 2880×1800 at 200 % gets 1440×900. A PC that says no size gets the size chosen on the
   Mac. A new size during a session (the window moved to another monitor) makes the screen again;
-  START_STREAM says the new size.
+  START_STREAM says the new size. Since ROADMAP R12 the stream's size (START_STREAM) is the PC's
+  pixels where that costs no frames: the screen is drawn as Retina and scaled to them (1440×900
+  points streamed at 2880×1800), and the PC draws a picture of its own size 1:1. Nothing new on
+  the wire: an older PC shows whatever size comes.
 - **Its stream.** Each PC that shows a screen has its own video channel: its UDP port, its own
   packet and frame numbers, parity and pacing as it asked, its keyframes and bitrate. One PC's
   losses or keyframe requests touch only its own stream.

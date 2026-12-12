@@ -8,6 +8,7 @@
 #include "Performance/PipelineClock.h"
 #include "App/Utf8.h"
 #include "Input/VideoViewport.h"
+#include "Renderer/VideoShaders.h"
 
 #include <initializer_list>
 #include <d3dcompiler.h>
@@ -586,16 +587,28 @@ void D3D11Renderer::Render(float time, float frameCount, const std::wstring* ove
         // Letterbox / pillarbox to keep the video's aspect ratio (the mouse
         // mapping in InputCapture uses the same rectangle)
         VideoViewport fit = ComputeVideoViewport((float)width_, (float)height_,
-                                                 (float)nv12Width_ / (float)nv12Height_);
+                                                 (float)nv12Width_, (float)nv12Height_);
         viewport.TopLeftX = fit.x;
         viewport.TopLeftY = fit.y;
         viewport.Width    = fit.width;
         viewport.Height   = fit.height;
         context_->RSSetViewports(1, &viewport);
 
+        // R12: 1:1 when the Mac sent this screen's pixels, else scaled with
+        // the bicubic shader. Logged when it changes (receiver.log).
+        const bool oneToOne = IsOneToOne(fit, (float)nv12Width_, (float)nv12Height_);
+        if (oneToOne != videoOneToOne_ || fit.width != videoShownW_) {
+            LOGF_INFO("Renderer", "Picture %ux%u shown %s at %.0fx%.0f in a %dx%d window", nv12Width_, nv12Height_,
+                      oneToOne ? "1:1" : "scaled (bicubic)", fit.width, fit.height, width_, height_);
+            videoOneToOne_ = oneToOne;
+            videoShownW_ = fit.width;
+        }
+        ID3D11PixelShader* shader = !oneToOne && nv12ScaledPixelShader_ ? nv12ScaledPixelShader_.Get()
+                                                                         : nv12PixelShader_.Get();
+
         // Render NV12 video frame via GPU YUV→RGB shader
         context_->VSSetShader(vertexShader_.Get(), nullptr, 0);
-        context_->PSSetShader(nv12PixelShader_.Get(), nullptr, 0);
+        context_->PSSetShader(shader, nullptr, 0);
         context_->PSSetConstantBuffers(1, 1, videoConstants_.GetAddressOf());
         ID3D11ShaderResourceView* srvs[2] = { frameYSRV_.Get(), frameUVSRV_.Get() };
         context_->PSSetShaderResources(0, 2, srvs);
@@ -1034,7 +1047,7 @@ bool D3D11Renderer::GetLastDisplayedPresent(uint32_t& presentCount, int64_t& dis
 // =============================================================================
 
 void D3D11Renderer::CreateNV12Resources() {
-    // Bilinear sampler for Y and UV textures
+    // Bilinear sampler for Y and UV textures (exact at texel centres: 1:1 stays 1:1)
     D3D11_SAMPLER_DESC samplerDesc = {};
     samplerDesc.Filter   = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1048,53 +1061,25 @@ void D3D11Renderer::CreateNV12Resources() {
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     device_->CreateBuffer(&cbd, nullptr, &videoConstants_);
     videoConstantsData_.uvScale[0] = videoConstantsData_.uvScale[1] = 1.0f;
+    videoConstantsData_.texSize[0] = videoConstantsData_.texSize[1] = 1.0f;
     SetVideoColor(VideoColor{}, 0);   // full-range BT.709 until the stream says otherwise
 
-    // YCbCr → RGB. Range and matrix come from the stream's SPS
-    // (VideoColor.h); the Mac app sends full-range BT.709.
-    const char* nv12PS = R"(
-        Texture2D    yTex  : register(t0);
-        Texture2D    uvTex : register(t1);
-        SamplerState samp  : register(s0);
+    // YCbCr → RGB, 1:1 or scaled (VideoShaders.h)
+    const std::string direct = VideoShaders::Direct(), scaled = VideoShaders::Scaled();
 
-        cbuffer VideoConstants : register(b1) {
-            float2 uvScale;            // part of the texture holding the picture (decoder
-                                       // surfaces are padded, e.g. 1088 rows for 1080p)
-            float  yOffset, yScale;    // Y' = (Y - yOffset) * yScale
-            float  cOffset, cScale;    // C' = (C - cOffset) * cScale
-            float  crR, cbG, crG, cbB; // matrix (BT.709 or BT.601)
-        };
-
-        struct PSInput {
-            float4 pos : SV_Position;
-            float2 uv  : TEXCOORD0;
-        };
-
-        float4 main(PSInput input) : SV_Target {
-            float2 texCoord = input.uv * uvScale;
-            float y = (yTex.Sample(samp, texCoord).r - yOffset) * yScale;
-            float2 c = (uvTex.Sample(samp, texCoord).rg - cOffset) * cScale;   // (Cb, Cr)
-
-            float R = y + crR * c.y;
-            float G = y - cbG * c.x - crG * c.y;
-            float B = y + cbB * c.x;
-            return float4(saturate(float3(R, G, B)), 1.0);
+    auto compile = [&](const std::string& source, const char* name, ComPtr<ID3D11PixelShader>& out) {
+        ComPtr<ID3DBlob> psBlob, errBlob;
+        HRESULT hr = D3DCompile(source.c_str(), source.size(), name,
+            nullptr, nullptr, "main", ShaderProfile("ps").c_str(), 0, 0, &psBlob, &errBlob);
+        if (FAILED(hr)) {
+            LOGF_ERROR("Renderer", "%s shader compilation failed: %s", name,
+                       errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "(no message)");
+            return;
         }
-    )";
-
-    ComPtr<ID3DBlob> psBlob, errBlob;
-    HRESULT hr = D3DCompile(nv12PS, strlen(nv12PS), "nv12PS",
-        nullptr, nullptr, "main", ShaderProfile("ps").c_str(), 0, 0, &psBlob, &errBlob);
-    if (FAILED(hr)) {
-        LOGF_ERROR("Renderer", "NV12 shader compilation failed: %s",
-                   errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "(no message)");
-        return;
-    }
-
-    device_->CreatePixelShader(
-        psBlob->GetBufferPointer(), psBlob->GetBufferSize(),
-        nullptr, &nv12PixelShader_
-    );
+        device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &out);
+    };
+    compile(direct, "nv12PS", nv12PixelShader_);
+    compile(scaled, "nv12ScaledPS", nv12ScaledPixelShader_);   // without it: the 1:1 one, bilinear
 }
 
 void D3D11Renderer::EnsureNV12Textures(uint32_t width, uint32_t height) {
@@ -1209,14 +1194,25 @@ void D3D11Renderer::UpdateFrameNV12(const uint8_t* yData, const uint8_t* uvData,
     nv12Height_ = frameHeight;
     frameYSRV_ = ySRV_;
     frameUVSRV_ = uvSRV_;
-    SetVideoUVScale(1.0f, static_cast<float>(frameHeight) / static_cast<float>(evenHeight));
+    SetVideoTexture(frameWidth, evenHeight, frameWidth, frameHeight);
     hasVideoFrame_ = true;
 }
 
-void D3D11Renderer::SetVideoUVScale(float x, float y) {
-    if (x == videoConstantsData_.uvScale[0] && y == videoConstantsData_.uvScale[1]) return;
-    videoConstantsData_.uvScale[0] = x;
-    videoConstantsData_.uvScale[1] = y;
+void D3D11Renderer::SetVideoTexture(uint32_t textureW, uint32_t textureH, uint32_t frameW, uint32_t frameH) {
+    if (textureW == 0 || textureH == 0) return;
+    const float x = static_cast<float>(frameW) / static_cast<float>(textureW);
+    const float y = static_cast<float>(frameH) / static_cast<float>(textureH);
+    if (textureW == textureW_ && textureH == textureH_ && x == videoConstantsData_.uvScale[0] &&
+        y == videoConstantsData_.uvScale[1]) return;
+    textureW_ = textureW;
+    textureH_ = textureH;
+    VideoConstantsData& d = videoConstantsData_;
+    d.uvScale[0] = x;
+    d.uvScale[1] = y;
+    d.texSize[0] = static_cast<float>(textureW);
+    d.texSize[1] = static_cast<float>(textureH);
+    d.chromaShift[0] = chromaShiftPx_[0] / static_cast<float>(textureW);
+    d.chromaShift[1] = chromaShiftPx_[1] / static_cast<float>(textureH);
     UploadVideoConstants();
 }
 
@@ -1231,6 +1227,13 @@ void D3D11Renderer::SetVideoColor(const VideoColor& color, uint32_t height) {
     d.cbG = k.cbG;
     d.crG = k.crG;
     d.cbB = k.cbB;
+    const ChromaShift shift = ChromaShiftFor(color);   // R12
+    chromaShiftPx_[0] = shift.x;
+    chromaShiftPx_[1] = shift.y;
+    if (textureW_ > 0 && textureH_ > 0) {
+        d.chromaShift[0] = shift.x / static_cast<float>(textureW_);
+        d.chromaShift[1] = shift.y / static_cast<float>(textureH_);
+    }
     UploadVideoConstants();
 }
 
@@ -1291,8 +1294,7 @@ bool D3D11Renderer::UpdateFrameTexture(ID3D11Texture2D* source, UINT subresource
     nv12Height_ = frameHeight;
     frameYSRV_ = hwYSRV_;
     frameUVSRV_ = hwUVSRV_;
-    SetVideoUVScale(static_cast<float>(frameWidth) / static_cast<float>(srcDesc.Width),
-                    static_cast<float>(frameHeight) / static_cast<float>(srcDesc.Height));
+    SetVideoTexture(srcDesc.Width, srcDesc.Height, frameWidth, frameHeight);
     hasVideoFrame_ = true;
     return true;
 }

@@ -130,8 +130,14 @@ public:
                             uint32_t frameWidth, uint32_t frameHeight);
 
     // How the stream's YCbCr maps to RGB (from its SPS; docs/SMOOTHNESS.md,
-    // step 4). Until set: full-range BT.709.
+    // step 4), and where its colour samples sit (ROADMAP R12). Until set:
+    // full-range BT.709, colour beside every second brightness sample.
     void SetVideoColor(const VideoColor& color, uint32_t height);
+
+    // Whether the last frame was drawn 1:1 (R12: the Mac sends this screen's
+    // pixels) or scaled (bicubic), and at what size — for the F2 overlay
+    bool VideoShownOneToOne() const { return videoOneToOne_; }
+    float VideoShownWidth() const   { return videoShownW_; }
 
     // Device for the hardware decoder, or nullptr when it cannot decode into
     // textures this renderer can sample (no video support / no NV12 views)
@@ -216,29 +222,39 @@ private:
     ComPtr<ID3D11ShaderResourceView> ySRV_;
     ComPtr<ID3D11ShaderResourceView> uvSRV_;
     ComPtr<ID3D11SamplerState>       videoSampler_;
-    ComPtr<ID3D11PixelShader>        nv12PixelShader_;
+    ComPtr<ID3D11PixelShader>        nv12PixelShader_;         // 1:1 (R12)
+    ComPtr<ID3D11PixelShader>        nv12ScaledPixelShader_;   // scaled: bicubic brightness (R12)
+    bool  videoOneToOne_ = false;
+    float videoShownW_ = 0.0f;
     uint32_t nv12Width_  = 0;
     uint32_t nv12Height_ = 0;
     bool hasVideoFrame_ = false;
     bool deviceLost_ = false;
     void CreateNV12Resources();
     void EnsureNV12Textures(uint32_t width, uint32_t height);
-    void SetVideoUVScale(float x, float y);
+    // The frame's texture: its size in texels and the picture's part of it
+    // (decoder surfaces are padded, e.g. 1088 rows for 1080)
+    void SetVideoTexture(uint32_t textureW, uint32_t textureH, uint32_t frameW, uint32_t frameH);
     void UploadVideoConstants();
+    float chromaShiftPx_[2] = { 0.5f, 0.0f };   // R12: where the colour samples sit, in brightness pixels
+    uint32_t textureW_ = 0, textureH_ = 0;
 
     // Frame currently drawn: the software textures' views or the hardware
     // texture's views, whichever was updated last
     ComPtr<ID3D11ShaderResourceView> frameYSRV_;
     ComPtr<ID3D11ShaderResourceView> frameUVSRV_;
     ComPtr<ID3D11Buffer>             videoConstants_;
-    // cbuffer VideoConstants in the NV12 shader (48 bytes)
+    // cbuffer VideoConstants in the NV12 shaders (64 bytes)
     struct VideoConstantsData {
         float uvScale[2];                 // crop the decoder's padding
         float yOffset, yScale;            // VideoColorConstants
         float cOffset, cScale, crR, cbG;
-        float crG, cbB, pad[2];
+        float crG, cbB;
+        float chromaShift[2];             // R12: the colour samples' place, in texture coordinates
+        float texSize[2];                 // R12: the brightness texture in texels (bicubic)
+        float pad[2];
     };
-    static_assert(sizeof(VideoConstantsData) == 48, "matches the shader's cbuffer");
+    static_assert(sizeof(VideoConstantsData) == 64, "matches the shaders' cbuffer");
     VideoConstantsData videoConstantsData_{};
 
     // Hardware decode target (NV12, same size as the decoder's surfaces)

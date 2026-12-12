@@ -23,6 +23,10 @@
 // Settings → Displays) is captured at that size, and while macOS mirrors the
 // display to another one, that one is captured: a mirrored display has no
 // picture of its own (ScreenCaptureKit does not even list it).
+// Sharp text (ROADMAP R12): it is captured at as many pixels as its PC shows
+// of it — its own display drawn as Retina when its PC shows more pixels than
+// it has points, and scaled by ScreenCaptureKit to the PC's pixels — or, light,
+// at one pixel a point (the engine decides: ScreenPlan.streamsSharp).
 // Main thread, except where marked.
 // =============================================================================
 
@@ -64,6 +68,12 @@ final class ScreenStream: NSObject {
     private var stopped = false
     /// Its PC's last RECEIVER_CAPS (to make it again after a failure)
     private(set) var lastCaps: ReceiverCapsPayload?
+    /// R12: captured at its PC's pixels (sharp) or one pixel a point (light)
+    private(set) var sharp = false
+    /// The captured display's size in points and its picture in pixels while
+    /// it runs (the stream's is `width` × `height`)
+    private(set) var shownSize = ScreenSize(width: 0, height: 0)
+    private var shownPixels = ScreenSize(width: 0, height: 0)
 
     /// The PC its video goes to (any thread)
     var target: String {
@@ -153,7 +163,8 @@ final class ScreenStream: NSObject {
             guard let display = virtualDisplay,
                   display.createDisplay(width: wantedSize.width, height: wantedSize.height,
                                         refreshHz: Self.displayRefreshHz(for: preset), identity: identity,
-                                        sizes: resolutions) else {
+                                        sizes: resolutions, retina: wantsRetina,
+                                        retinaSizes: resolutions.filter { ScreenPlan.retina(size: $0, pc: pcPixels) }) else {
                 return done(virtualDisplay?.errorMessage ?? "Could not make the screen")
             }
             displayID = display.virtualDisplayID
@@ -204,11 +215,84 @@ final class ScreenStream: NSObject {
         guard let display = virtualDisplay, display.isActive, !isMirrored else { return false }
         let before = chosenSize
         chosenSize = size
-        guard display.setSize(wantedSize) else {
+        guard display.setSize(wantedSize, retina: wantsRetina) else {
             chosenSize = before
             return false
         }
         return true
+    }
+
+    // ── Sharp text (ROADMAP R12) ────────────────────────────────────────────
+
+    /// Its PC's screen in pixels (RECEIVER_CAPS), nil: not said (an older receiver)
+    var pcPixels: ScreenSize? {
+        guard let caps = lastCaps, caps.pixelsWide > 0, caps.pixelsHigh > 0 else { return nil }
+        return ScreenSize(width: Int(caps.pixelsWide), height: Int(caps.pixelsHigh))
+    }
+
+    /// Its own display drawn as Retina: sharp, and its PC shows more pixels than it has points
+    var wantsRetina: Bool { sharp && ScreenPlan.retina(size: wantedSize, pc: pcPixels) }
+
+    /// Sharp or light from now on. True when its own display switches to
+    /// Retina or back: macOS then reports the change, and the engine captures
+    /// it again (displaysChanged).
+    @discardableResult
+    func setSharp(_ on: Bool) -> Bool {
+        guard on != sharp else { return false }
+        let retinaBefore = wantsRetina
+        sharp = on
+        return applyRetina(before: retinaBefore)
+    }
+
+    /// Its own display as sharp asks (Retina or not), whatever System Settings
+    /// chose: the size is its user's to choose, Retina the app's. True when it
+    /// switched (macOS reports that change; it is captured then).
+    func keepRetina() -> Bool {
+        guard isRunning, let display = virtualDisplay, display.isActive, !isMirrored,
+              let mode = CGDisplayCopyDisplayMode(displayID),
+              DisplayModeChoice.Facts(mode).isRetina != wantsRetina else { return false }
+        let pixelsBefore = VirtualDisplayManager.pixelSize(of: displayID)
+        display.setSize(wantedSize, retina: wantsRetina)
+        return VirtualDisplayManager.pixelSize(of: displayID) != pixelsBefore
+    }
+
+    /// Its own display to Retina or back when that changed (sharp, its PC's pixels)
+    private func applyRetina(before: Bool) -> Bool {
+        guard wantsRetina != before, let display = virtualDisplay, display.isActive, !isMirrored else { return false }
+        let pixelsBefore = VirtualDisplayManager.pixelSize(of: displayID)
+        display.setSize(wantedSize, retina: wantsRetina)
+        return VirtualDisplayManager.pixelSize(of: displayID) != pixelsBefore
+    }
+
+    /// The size it streams at for the display it shows now: as many of that
+    /// display's pixels as its PC shows (sharp), or one pixel a point (light)
+    func captureSize(of id: CGDirectDisplayID) -> ScreenSize {
+        let points = Self.pointSize(of: id)
+        let pixels = VirtualDisplayManager.pixelSize(of: id) ?? points
+        return ScreenPlan.streamSize(points: points, pixels: pixels, pc: pcPixels, sharp: sharp)
+    }
+
+    /// The size it would stream at, sharp or light, as its display will be
+    /// then (its own: Retina when sharp asks for it): the engine weighs them
+    /// for all screens (ScreenPlan.streamsSharp)
+    func plannedStreamSize(sharp: Bool) -> ScreenSize {
+        var id = displayID == 0 ? 0 : Self.shown(on: displayID)
+        if id == 0, case .mac(let mac) = source { id = mac }
+        var points = wantedSize
+        var pixels: ScreenSize
+        if id != 0, CGDisplayIsOnline(id) != 0 {
+            points = Self.pointSize(of: id)
+            if id == displayID, case .own = source {
+                pixels = ScreenPlan.plannedPixels(points: points, pc: pcPixels, sharp: sharp)
+            } else {
+                pixels = VirtualDisplayManager.pixelSize(of: id) ?? points   // another display: as it is
+            }
+        } else if case .own = source {
+            pixels = ScreenPlan.plannedPixels(points: points, pc: pcPixels, sharp: sharp)
+        } else {
+            pixels = points
+        }
+        return ScreenPlan.streamSize(points: points, pixels: pixels, pc: pcPixels, sharp: sharp)
     }
 
     /// The Mac's user chose this size in System Settings: as if chosen here
@@ -225,20 +309,25 @@ final class ScreenStream: NSObject {
         return primary == kCGNullDirectDisplay ? id : primary
     }
 
-    /// A display's size as a stream's: points, even numbers (4:2:0 video)
-    static func streamSize(of id: CGDirectDisplayID) -> ScreenSize {
+    /// A display's size in points, even numbers (4:2:0 video)
+    static func pointSize(of id: CGDirectDisplayID) -> ScreenSize {
         let bounds = CGDisplayBounds(id)
         return ScreenSize(width: Int(bounds.width) & ~1, height: Int(bounds.height) & ~1)
     }
 
-    /// Its display has another size now, or is mirrored or no longer: the
-    /// capture that runs shows something else
+    /// Its display has another size now (or another picture: Retina, R12), is
+    /// mirrored or no longer, or its PC another screen: the capture that runs
+    /// shows something else
     var needsCapturingAgain: Bool {
         guard isRunning, !stopped, displayID != 0, CGDisplayIsOnline(displayID) != 0 else { return false }
         let id = Self.shown(on: displayID)
-        let size = Self.streamSize(of: id)
+        let size = captureSize(of: id)
         guard size.width > 0, size.height > 0 else { return false }
+        // Another resolution or Retina or not, even when the stream keeps its size (the PC's pixels):
+        // captured afresh, so that its numbers and the window say what it shows
+        let points = Self.pointSize(of: id), pixels = VirtualDisplayManager.pixelSize(of: id) ?? points
         return id != capturedID || size != ScreenSize(width: width, height: height)
+            || points != shownSize || pixels != shownPixels
     }
 
     /// ScreenCaptureKit lists a new display a little after macOS: a few tries
@@ -261,11 +350,15 @@ final class ScreenStream: NSObject {
                 // clicks of a PC that shows this Mac's screen, without being seen there
                 let filter = SCContentFilter(display: display, excludingWindows: [])
                 let (fps, pointer) = await MainActor.run { (self.fps, !self.receiverDrawsPointer) }
-                // At the display's point resolution, as before S2 (macOS's word: ScreenCaptureKit's
-                // list is a moment behind after a change)
+                // Its size in points (macOS's word: ScreenCaptureKit's list is a moment behind after a
+                // change); captured at as many pixels as its PC shows (R12), or one pixel a point
                 let listed = ScreenSize(width: display.width & ~1, height: display.height & ~1)
-                let measured = Self.streamSize(of: id)
-                let size = measured.width > 0 && measured.height > 0 ? measured : listed
+                let measured = Self.pointSize(of: id)
+                let points = measured.width > 0 && measured.height > 0 ? measured : listed
+                let size = await MainActor.run {
+                    ScreenPlan.streamSize(points: points, pixels: VirtualDisplayManager.pixelSize(of: id) ?? points,
+                                          pc: self.pcPixels, sharp: self.sharp)
+                }
                 let config = Self.streamConfiguration(width: size.width, height: size.height,
                                                       fps: fps, capturePointer: pointer)
                 let stream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -281,20 +374,23 @@ final class ScreenStream: NSObject {
                     self.capturedID = id
                     self.width = size.width
                     self.height = size.height
+                    self.shownSize = points
+                    self.shownPixels = VirtualDisplayManager.pixelSize(of: id) ?? points
                     self.statsTracker.reset()
                     self.startEncoder()
                     self.injector.displayID = id
-                    self.injector.displayWidth = CGFloat(size.width)
-                    self.injector.displayHeight = CGFloat(size.height)
+                    self.injector.displayWidth = CGFloat(points.width)   // points: the PC sends 0…1 across it
+                    self.injector.displayHeight = CGFloat(points.height)
                     let bounds = CGDisplayBounds(id)
                     self.injector.displayOriginX = bounds.origin.x
                     self.injector.displayOriginY = bounds.origin.y
                     self.injector.echo = self.echo
                     if self.receiverDrawsPointer { self.startPointerMonitor() }
                     self.isRunning = true
+                    let mode = CGDisplayCopyDisplayMode(id).map { DisplayModeChoice.Facts($0).text } ?? "?"
                     Log.info(.capture, "Screen of '\(self.name)' started: \(size.width)×\(size.height) @ \(fps) FPS "
-                             + "(display \(id)\(id == self.displayID ? "" : ", which \(self.displayID) mirrors"), "
-                             + "\(Int(self.displayRefreshHz.rounded())) Hz)")
+                             + (self.sharp ? "sharp" : "light") + " (display \(id)"
+                             + "\(id == self.displayID ? "" : ", which \(self.displayID) mirrors"), \(mode))")
                     done(nil)
                 }
             } catch {
@@ -326,9 +422,13 @@ final class ScreenStream: NSObject {
         return config
     }
 
-    /// Refresh rate for a virtual display: 120 Hz for a preset that streams 120 FPS
+    /// Refresh rate for a virtual display: 120 Hz, also for a stream at 60 FPS —
+    /// a change waits for half as long before it is drawn and captured
+    /// (ROADMAP R12, `screens-bench.sh sharpness latency` on an M2: 13–14 ms
+    /// from a change to its captured frame at 120 Hz, 21–23 ms at 60 Hz).
+    /// Battery Saver: 60 Hz (macOS draws the screen half as often).
     static func displayRefreshHz(for preset: QualityPreset) -> Double {
-        preset.maxFps > 60 ? 120 : 60
+        preset == .batterySaver ? 60 : 120
     }
 
     private func startEncoder() {
@@ -387,11 +487,15 @@ final class ScreenStream: NSObject {
     /// Its PC has another name on this Mac now
     func rename(_ newName: String) { name = newName }
 
-    /// RECEIVER_CAPS: where the pointer is drawn, the refresh rate of the PC's screen
+    /// RECEIVER_CAPS: where the pointer is drawn, the refresh rate of the PC's
+    /// screen, its pixels (R12: its own display Retina or not; a new capture
+    /// size is the engine's to apply)
     func apply(_ caps: ReceiverCapsPayload) {
+        let retinaBefore = wantsRetina
         lastCaps = caps
         receiverRefreshHz = caps.refreshHz
         setReceiverDrawsPointer(caps.flags & ReceiverCapsPayload.localCursor != 0)
+        _ = applyRetina(before: retinaBefore)
     }
 
     /// Step 7 and the shared encoder (ScreenPlan): the frame rate it streams at

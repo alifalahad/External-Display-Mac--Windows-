@@ -76,13 +76,18 @@ struct SettingsView: View {
                     }
                 }
                 .help("Adaptive quality follows the network, up to this preset's limit. 120 FPS needs a PC screen at 120 Hz")
+                Toggle("Sharp text", isOn: $engine.sharpText.later())
+                    .help("Each PC's screen is drawn as Retina and sent at the PC's own pixels, which it shows 1:1. "
+                          + "The encoder then has the PC's pixels to do: on an M2 about 3 ms more a frame at 1920 × 1080. "
+                          + "Off: one pixel a point, which the PC stretches")
                 Toggle("Preview while streaming", isOn: $engine.previewWhileStreaming.later())
                     .help("The preview copies frames from the GPU; leave it off to save CPU and battery")
             } header: {
                 Text("Picture")
             } footer: {
                 note("\(engine.qualityPreset.rawValue): \(engine.qualityPreset.summary)."
-                     + (engine.isCapturing && !engine.screens.isEmpty ? " Now \(engine.frameRateNote)." : ""))
+                     + (engine.isCapturing && !engine.screens.isEmpty ? " Now \(engine.frameRateNote)." : "")
+                     + (engine.sharpNote.isEmpty ? "" : " Sharp text waits: \(engine.sharpNote)."))
             }
 
             Section("While PCs are connected") {

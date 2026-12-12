@@ -145,6 +145,8 @@ while PCs are connected. Pair each PC once (above); after that they connect by t
 - Every PC that connects gets a screen of its own, up to four, each the size of that PC's screen
   (its logical size: a laptop at 150 % gets a screen of two thirds its pixels, with text as large
   as on its own desktop). Arrange them in System Settings → Displays: each one keeps its place.
+  The Mac draws such a screen as Retina and sends the PC's own pixels, so text is sharp (1.1.1;
+  **F2** on the PC says `1:1`).
 - All screens are the same Mac, with one pointer and one keyboard. One PC uses the Mac's mouse
   and keyboard, at first the one that connected first. The others watch their own screens and
   say "Watching: ‘…’ uses the mouse and keyboard on …. F9 = ask for them."

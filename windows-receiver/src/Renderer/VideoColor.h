@@ -8,6 +8,12 @@
 // every stream — but a Mac app capturing BGRA sends video range, which then
 // looked washed out (black at 6 %, white at 92 %). The receiver now reads the
 // SPS and converts accordingly.
+//
+// ROADMAP R12: where the colour samples sit. 4:2:0 video has one colour
+// sample for each 2×2 brightness pixels; H.264 says where it was taken
+// (chroma_sample_loc_type, default 0: beside every second brightness sample,
+// halfway between rows — what ScreenCaptureKit makes). Read as if centred, the
+// colour lands half a pixel beside its edges: a faint fringe on coloured text.
 // =============================================================================
 
 #include <cstdint>
@@ -15,10 +21,29 @@
 struct VideoColor {
     bool fullRange = true;      // what the Mac app sends since step 4
     int  matrix = 1;            // H.264 matrix_coefficients: 1 BT.709, 5/6 BT.601, 2 unspecified
+    int  chromaLocation = 0;    // R12: chroma_sample_loc_type_top_field, 0–5 (0 when not said)
 
-    bool operator==(const VideoColor& o) const { return fullRange == o.fullRange && matrix == o.matrix; }
+    bool operator==(const VideoColor& o) const {
+        return fullRange == o.fullRange && matrix == o.matrix && chromaLocation == o.chromaLocation;
+    }
     bool operator!=(const VideoColor& o) const { return !(*this == o); }
 };
+
+/// Where the colour samples sit, from where plain texture coordinates read
+/// them (centred in each 2×2 block), in brightness pixels (H.264 Figure E-1):
+/// 0, 2, 4 beside the left pixel (+½ across), 1, 3, 5 centred across;
+/// 0, 1 between the rows, 2, 3 on the top row (+½ down), 4, 5 on the bottom one (−½)
+struct ChromaShift {
+    float x = 0, y = 0;
+};
+
+inline ChromaShift ChromaShiftFor(const VideoColor& c) {
+    ChromaShift s;
+    const int type = c.chromaLocation >= 0 && c.chromaLocation <= 5 ? c.chromaLocation : 0;
+    s.x = type % 2 == 0 ? 0.5f : 0.0f;
+    s.y = type >= 4 ? -0.5f : type >= 2 ? 0.5f : 0.0f;
+    return s;
+}
 
 /// BT.601 or BT.709 — "unspecified" means BT.709 for HD, BT.601 below 720 lines
 inline bool UsesBt601(const VideoColor& c, uint32_t height) {

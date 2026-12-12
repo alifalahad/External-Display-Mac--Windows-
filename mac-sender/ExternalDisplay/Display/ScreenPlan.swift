@@ -21,6 +21,18 @@
 // `pixelBudget`; every screen gets the same frame rate, the highest that fits:
 // 120 (one screen only), 60, 45, 30. A new screen is turned away only when
 // `maxScreens` show already, or when even 30 FPS each would not fit.
+//
+// Sharp text (ROADMAP R12): up to 1.1.1 a screen streamed at one pixel a
+// point, its PC's logical size: a 1920×1080 PC at 125 % got 1536×864 pixels
+// and stretched them, which blurs text. Now macOS draws such a screen as
+// Retina (twice the pixels, as its own scaled resolutions on a Mac's built-in
+// display: `retina`), the capture scales that to the PC's 1920×1080, and the
+// PC shows it 1:1 (`streamSize`). The encoder then has the PC's pixels to do
+// (on an M2 ~8 ms a frame at 1920×1080 instead of ~5 at 1536×864, about 4 ms
+// for each million pixels), so a sharp stream has at most `sharpMaxPixels`
+// (never fewer than light), and a screen streams sharp only where that costs
+// no frames (`streamsSharp`): at 60 FPS or less, not on Battery Saver, and
+// when all screens sharp still get the frame rate they would get light.
 // =============================================================================
 
 import Foundation
@@ -213,6 +225,70 @@ enum ScreenPlan {
             origin.y = (others.map(\.maxY).max() ?? block.minY) + (first.minY - block.minY)
         }
         return (origin, CGPoint(x: origin.x + dx, y: origin.y + dy))
+    }
+
+    // ── Sharp text (ROADMAP R12) ────────────────────────────────────────────
+
+    /// A picture of `shape` on the PC's screen of `pc` pixels: as large as
+    /// fits, its shape kept (pixels, not rounded)
+    static func fitted(_ shape: ScreenSize, into pc: ScreenSize) -> (width: Double, height: Double) {
+        guard shape.width > 0, shape.height > 0 else { return (Double(pc.width), Double(pc.height)) }
+        let k = min(Double(pc.width) / Double(shape.width), Double(pc.height) / Double(shape.height))
+        return (Double(shape.width) * k, Double(shape.height) * k)
+    }
+
+    /// The most pixels a sharp stream has: on an M2 about 9 ms a frame to
+    /// encode, which leaves room at 60 FPS (a 2880×1800 PC at 200 % would take
+    /// some 20 ms: it gets 1920×1200 worth, stretched the rest by the PC)
+    static let sharpMaxPixels = 1920 * 1200
+
+    /// Whether a screen of `size` points is drawn as Retina for a PC whose
+    /// screen has `pc` pixels: when its sharp stream has more pixels than it
+    /// has points (a Windows desktop at 125 %, 150 %…). No size from the PC: no.
+    static func retina(size: ScreenSize, pc: ScreenSize?) -> Bool {
+        guard let pc, pc.width > 0, pc.height > 0, size.width > 0, size.height > 0 else { return false }
+        let sharp = streamSize(points: size, pixels: ScreenSize(width: size.width * 2, height: size.height * 2), pc: pc, sharp: true)
+        return sharp.width > size.width || sharp.height > size.height
+    }
+
+    /// The size a display is captured and streamed at: `points` its size,
+    /// `pixels` its picture (twice the points for a Retina mode), `pc` the PC's
+    /// screen. Sharp: as many pixels as the PC shows of it, at most the
+    /// display's own and `sharpMaxPixels` (but never fewer than light); light:
+    /// at most one pixel a point (as up to 1.1.1). Never more than the PC
+    /// shows, even numbers (4:2:0 video). No size from the PC (an older
+    /// receiver): the points.
+    static func streamSize(points: ScreenSize, pixels: ScreenSize, pc: ScreenSize?, sharp: Bool) -> ScreenSize {
+        func even(_ w: Double, _ h: Double) -> ScreenSize {
+            ScreenSize(width: max(2, Int(w.rounded()) & ~1), height: max(2, Int(h.rounded()) & ~1))
+        }
+        guard points.width > 0, points.height > 0 else { return points }
+        guard let pc, pc.width > 0, pc.height > 0 else { return even(Double(points.width), Double(points.height)) }
+        let (w, h) = fitted(points, into: pc)
+        let light = min(1, Double(points.width) / w, Double(points.height) / h)
+        var k = light
+        if sharp {
+            let cap = ScreenSize(width: max(pixels.width, points.width), height: max(pixels.height, points.height))
+            k = min(1, Double(cap.width) / w, Double(cap.height) / h)
+            let area = w * h * k * k
+            if area > Double(sharpMaxPixels) { k = max(light, k * (Double(sharpMaxPixels) / area).squareRoot()) }
+        }
+        return even(w * k, h * k)
+    }
+
+    /// The pixels a screen of `points` gets when it is drawn as Retina for this PC, else its points
+    static func plannedPixels(points: ScreenSize, pc: ScreenSize?, sharp: Bool) -> ScreenSize {
+        sharp && retina(size: points, pc: pc) ? ScreenSize(width: points.width * 2, height: points.height * 2) : points
+    }
+
+    /// Whether the screens stream sharp: `fps`, the most any of them streams
+    /// at, is 60 or less (above, the encoder needs its time: SMOOTHNESS.md
+    /// step 7), not Battery Saver, and the screens at their sharp sizes still
+    /// get that frame rate from the shared encoder, as at their light sizes.
+    static func streamsSharp(preset: QualityPreset, fps: Int,
+                             sharp: [(width: Int, height: Int)], light: [(width: Int, height: Int)]) -> Bool {
+        guard preset != .batterySaver, fps <= 60 else { return false }
+        return framesPerSecond(screens: sharp, maxFps: fps) == framesPerSecond(screens: light, maxFps: fps)
     }
 
     /// May one more screen of this size show besides `screens`?

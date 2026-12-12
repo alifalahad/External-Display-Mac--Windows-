@@ -36,6 +36,11 @@ copy and paste between the two machines. Several laptops at once each get a scre
   From other networks through Tailscale: the PC lists the Mac wherever it is.
 - The Dock comes to a PC's screen, over full-screen apps too, when its pointer rests at the bottom
   (in full screen on the PC, also when Windows leaves its taskbar over the picture).
+- Sharp text: a PC's screen is drawn as Retina and sent at the PC's own pixels, which it shows
+  1:1, the way macOS's scaled resolutions look on a Mac's built-in display (a 1920×1080 PC at
+  125 %: 1536×864 points, 1920×1080 pixels). It applies where it costs no frames, and
+  Settings → Picture → *Sharp text* turns it off.
+  The numbers: [docs/PERFORMANCE.md](docs/PERFORMANCE.md#sharp-text-roadmap-r12).
 - Hardware encoding (VideoToolbox, low-latency mode) and hardware decoding (Media Foundation
   through Direct3D 11). Frames stay on the GPU, with a software fallback.
 - Event-driven rendering with a single queued frame: nothing is drawn when nothing changed.

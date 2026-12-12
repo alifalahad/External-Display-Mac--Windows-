@@ -36,7 +36,11 @@
 //     what System Settings changes, the app takes over (followMirroring);
 //   - resolutions: a PC's screen offers several (ScreenPlan.resolutions). One
 //     chosen here or in System Settings → Displays applies at once, and the
-//     captures follow whatever macOS does to the displays (displaysChanged).
+//     captures follow whatever macOS does to the displays (displaysChanged);
+//   - sharp text (ROADMAP R12): every screen streams at its PC's pixels (its
+//     own display drawn as Retina where its PC shows more pixels than it has
+//     points) where that costs no frames, else at one pixel a point
+//     (updateSharpness, ScreenPlan.streamsSharp).
 // UI statistics are pulled once per second (diagnosticsTimer), never pushed per frame.
 // =============================================================================
 
@@ -51,8 +55,10 @@ import ApplicationServices   // AXIsProcessTrusted
 struct ScreenInfo: Equatable, Identifiable {
     let id: String              // the PC's device ID, or "shared"
     var name: String            // the PC it shows on now
-    var width: Int
+    var width: Int              // its resolution (points)
     var height: Int
+    var streamWidth = 0         // R12: the pixels it streams (its PC's, when sharp)
+    var streamHeight = 0
     var fps: Int
     var showsMac: Bool          // this Mac's own screen
     var controls: Bool          // its PC's mouse and keyboard reach the Mac
@@ -121,6 +127,21 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             applyQualityPreset()
         }
     }
+
+    /// ROADMAP R12: each PC's screen drawn as Retina and streamed at its PC's
+    /// own pixels where that costs no frames (on), or one pixel a point as up
+    /// to 1.1.1 (off: a little less for the encoder to do). Applies live.
+    @Published var sharpText = UserDefaults.standard.object(forKey: "sharpText") as? Bool ?? true {
+        didSet {
+            guard sharpText != oldValue else { return }
+            UserDefaults.standard.set(sharpText, forKey: "sharpText")
+            Log.info(.quality, "Sharp text " + (sharpText ? "on" : "off"))
+            applyFrameRates()
+            publishScreens()
+        }
+    }
+    /// Why the screens stream light now although sharp text is on ("" when sharp, or no screens)
+    @Published private(set) var sharpNote = ""
 
     /// SCREENS.md S2: a screen for each PC (true), or one PC at a time as
     /// before. A change restarts sharing: the PCs connect again by themselves.
@@ -559,6 +580,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         if let other = streams[ScreenKey.sibling(of: key)] { stream.injector.held = other.injector.held }
         streams[key] = stream
         updateLookup()
+        updateSharpness()   // R12: before its display is made (Retina or not)
         let fps = plannedFps(for: stream)
         Log.info(.capture, "A screen for '\(request.name)': \(size.width)×\(size.height)"
                  + (macOwn ? " (this Mac's screen)" : wantsMirror(stream) ? " (it mirrors this Mac)" : "")
@@ -845,6 +867,11 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
                 stream.sizeChosenElsewhere(now)
                 keepSize(stream.chosenSize, for: stream.key)
             }
+            // R12: Retina as sharp asks (System Settings may pick a size's one-pixel-a-point mode)
+            if case .own = stream.source, stream.keepRetina() {
+                Log.info(.display, "'\(stream.name)': " + (stream.wantsRetina ? "Retina" : "one pixel a point") + " again")
+                continue   // macOS reports the switch: captured then
+            }
             guard stream.needsCapturingAgain else { continue }
             Log.info(.capture, "'\(stream.name)': its display changed"
                      + (stream.isMirrored ? " (it mirrors another display)" : "") + ": captured again")
@@ -1069,9 +1096,46 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
 
     /// The frame rate a new screen starts at (with the others)
     private func plannedFps(for stream: ScreenStream) -> Int {
-        let sizes = streams.values.map { (width: $0.requestedSize.width, height: $0.requestedSize.height) }
+        let sizes = streams.values.map { s -> (width: Int, height: Int) in
+            let size = s.plannedStreamSize(sharp: s.sharp)
+            return (size.width, size.height)
+        }
         let budget = ScreenPlan.framesPerSecond(screens: sizes, maxFps: qualityPreset.maxFps) ?? ScreenPlan.lowestFps
         return min(wantedFps(for: stream), budget)
+    }
+
+    /// R12: every screen sharp (its PC's pixels) or light (one pixel a
+    /// point), as ScreenPlan.streamsSharp says for all of them. A running
+    /// screen whose own display turns Retina or back is captured again when
+    /// macOS reports the change (displaysChanged); one that only needs another
+    /// capture size (its PC's screen changed, a mirrored display), at once.
+    private func updateSharpness() {
+        let all = Array(streams.values)
+        guard !all.isEmpty else { return }
+        let light = all.map { s -> (width: Int, height: Int) in
+            let size = s.plannedStreamSize(sharp: false)
+            return (size.width, size.height)
+        }
+        let sharp = all.map { s -> (width: Int, height: Int) in
+            let size = s.plannedStreamSize(sharp: true)
+            return (size.width, size.height)
+        }
+        let lightFps = ScreenPlan.framesPerSecond(screens: light, maxFps: qualityPreset.maxFps) ?? ScreenPlan.lowestFps
+        let fps = all.map { min(wantedFps(for: $0), lightFps) }.max() ?? 60
+        let on = sharpText && ScreenPlan.streamsSharp(preset: qualityPreset, fps: fps, sharp: sharp, light: light)
+        let why = !sharpText ? "Sharp text is off" : qualityPreset == .batterySaver ? "Battery Saver"
+            : fps > 60 ? "\(fps) FPS: the encoder needs its time" : "the screens share the encoder"
+        let note = on || !sharpText || zip(sharp, light).allSatisfy({ $0 == $1 }) ? "" : why
+        if sharpNote != note { sharpNote = note }
+        var switching = Set<String>()
+        for s in all where s.sharp != on {
+            Log.info(.capture, "'\(s.name)': " + (on ? "sharp, at its PC's pixels" : "light, one pixel a point (\(why))"))
+            if s.setSharp(on) { switching.insert(s.key) }
+        }
+        for s in all where s.isRunning && !switching.contains(s.key) && s.needsCapturingAgain {
+            Log.info(.capture, "'\(s.name)': captured again at \(s.captureSize(of: ScreenStream.shown(on: s.displayID)).text)")
+            resume(s)
+        }
     }
 
     private func wantedFps(for stream: ScreenStream) -> Int {
@@ -1083,8 +1147,11 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// preset allow, and at most what the shared encoder carries for all
     /// (ScreenPlan); capture and encoder follow without restarting
     private func applyFrameRates() {
+        updateSharpness()   // R12: the frame rates may allow sharp, or no longer
         let sizes = streams.values.map { s -> (width: Int, height: Int) in
-            s.isRunning ? (s.width, s.height) : s.requestedSize
+            if s.isRunning { return (s.width, s.height) }
+            let size = s.plannedStreamSize(sharp: s.sharp)
+            return (size.width, size.height)
         }
         let budget = ScreenPlan.framesPerSecond(screens: sizes, maxFps: qualityPreset.maxFps) ?? ScreenPlan.lowestFps
         for s in streams.values { s.setFrameRate(min(wantedFps(for: s), budget)) }
@@ -1112,7 +1179,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         applyFrameRates()
     }
 
-    /// Refresh rate for a virtual display: 120 Hz for a preset that streams 120 FPS
+    /// Refresh rate for a virtual display: 120 Hz but on Battery Saver (ScreenStream)
     static func displayRefreshHz(for preset: QualityPreset) -> Double {
         ScreenStream.displayRefreshHz(for: preset)
     }
@@ -1275,8 +1342,11 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             let role = roles[s.key] ?? .none
             var showsMac = role != .none
             if case .mac = s.source { showsMac = true }
-            return ScreenInfo(id: s.key, name: s.name, width: s.isRunning ? s.width : s.requestedSize.width,
-                              height: s.isRunning ? s.height : s.requestedSize.height, fps: s.fps, showsMac: showsMac,
+            let shown = s.isRunning && s.shownSize.width > 0 ? s.shownSize
+                : ScreenSize(width: s.requestedSize.width, height: s.requestedSize.height)
+            return ScreenInfo(id: s.key, name: s.name, width: shown.width, height: shown.height,
+                              streamWidth: s.isRunning ? s.width : 0, streamHeight: s.isRunning ? s.height : 0,
+                              fps: s.fps, showsMac: showsMac,
                               controls: ScreenKey.device(of: s.target) == controlling,   // S6: both of its screens
                               away: ScreenKey.device(of: s.target) == controlling && sender.controllerAway,
                               watchers: watching[s.target] ?? [], pcShows: connected[ScreenKey.device(of: s.target)]?.watching,

@@ -384,6 +384,7 @@ func runCommand(_ line: String) {
             + "placements=\(placementsText())\ndisplays=\(displaysText())\n"   // S6
             + "dock=\(dockText())\ncaptured=\(capturedText())\npointer=\(pointerText())\n"   // 1.1, real mode
             + "mirror=\(mirrorText())\nmacsize=\(macSizeText())\nmacsizes=\(macSizesText())\n"   // 1.1, real mode: Optimize for
+            + "modes=\(screenModesText())\n"   // R12, real mode: each PC's screen, Retina or not
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
@@ -860,20 +861,34 @@ sender.onScreenShow = { request in
                                            scalePercent: Int(request.caps?.scalePercent ?? 0),
                                            fallback: (width, height))
                          : (width: width, height: height)
+        // ROADMAP R12, as the engine: streamed at its PC's pixels (its screen Retina) where that costs
+        // no frames (ScreenPlan.streamsSharp; synthetic screens stream 60 FPS), else one pixel a point
+        let caps = request.caps
+        let pc = multi && (caps?.pixelsWide ?? 0) > 0 && (caps?.pixelsHigh ?? 0) > 0
+            ? ScreenSize(width: Int(caps?.pixelsWide ?? 0), height: Int(caps?.pixelsHigh ?? 0)) : nil
+        let points = ScreenSize(width: size.width, height: size.height)
+        let sharpSize = ScreenPlan.streamSize(points: points, pixels: ScreenPlan.plannedPixels(points: points, pc: pc, sharp: true),
+                                              pc: pc, sharp: true)
+        let lightSize = ScreenPlan.streamSize(points: points, pixels: points, pc: pc, sharp: false)
+        let others = screens.filter { $0.key != key }.values.map { (width: $0.width, height: $0.height) }
+        let sharp = ScreenPlan.streamsSharp(preset: .balanced, fps: 60, sharp: others + [(sharpSize.width, sharpSize.height)],
+                                            light: others + [(lightSize.width, lightSize.height)])
+        let stream = sharp ? sharpSize : lightSize
         let s: SyntheticScreen
-        if let existing = screens[key], existing.width == size.width, existing.height == size.height {
+        if let existing = screens[key], existing.width == stream.width, existing.height == stream.height {
             existing.target = request.deviceId
             s = existing
         } else {
             screens[key]?.stop()
-            s = SyntheticScreen(target: request.deviceId, width: size.width, height: size.height)
+            s = SyntheticScreen(target: request.deviceId, width: stream.width, height: stream.height)
             screens[key] = s
         }
         print("[Harness] screen for '\(request.name)': \(size.width)×\(size.height)"
+              + (stream != points ? ", streamed at \(stream.width)×\(stream.height)" : "")
               + (request.ownScreenAware ? " (it said its size)" : ""))
         s.governor.reset()   // from the preset's start bitrate
         apply(request.caps ?? ReceiverCapsPayload(), deviceId: request.deviceId)
-        sender.startStreaming(deviceId: request.deviceId, width: size.width, height: size.height,
+        sender.startStreaming(deviceId: request.deviceId, width: stream.width, height: stream.height,
                               fps: 60, bitrate: 15_000_000)
         s.encoder.forceKeyframe()
     }
@@ -1035,6 +1050,20 @@ func capturedText() -> String {
     guard let engine else { return "" }
     return engine.screens.compactMap { s in
         engine.displayForTests(s.id).map { "\(nameOf(s.id)):\($0.own)>\($0.captured)" }
+    }.sorted().joined(separator: ";")
+    #else
+    return ""
+    #endif
+}
+
+/// R12 (real mode): each PC's screen's mode now, "PC A:1536×864 Retina @ 60 Hz"
+func screenModesText() -> String {
+    #if REAL_CAPTURE
+    guard let engine else { return "" }
+    return engine.screens.compactMap { s in
+        engine.displayForTests(s.id).flatMap { ids in
+            CGDisplayCopyDisplayMode(ids.own).map { "\(nameOf(s.id)):\(DisplayModeChoice.Facts($0).text)" }
+        }
     }.sorted().joined(separator: ";")
     #else
     return ""

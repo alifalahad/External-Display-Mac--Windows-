@@ -18,6 +18,13 @@
 #   tools/screens-bench.sh dock                 does the Dock come to a PC's screen (the pointer moves)
 #   tools/screens-bench.sh fullscreen           the Dock over a full-screen app, resolutions, mirroring
 #   tools/screens-bench.sh dockhold             which motion at a PC's screen's bottom brings the Dock (~30 s)
+#   tools/screens-bench.sh sharpness codec      R12: how sharp text reaches a PC, through the encoder
+#                                               (offline: nothing on screen, no permission; ~3 minutes)
+#   tools/screens-bench.sh sharpness speed      R12: the encoder's time at the PC's pixels (offline)
+#   tools/screens-bench.sh sharpness screen     R12: a Retina PC's screen drawn and captured by macOS
+#                                               (Screen Recording; temporary displays, about a minute)
+#   tools/screens-bench.sh sharpness latency    R12: a change on a PC's screen until its frame is captured
+#                                               (Screen Recording; a temporary display, about a minute)
 #                                               (about 2 minutes; screens come and go, the pointer moves)
 #
 # capture runs as an app of its own, so macOS asks for Screen Recording for
@@ -146,6 +153,20 @@ case "$MODE" in
         cat "$OUT"
         echo
         echo "Results: $OUT"
+        ;;
+    sharpness)
+        SHOTS="${OUT%.txt}-shots"
+        if [ "${ARGS[1]:-}" = screen ] || [ "${ARGS[1]:-}" = latency ]; then
+            # As an app: its own Screen Recording permission, not the terminal's
+            echo "Starting Screens Bench as an app (results: $OUT); temporary displays come and go for about a minute…"
+            open -W -n "$APP" --args "${ARGS[@]}" "shots=$SHOTS" --out="$OUT"
+            cat "$OUT"
+        else
+            "$BIN" "${ARGS[@]}" "shots=$SHOTS" --out="$OUT"
+        fi
+        echo
+        echo "Results: $OUT"
+        echo "Pictures: $SHOTS"
         ;;
     displays)
         "$BIN" "${ARGS[@]}" --out="$OUT"

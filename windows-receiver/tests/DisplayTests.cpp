@@ -5,7 +5,9 @@
 // (on Windows) per-monitor DPI awareness and the scaled dialog metrics.
 // Step 4: the stream's colours — SPS parsing (the Mac encoder's real bytes and
 // constructed variants) and the shader's YCbCr→RGB arithmetic.
-// Portable except the last part: builds with MSVC and with clang/gcc anywhere.
+// ROADMAP R12: where the colour samples sit, and (on Windows) that both video
+// shaders compile, as the renderer compiles them.
+// Portable except the Windows parts: builds with MSVC and with clang/gcc anywhere.
 // =============================================================================
 
 #include "Renderer/RendererTypes.h"
@@ -14,6 +16,8 @@
 
 #ifdef _WIN32
 #include "App/Dpi.h"
+#include "Renderer/VideoShaders.h"
+#include <d3dcompiler.h>
 #endif
 
 #include <cmath>
@@ -119,6 +123,7 @@ struct SpsOptions {
     bool aspect = false, extendedSar = false, overscan = false;
     bool signalType = true, fullRange = true, colourDesc = true;
     int matrix = 1;
+    int chromaLoc = -1;                            // R12: -1 not said
 };
 
 static std::vector<uint8_t> MakeSps(const SpsOptions& o) {
@@ -177,6 +182,8 @@ static std::vector<uint8_t> MakeSps(const SpsOptions& o) {
             w.bits(o.colourDesc, 1);
             if (o.colourDesc) { w.bits(1, 8); w.bits(1, 8); w.bits(static_cast<uint32_t>(o.matrix), 8); }
         }
+        w.bits(o.chromaLoc >= 0, 1);               // chroma_loc_info_present_flag
+        if (o.chromaLoc >= 0) { w.ue(static_cast<uint32_t>(o.chromaLoc)); w.ue(static_cast<uint32_t>(o.chromaLoc)); }
         w.bits(0, 5);                              // no timing, HRD, pic_struct, restrictions
     }
     return w.nal();
@@ -197,6 +204,8 @@ static void TestSps() {
     VideoColor c;
     CHECK(ParseSpsColor(bgra.data(), bgra.size(), c) && !c.fullRange && c.matrix == 2);
     CHECK(ParseSpsColor(nv12.data(), nv12.size(), c) && c.fullRange && c.matrix == 1);
+    std::printf("  the Mac encoder's SPS: colour samples at location %d\n", c.chromaLocation);
+    CHECK(c.chromaLocation == 0);                  // not said: H.264's default (R12)
     CHECK(!ParseSpsColor(nv12.data(), 9, c));      // cut short
     CHECK(!ParseSpsColor(nv12.data() + 1, nv12.size() - 1, c));   // not an SPS
 
@@ -242,6 +251,47 @@ static void TestSps() {
     for (size_t i = 2; i < escaped.size(); i++) hasEscape = hasEscape || (escaped[i - 2] == 0 && escaped[i - 1] == 0 && escaped[i] == 3);
     CHECK(hasEscape);
     CHECK(ParseSpsColor(escaped.data(), escaped.size(), c) && c.fullRange && c.matrix == 1);
+
+    // R12: where the colour samples sit
+    o = SpsOptions{};
+    o.chromaLoc = 1;
+    CHECK(Parses(o, c) && c.chromaLocation == 1 && c.fullRange && c.matrix == 1);
+    o.chromaLoc = 4;
+    o.signalType = false;                          // said without a colour description
+    CHECK(Parses(o, c) && c.chromaLocation == 4 && !c.fullRange && c.matrix == 2);
+    o = SpsOptions{};
+    CHECK(Parses(o, c) && c.chromaLocation == 0);  // not said
+    o.chromaLoc = 9;                               // out of range: the default
+    CHECK(Parses(o, c) && c.chromaLocation == 0);
+}
+
+static void TestChromaShift() {
+    std::printf("Colour samples: where the shader reads them (R12)\n");
+    VideoColor c;
+    ChromaShift s = ChromaShiftFor(c);             // 0: beside the left pixel, between rows
+    CHECK(s.x == 0.5f && s.y == 0.0f);
+    c.chromaLocation = 1;                          // centred: as plain texture coordinates read them
+    s = ChromaShiftFor(c);
+    CHECK(s.x == 0.0f && s.y == 0.0f);
+    c.chromaLocation = 2;                          // top-left
+    s = ChromaShiftFor(c);
+    CHECK(s.x == 0.5f && s.y == 0.5f);
+    c.chromaLocation = 3;                          // top
+    s = ChromaShiftFor(c);
+    CHECK(s.x == 0.0f && s.y == 0.5f);
+    c.chromaLocation = 4;                          // bottom-left
+    s = ChromaShiftFor(c);
+    CHECK(s.x == 0.5f && s.y == -0.5f);
+    c.chromaLocation = 5;                          // bottom
+    s = ChromaShiftFor(c);
+    CHECK(s.x == 0.0f && s.y == -0.5f);
+    c.chromaLocation = 7;                          // nonsense: the default
+    s = ChromaShiftFor(c);
+    CHECK(s.x == 0.5f && s.y == 0.0f);
+    // A new place is a new colour description: the renderer is told again
+    VideoColor a, b;
+    b.chromaLocation = 1;
+    CHECK(a != b);
 }
 
 static bool Near(float a, float b, float tol) { return std::fabs(a - b) <= tol; }
@@ -315,13 +365,37 @@ static void TestDpi() {
 }
 #endif
 
+#ifdef _WIN32
+static void TestVideoShadersCompile() {
+    std::printf("Video shaders (R12): 1:1 and bicubic compile for every feature level\n");
+    const std::string direct = VideoShaders::Direct(), scaled = VideoShaders::Scaled();
+    for (const char* profile : { "ps_4_0", "ps_4_1", "ps_5_0" }) {
+        for (const std::string* source : { &direct, &scaled }) {
+            ID3DBlob* code = nullptr;
+            ID3DBlob* errors = nullptr;
+            const HRESULT hr = D3DCompile(source->c_str(), source->size(), source == &direct ? "nv12PS" : "nv12ScaledPS",
+                                          nullptr, nullptr, "main", profile, 0, 0, &code, &errors);
+            if (FAILED(hr)) {
+                std::printf("  %s %s: %s\n", source == &direct ? "1:1" : "scaled", profile,
+                            errors ? static_cast<const char*>(errors->GetBufferPointer()) : "(no message)");
+            }
+            CHECK(SUCCEEDED(hr) && code && code->GetBufferSize() > 0);
+            if (code) code->Release();
+            if (errors) errors->Release();
+        }
+    }
+}
+#endif
+
 int main() {
     TestSwapChainPlan();
     TestPresentChoice();
     TestSps();
+    TestChromaShift();
     TestColourConversion();
 #ifdef _WIN32
     TestDpi();
+    TestVideoShadersCompile();
 #endif
     std::printf("\n%d checks, %d failed\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;

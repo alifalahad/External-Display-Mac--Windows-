@@ -165,6 +165,11 @@ final class VideoEncoder {
         setProperty(kVTCompressionPropertyKey_AllowTemporalCompression,
                      value: kCFBooleanTrue as Any)
 
+        // One reference frame: a little faster on an M2 (0.1–0.6 ms a frame,
+        // `screens-bench sharpness speed`, ROADMAP R12), and nothing refers
+        // further back anyway (a lost frame is mended with a keyframe, step 2)
+        setProperty(kVTCompressionPropertyKey_ReferenceBufferCount, value: 1 as CFNumber)
+
         // Colours: BT.709, written into the stream (the receiver reads them
         // from the SPS). Full range comes with the captured pixel format.
         setProperty(kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)

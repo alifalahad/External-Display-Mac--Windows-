@@ -101,6 +101,77 @@ layout are tested by `PipelineMetricsTests` (plain C++, any OS). The full test l
 
 ## Results so far
 
+### Sharp text (ROADMAP R12)
+
+Measured 2026-12-12 on the development MacBook Air (M2, 8 GB, macOS 27.2.1, on mains power) with
+`tools/screens-bench.sh sharpness …`. The case is a 1920×1080 PC at 125 %, whose logical size is
+1536×864. Results go to `tools/screens-bench/.build/results/sharpness-*`, with enlarged pictures.
+
+**Why text was soft.** Up to here, the PC's screen had one pixel a point (1536×864), and the PC
+stretched it to 1920×1080 with a bilinear filter. `sharpness codec` draws a page of text (body
+text, 10–11 pt grey text, coloured text, code, a table) as macOS draws it and takes it to the PC
+each way. The reference is the best picture at the PC's pixels: the page drawn at 2× and scaled
+with Lanczos. PSNR is in dB; higher is closer.
+
+| Way | Scaling alone | Through the encoder (first frame after the whole page changed) |
+|---|---|---|
+| 1× at 1536×864, stretched by the PC (up to 1.1.1) | 29.4 | 29.3 |
+| 1× stretched with a bicubic filter | 31.0 | 30.9 |
+| Retina (3072×1728) scaled to 1920×1080 on the Mac, shown 1:1 (now) | 39.6 (bilinear) to 99 (Lanczos) | 50.1 |
+
+- The encoder is not what softened the text. At 25 Mbps the low-latency rate control gives the
+  first frame after a whole new page 94–133 KB and about 50 dB, even at 8 Mbps.
+- A page that scrolls and stops is about 57–60 dB.
+- Encoding the same picture again ("sharpen when still") adds only about 1.5 dB, so it was not
+  built.
+
+**On the screen** (`sharpness screen`): a real virtual display, the page drawn live by AppKit,
+captured by ScreenCaptureKit as the app captures it.
+- With hiDPI on, macOS offers each size handed to it (in points) both at 1× and as Retina, when
+  the Retina pixels fit the descriptor's maxPixels. It lists the Retina modes only with
+  `kCGDisplayShowDuplicateLowResolutionModes`. It switched to a Retina 1920×1080 (3840×2160
+  pixels) but refused a Retina 3840×2160.
+- Enlarged 8×, ScreenCaptureKit's own scaling of the Retina picture to 1920×1080 shows clearly
+  sharper text than the 1× picture stretched (mean edge strength 6.3 against 5.5, Lanczos 7.3).
+  It is a little less smooth than Lanczos. `captureResolution = .best` made no difference.
+- ScreenCaptureKit tags its frames' colour samples as "left" (H.264's location 0). The PC now
+  reads them there.
+
+**The cost** (`sharpness speed`): encode time, submit to output, of a page scrolling 4 px a
+frame, the app's session settings, interleaved runs.
+
+| | 60 FPS average / p95 | 120 FPS average / p95 |
+|---|---|---|
+| 1536×864 (light) | 5.0 / 6.7 ms | 5.6 / 6.6 ms |
+| 1536×864, one reference frame | 4.8 / 5.8 ms | 5.0 / 5.6 ms |
+| 1920×1080 (sharp) | 8.6 / 9.7 ms | 8.6 / 9.4 ms |
+| 1920×1080, one reference frame (now) | 8.6 / 9.5 ms | 8.2 / 9.2 ms |
+
+- Sharp costs the encoder about 3 ms a frame at this size: about 4 ms for each million pixels.
+  So a sharp stream has at most 1920×1200 worth of pixels (about 9 ms). A larger PC gets that
+  many, never fewer than light, and stretches the rest.
+- At 120 FPS that would leave no room (8.3 ms a frame), so a screen streams light above 60 FPS.
+
+**Won back** (`sharpness latency`): the time from a change on a PC's screen (a colour that changes
+at a random moment) until its captured frame is in the app, with capture at 60 FPS, 40 changes
+each.
+
+| PC's screen | at 60 Hz: average / median / p95 | at 120 Hz: average / median / p95 |
+|---|---|---|
+| 1×, captured at 1536×864 | 20.7 / 18.4 / 38.8 ms | 13.0 / 11.3 / 23.6 ms |
+| Retina, captured at 1920×1080 | 23.2 / 21.6 / 38.7 ms | 13.6 / 13.6 / 24.2 ms |
+
+- A Retina screen scaled to the PC's pixels costs the capture 0.6–2.5 ms.
+- Running the screen at 120 Hz saves 8–10 ms, also for a stream at 60 FPS: a change waits half as
+  long for the next refresh.
+- High always did this. Balanced now does it too, so Balanced is quicker than before even with
+  sharp text. Only Battery Saver keeps 60 Hz, since macOS then draws the screen half as often.
+- macOS switched to Retina screens of 1706×960, 2048×1152 and 2560×1440 points (3412×1920 up to
+  5120×2880 pixels) and refused a Retina 3840×2160, so the app asks for Retina pixels up to
+  5120×2880.
+- Apple's `PrioritizeEncodingSpeedOverQuality` and `MaxH264SliceBytes` are refused by the
+  low-latency encoder (−12900). One reference frame is accepted and a little faster.
+
 ### Several screens at once (SCREENS.md S1)
 
 Measured 2026-12-04 on the development MacBook Air (M2, 8 GB, macOS 27.2.1) with

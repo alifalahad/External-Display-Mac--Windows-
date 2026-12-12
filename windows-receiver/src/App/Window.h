@@ -43,8 +43,15 @@ public:
 
     // ── Aspect Ratio Lock ───────────────────────────────────────────────────
     // Set to lock resize to video's aspect ratio. Set to 0 to unlock.
-    void SetVideoAspectRatio(float ratio) { videoAspect_ = ratio; }
+    /// The stream's size in pixels (0: none): its shape locks resizing, its size the mapping (R12)
+    void SetVideoSize(uint32_t w, uint32_t h) {
+        videoW_ = w;
+        videoH_ = h;
+        videoAspect_ = w > 0 && h > 0 ? static_cast<float>(w) / static_cast<float>(h) : 0.0f;
+    }
     float GetVideoAspectRatio() const     { return videoAspect_; }
+    float GetVideoWidth() const           { return static_cast<float>(videoW_); }
+    float GetVideoHeight() const          { return static_cast<float>(videoH_); }
 
     // ── Stats Toggle ────────────────────────────────────────────────────────
     bool ShowStats() const { return showStats_; }
@@ -174,6 +181,7 @@ private:
 
     // Video aspect ratio for resize constraint (0 = unconstrained)
     float videoAspect_ = 0.0f;
+    uint32_t videoW_ = 0, videoH_ = 0;
 
     // Input capture (non-owning)
     InputCapture* inputCapture_ = nullptr;

@@ -276,6 +276,22 @@ parity without any freeze (step 5). Freezes mean several packets of one frame we
   `rebuilt` count rises and the picture stays smooth.
 - If `paced` is missing from the overlay's `Mac` line, the Mac app is older than step 5.
 
+**Text on the PC looks soft or a little blurred.** Press **F2** on the PC. The first line ends
+with how the picture is drawn ([ROADMAP R12](../ROADMAP.md#r12--retina-hidpi-virtual-display--done-111)):
+- `1:1`: the Mac sends this screen's own pixels, as sharp as it gets. If text still looks soft,
+  see the next entry (a busy Wi-Fi lowers the bitrate).
+- `scaled x1.25` (or another factor): the picture is stretched to fit. The reasons:
+  - The Mac app is older than 1.1.1, or *Sharp text* is off in its Settings → Picture.
+  - The Mac's Settings say "Sharp text waits": Battery Saver, 120 FPS (the encoder needs its
+    time, so it streams one pixel a point), or several screens that share the encoder.
+  - The receiver runs in a window (F11): a window smaller than the screen is scaled. Full screen
+    is 1:1.
+- In the Mac's log, each screen says how it is streamed, e.g. `Screen of 'PC A' started:
+  1920×1080 @ 60 FPS sharp (display 5, 1536×864 Retina @ 60 Hz)`. In `receiver.log`: `Picture
+  1920x1080 shown 1:1 at 1920x1080 in a 1920x1080 window`.
+- A resolution picked in System Settings → Displays stays Retina: the app switches it to the
+  Retina version of that size.
+
 **The picture gets softer when the Wi-Fi is busy.** That is intended
 ([SMOOTHNESS.md](SMOOTHNESS.md), step 6). When packets start to wait in a queue on the way,
 before any are lost, the Mac lowers the bitrate within a few tenths of a second. It raises it

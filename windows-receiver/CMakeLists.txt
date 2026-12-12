@@ -171,7 +171,7 @@ if(EXDP_BUILD_TESTS)
         src/App/Dpi.cpp
         src/Decoder/H264Sps.cpp
     )
-    target_link_libraries(DisplayTests PRIVATE user32 gdi32)
+    target_link_libraries(DisplayTests PRIVATE user32 gdi32 d3dcompiler)
     add_executable(NetworkTests
         tests/NetworkTests.cpp
         src/Network/FrameAssembler.cpp

@@ -35,8 +35,10 @@ final class FrameRateTests: XCTestCase {
         XCTAssertEqual(QualityPreset.high.maxFps, 120)
         XCTAssertEqual(QualityPreset.high.summary, "up to 120 FPS · up to 40 Mbps")
         XCTAssertEqual(QualityPreset.balanced.summary, "60 FPS · up to 25 Mbps")
-        XCTAssertEqual(ScreenCaptureEngine.displayRefreshHz(for: .high), 120, "the virtual display at 120 Hz only for High")
-        XCTAssertEqual(ScreenCaptureEngine.displayRefreshHz(for: .balanced), 60)
+        XCTAssertEqual(ScreenCaptureEngine.displayRefreshHz(for: .high), 120)
+        // R12: Balanced's 60 FPS from a 120 Hz screen: a change is captured 8–10 ms sooner
+        XCTAssertEqual(ScreenCaptureEngine.displayRefreshHz(for: .balanced), 120)
+        XCTAssertEqual(ScreenCaptureEngine.displayRefreshHz(for: .batterySaver), 60)
     }
 
     func testDisplayAndEncoderLimits() {

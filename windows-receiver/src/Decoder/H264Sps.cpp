@@ -121,6 +121,11 @@ bool ParseSpsColor(const uint8_t* nal, size_t len, VideoColor& out) {
                 color.matrix = static_cast<int>(r.bits(8));
             }
         }
+        if (r.bits(1)) {                          // chroma_loc_info_present_flag (R12)
+            const uint32_t top = r.ue();          // chroma_sample_loc_type_top_field
+            r.ue();                               // chroma_sample_loc_type_bottom_field
+            color.chromaLocation = top <= 5 ? static_cast<int>(top) : 0;
+        }
     }
     if (r.failed()) return false;
     out = color;
