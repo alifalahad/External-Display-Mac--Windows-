@@ -323,6 +323,12 @@ Mac was told (`Telling the Mac: pointer drawn here / in the video`).
 
 ### Quick answers (1.1)
 
+- **After an update, Accessibility or Screen Recording is switched on but does not work:** macOS
+  remembers them by the app's signature. From 1.1.1 the app clears its old entries itself at the
+  first start of a new version, so macOS asks again: switch it on. Still shown as on and not
+  working? Remove External Display there with −, and allow it when asked. Releases signed with
+  the project's certificate keep both from version to version ([BUILD.md](BUILD.md)); builds from
+  Xcode keep them too (signed with your Apple Development certificate).
 - **Typing in the Mac app's Settings lands in Xcode:** fixed in 1.1.1 (an app run from Xcode had
   no right to the keyboard). Run it again from Xcode after `git pull`.
 - **The Dock does not come to the PC's screen:** use full screen on the PC (**F11**), move the

@@ -3,16 +3,23 @@
 # make-app.sh — The Mac app for people without Xcode: a .dmg (docs/INSTALL.md)
 # =============================================================================
 # Builds the Release app for Apple Silicon and Intel Macs, makes it a real app
-# bundle (External Display.app, with its Info.plist), signs it ad hoc, and packs
-# it with a link to Applications and the install guide into a disk image:
+# bundle (External Display.app, with its Info.plist), signs it, and packs it
+# with a link to Applications and the install guide into a disk image:
 #
 #   packaging/mac/make-app.sh             →  dist/ExternalDisplay-<version>.dmg
 #   packaging/mac/make-app.sh --app-only  →  dist/External Display.app (for
 #                                            tools/second-mac.sh; no .dmg)
 #
-# Ad hoc, not notarized: the first start needs "Open Anyway" in System
-# Settings → Privacy & Security (docs/INSTALL.md). A Developer ID certificate
-# would remove that step (docs/SMOOTHNESS.md, N5).
+# Signed with EXDP_SIGN_IDENTITY (the release workflow: MAC_SIGNING_P12, made
+# once by make-signing-certificate.sh; EXDP_SIGN_KEYCHAIN: the keychain it is
+# in), else a Developer ID certificate on this Mac, else ad hoc. macOS remembers
+# Accessibility and Screen Recording by the signature: one certificate for every
+# version keeps both through updates; ad hoc, each version is new to macOS and
+# both are asked again (the app then resets its own stale entries,
+# PermissionRefresh.swift, so that one switch each allows it).
+# Not notarized: the first start needs "Open Anyway" in System Settings →
+# Privacy & Security (docs/INSTALL.md); a Developer ID certificate and
+# notarization would remove that step (docs/SMOOTHNESS.md, N5).
 # =============================================================================
 set -euo pipefail
 APP_ONLY=0
@@ -63,8 +70,22 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 plutil -lint "$APP/Contents/Info.plist" > /dev/null
-codesign --force --sign - "$APP"
+IDENTITY="${EXDP_SIGN_IDENTITY:-}"
+if [ -z "$IDENTITY" ]; then
+    IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -o '"Developer ID Application[^"]*"' | head -1 | tr -d '"' || true)
+fi
+KEYCHAIN_ARGS=()
+if [ -n "${EXDP_SIGN_KEYCHAIN:-}" ]; then KEYCHAIN_ARGS=(--keychain "$EXDP_SIGN_KEYCHAIN"); fi
+if [ -n "$IDENTITY" ]; then
+    codesign --force --sign "$IDENTITY" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} "$APP"
+    echo "Signed with \"$IDENTITY\": an update keeps Accessibility and Screen Recording"
+else
+    codesign --force --sign - "$APP"
+    echo "warning: signed ad hoc (no EXDP_SIGN_IDENTITY): after every update, users allow Accessibility and"
+    echo "         Screen Recording again. packaging/mac/make-signing-certificate.sh makes a certificate."
+fi
 codesign --verify --strict "$APP"
+codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => /macOS knows it as: /p'
 
 if [ $APP_ONLY -eq 1 ]; then
     mkdir -p "$ROOT/dist"

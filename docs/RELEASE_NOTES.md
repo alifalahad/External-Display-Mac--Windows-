@@ -12,6 +12,10 @@ screen of its own.
   the Mac's own (as System Settings lists them) when optimized for this Mac.
 - **The Dock** now also comes when Windows leaves its taskbar over the picture at the bottom of a
   full-screen window: the push at the bottom reaches the Mac. Pushing on brings it again.
+- **Updates keep the Mac's permissions.** Screen Recording and Accessibility stay allowed from
+  version to version (one signing certificate for every release). Coming from 1.1.0 or older,
+  macOS asks once more: the app clears its old entries itself, so one switch each allows it — no
+  removing and adding it in System Settings.
 - **Settings take typing** when the Mac app runs from Xcode (the keys went to Xcode before).
 - **Another network:** the PC says what Tailscale still needs (install, sign in, connect), and the
   Mac's Settings open Tailscale when it is installed but not connected.

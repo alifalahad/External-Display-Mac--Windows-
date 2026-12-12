@@ -22,6 +22,7 @@ struct ExternalDisplayApp: App {
 
     init() {
         SingleInstance.claimOrHandOver()   // before the engine, the log or a window exist
+        PermissionRefresh.afterUpdate()    // a new version: macOS's stale permission entries reset, before any is asked for
     }
 
     var body: some Scene {

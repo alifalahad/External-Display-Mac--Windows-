@@ -140,6 +140,19 @@ struct ContentView: View {
             if let note = engine.sender.portNote {
                 eventRow { statusLine(icon: "exclamationmark.triangle", tint: .orange, text: note) { EmptyView() } }
             }
+            // The PCs' mouse and keyboard need Accessibility (a new version: macOS asks once more)
+            if !engine.accessibilityAllowed {
+                eventRow {
+                    statusLine(icon: "hand.raised", tint: .orange,
+                               text: "The PCs' mouse and keyboard need Accessibility: turn on External Display there. "
+                                     + "Shown as on but not working? Remove it with −, and allow it when asked.") {
+                        Button("Open Accessibility…") {
+                            NSWorkspace.shared.open(
+                                URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                        }
+                    }
+                }
+            }
             // The PC that showed the display lost its connection (D8)
             if let kept = engine.sender.displayKeptFor {
                 eventRow {
@@ -375,7 +388,8 @@ struct ContentView: View {
             if engine.availableDisplays.isEmpty && engine.errorMessage != nil {
                 message("lock.shield", "Allow Screen Recording",
                         "System Settings → Privacy & Security → Screen & System Audio Recording: turn on External "
-                        + "Display, then quit and reopen it.")
+                        + "Display, then quit and reopen it. Shown as on but not working? Remove it with −, and allow "
+                        + "it when asked.")
                 HStack {
                     Button("Open Privacy Settings") {
                         NSWorkspace.shared.open(

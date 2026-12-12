@@ -16,6 +16,16 @@ No third-party dependencies on either side.
 **Xcode:** open `mac-sender/Package.swift`, choose the **ExternalDisplay** scheme and press ⌘R.
 For measurements use Release (Product → Scheme → Edit Scheme → Run → Build Configuration).
 
+**Permissions that last:** macOS remembers Screen Recording and Accessibility by the app's
+signature, and Xcode signs a package's app ad hoc, a new signature with every build: after a
+change, System Settings showed the app switched on, but it no longer applied. The shared scheme
+(`mac-sender/.swiftpm/xcode/xcshareddata/xcschemes/ExternalDisplay.xcscheme`) therefore signs each
+Debug build again with this Mac's **Apple Development** certificate (`tools/sign-dev-build.sh`;
+Xcode → Settings → Accounts makes one), which stays the same from build to build. Its output:
+`$TMPDIR/exdp-sign-dev-build.log`. Once, when you first build with it: remove the old
+**ExternalDisplay** entries under Accessibility and Screen Recording (−) and allow it again when
+asked; after that, builds keep both.
+
 **Command line:**
 ```bash
 cd mac-sender
@@ -128,10 +138,19 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.1 packaging\windows\installer.iss
 ```
 
-- **Signing:** the Mac app is signed ad hoc, not notarized, so its first start needs
-  *Open Anyway* in System Settings → Privacy & Security. The Windows exe is unsigned, so
-  SmartScreen asks once (*More info* → *Run anyway*). Removing those steps needs an Apple
-  Developer ID and a Windows code-signing certificate ([SMOOTHNESS.md](SMOOTHNESS.md), N5).
+- **Signing the Mac app, so that updates keep its permissions:** make one certificate, once,
+  and keep it: `packaging/mac/make-signing-certificate.sh` (a self-signed "External Display"
+  certificate for 20 years, in `~/ExternalDisplay-signing`; no paid account). Add the two GitHub
+  secrets it prints (`MAC_SIGNING_P12`, `MAC_SIGNING_P12_PASSWORD`): every release is then signed
+  with it, and an update keeps Screen Recording and Accessibility. By hand:
+  `EXDP_SIGN_IDENTITY="External Display" packaging/mac/make-app.sh` after importing it (the
+  script prints how). Without it the app is signed ad hoc (the workflow warns): after each update
+  macOS asks for both again — the app resets its old entries itself (`PermissionRefresh.swift`),
+  so one switch each allows it. A Developer ID certificate works the same way.
+- **Not notarized:** the Mac app's first start needs *Open Anyway* in System Settings → Privacy &
+  Security. The Windows exe is unsigned, so SmartScreen asks once (*More info* → *Run anyway*).
+  Removing those steps needs an Apple Developer ID with notarization and a Windows code-signing
+  certificate ([SMOOTHNESS.md](SMOOTHNESS.md), N5).
 - **What the exe needs:** the C++ runtime is linked into it, so it runs without Visual Studio or
   the Visual C++ Redistributable.
 - **If the PowerShell script does not run:** build Release in `windows-receiver`, then zip

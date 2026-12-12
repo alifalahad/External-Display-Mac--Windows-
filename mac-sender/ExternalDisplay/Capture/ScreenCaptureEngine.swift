@@ -45,6 +45,7 @@ import ScreenCaptureKit
 import CoreMedia
 import Combine
 import AppKit
+import ApplicationServices   // AXIsProcessTrusted
 
 /// One screen, as the window lists it
 struct ScreenInfo: Equatable, Identifiable {
@@ -187,6 +188,11 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             updateKeepAwake()
         }
     }
+    /// Accessibility, which the PCs' mouse and keyboard need: read every 2 s (the window says so
+    /// while it is missing; after an update macOS asks for it again, PermissionRefresh)
+    @Published private(set) var accessibilityAllowed = AXIsProcessTrusted()
+    private var accessibilityTimer: Timer?
+
     /// S5: what the Mac holds now, and whether it runs on its battery (the window's note)
     @Published private(set) var keepingAwake = KeepAwake.Wanted()
     @Published private(set) var onBattery = KeepAwake.onBattery()
@@ -296,6 +302,10 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in DispatchQueue.main.async { self?.updateKeepAwake() } }
         WindowMover.track()   // S5: "the front window" is the one of the app in front before this one
+        accessibilityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            let allowed = AXIsProcessTrusted()
+            if self?.accessibilityAllowed != allowed { self?.accessibilityAllowed = allowed }
+        }
     }
 
     private var pairingCancellable: AnyCancellable?

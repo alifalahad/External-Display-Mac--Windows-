@@ -28,6 +28,10 @@ Download both apps from the project's GitHub **Releases** page:
    - **Accessibility** (same place → Accessibility): lets the PC's mouse and keyboard work on the
      Mac.
    - **Local Network**: allow it, so the PC can find the Mac.
+
+   **Updating:** drag the new version onto the old one in Applications. It keeps both
+   permissions. (Coming from 1.1.0 or older, macOS asks once more: the app clears the old entries
+   itself, so just switch each one on.)
 4. In the app, click **Start** (in the toolbar). Each PC that connects gets a screen of its own,
    the size of the PC's screen.
 
