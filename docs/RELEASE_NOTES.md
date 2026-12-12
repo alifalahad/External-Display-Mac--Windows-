@@ -1,6 +1,21 @@
 Use a Windows PC as another screen for your Mac, over Wi-Fi — or up to four PCs at once, each a
 screen of its own.
 
+## New in 1.1.1
+
+- **Mirror as macOS mirrors.** In Mirror, each PC keeps a screen of its own, mirrored with the
+  Mac's, so System Settings → Displays lists it again with *Optimize for*, and the app offers the
+  same choice beside Extend and Mirror. **This Mac:** the PCs show the Mac's picture. **A PC:** its
+  picture fills its screen, and the Mac's screen shows it with bars. A choice made in System
+  Settings shows in the app, and the other way round.
+- **Resolution while mirrored:** beside the PC's name: the PC's own sizes when optimized for the PC,
+  the Mac's own (as System Settings lists them) when optimized for this Mac.
+- **The Dock** now also comes when Windows leaves its taskbar over the picture at the bottom of a
+  full-screen window: the push at the bottom reaches the Mac. Pushing on brings it again.
+- **Settings take typing** when the Mac app runs from Xcode (the keys went to Xcode before).
+- **Another network:** the PC says what Tailscale still needs (install, sign in, connect), and the
+  Mac's Settings open Tailscale when it is installed but not connected.
+
 ## New in 1.1
 
 - **A password instead of a code.** Set one on the Mac (Settings, ⌘,). A new PC then picks the

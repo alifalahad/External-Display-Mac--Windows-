@@ -467,6 +467,20 @@ func runDockHold() {
             }
             pump(2.4)
         }),
+        ("the app: the PC pushes on at the bottom, 120 a second for 1.5 s (1.1.1: its taskbar over its window)", { _, id in
+            let injector = InputInjector()
+            injector.displayID = id
+            for i in 0..<180 {
+                var p = InputEventPayload()
+                p.eventType = InputEventType.mouseMove.rawValue
+                p.x = 0.5
+                p.y = i < 6 ? 0.9 + 0.02 * Float(i) : 1.0
+                p.scrollDeltaY = i < 6 ? 0 : 3   // beyond the bottom: what a PC sends for a push
+                injector.processEvent(p)
+                pump(1.0 / 120)
+            }
+            pump(1.0)
+        }),
         ("a steady glide of 2 pt a frame, one way, 1.5 s", { b, _ in
             for i in 0..<90 { move(CGPoint(x: b.midX - 90 + CGFloat(2 * i), y: b.maxY - 1), dx: 2, dy: 0); pump(1.0 / 60) }
         }),

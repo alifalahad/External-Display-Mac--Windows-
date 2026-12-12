@@ -27,13 +27,15 @@ copy and paste between the two machines. Several laptops at once each get a scre
   it), the menu bar sends the front window to a PC's screen, and the Mac stays awake while PCs are
   connected. A PC with two monitors shows a second screen on its other monitor (**F10**), beside
   the first on the Mac as on the PC. Or one PC at a time, as before.
-- Extend or Mirror: each PC one more screen, or every PC the same as the Mac's screen. Each PC's
-  screen offers several resolutions (in the app and in System Settings → Displays), and the
-  picture follows what System Settings does, mirroring included.
+- Extend or Mirror: each PC one more screen, or every PC the same as the Mac's screen, mirrored
+  the way macOS mirrors, with *Optimize for* (this Mac, or the PC) in the app and in System
+  Settings → Displays. Each PC's screen offers several resolutions, also while mirrored, and the
+  picture follows what System Settings does.
 - Connect like to a Wi-Fi network: pick the Mac in the PC's list and type the password set on the
   Mac (a password-authenticated key exchange: it never crosses the network), or pair with a code.
   From other networks through Tailscale: the PC lists the Mac wherever it is.
-- The Dock comes to a PC's screen, over full-screen apps too, when its pointer rests at the bottom.
+- The Dock comes to a PC's screen, over full-screen apps too, when its pointer rests at the bottom
+  (in full screen on the PC, also when Windows leaves its taskbar over the picture).
 - Hardware encoding (VideoToolbox, low-latency mode) and hardware decoding (Media Foundation
   through Direct3D 11). Frames stay on the GPU, with a software fallback.
 - Event-driven rendering with a single queued frame: nothing is drawn when nothing changed.

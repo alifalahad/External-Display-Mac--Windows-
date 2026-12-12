@@ -3657,7 +3657,53 @@ int RunFollow(const std::string& host, uint16_t port, const std::string& codeFil
         return start && !a.sized(1536, 864) && a.framesBetween(start, PipelineClock::NowUs()) >= 20;
     }), "Mirror: PC A shows this Mac's screen");
     std::printf("[Client] Mirror: %s\n", a.sizeText().c_str());
+    // Mirror as macOS mirrors: PC A's own screen stays, in this Mac's mirror set (System Settings
+    // lists it, with Optimize for); optimized for this Mac, this Mac's display is captured for it
+    auto report = mac.report({ &a });
+    const std::string macStart = report["macsize"];
+    std::printf("[Client] Mirror: %s, %s, this Mac at %s\n", report["mirror"].c_str(), captured().c_str(), macStart.c_str());
+    expect(report["mirror"] == "mac<PC A", "Mirror: PC A's own screen mirrors this Mac's display");
+    expect(captured().find(own + ">" + own) == std::string::npos, "this Mac's display captured for it");
+    // Optimized for the PC: this Mac's display mirrors PC A's screen, which streams at its own size
+    follows("optimize PC A", 1536, 864, "optimized for PC A: its own size");
+    report = mac.report({ &a });
+    std::printf("[Client] optimized for PC A: %s, %s, this Mac at %s\n", report["mirror"].c_str(), captured().c_str(),
+                report["macsize"].c_str());
+    expect(report["mirror"] == "PC A<PC A", "optimized for PC A: its screen leads the mirror set");
+    expect(captured().find(own + ">" + own) != std::string::npos, "its own display captured");
+    follows("resolution PC A|1920x1080", 1920, 1080, "mirrored, optimized for PC A: 1920 × 1080 chosen");
+    follows("resolution PC A|same", 1536, 864, "and its own size again");
+    // Optimized for this Mac again: this Mac's picture, at this Mac's own resolution
+    auto evenSize = [](const std::string& text, uint32_t& w, uint32_t& h) {
+        const auto x = text.find('x');
+        if (x == std::string::npos) return false;
+        w = static_cast<uint32_t>(std::atoi(text.substr(0, x).c_str())) & ~1u;
+        h = static_cast<uint32_t>(std::atoi(text.substr(x + 1).c_str())) & ~1u;
+        return w > 0 && h > 0;
+    };
+    uint32_t macW = 0, macH = 0;
+    expect(evenSize(macStart, macW, macH), "this Mac's resolution reported");
+    follows("optimize mac", macW, macH, "optimized for this Mac: this Mac's screen at its resolution");
+    report = mac.report({ &a });
+    expect(report["mirror"] == "mac<PC A", "this Mac leads the mirror set again");
+    expect(report["macsize"] == macStart, "this Mac's display at its own resolution again");
+    // This Mac's resolution from the screen's menu (optimized for this Mac): the PC follows
+    std::string other;
+    std::string sizes = report["macsizes"] + ";";
+    for (size_t at = 0, end; (end = sizes.find(';', at)) != std::string::npos; at = end + 1) {
+        const std::string size = sizes.substr(at, end - at);
+        if (!size.empty() && size != macStart) other = size;   // the largest other one
+    }
+    std::printf("[Client] this Mac's resolutions: %s\n", report["macsizes"].c_str());
+    uint32_t otherW = 0, otherH = 0;
+    if (evenSize(other, otherW, otherH)) {
+        follows(("macresolution " + other).c_str(), otherW, otherH, "this Mac's resolution chosen in the screen's menu");
+        follows("macresolution own", macW, macH, "this Mac's own resolution again");
+    } else {
+        expect(false, "this Mac offers another resolution");
+    }
     follows("mirror off", 1536, 864, "Extend: its own screen again");
+    expect(mac.report({ &a })["mirror"].empty(), "Extend: no PC's screen in this Mac's mirror set");
     // The Dock: the pointer to the bottom of A's screen, then nothing more from the PC
     Step("the Dock");
     const std::string before = mac.report({ &a })["dock"];

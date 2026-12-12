@@ -9,6 +9,7 @@
 
 import Foundation
 import SystemConfiguration
+import AppKit   // NSWorkspace: the Tailscale app
 
 enum LocalAddresses {
     /// IPv4 addresses of the interfaces that are up (no loopback). 169.254.x.x
@@ -40,6 +41,15 @@ enum LocalAddresses {
             let parts = address.split(separator: ".").compactMap { Int($0) }
             return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
         }
+    }
+
+    /// The Tailscale app, when it is installed (App Store or download): opened
+    /// to sign in when this Mac has no Tailscale address yet
+    static func tailscaleApp() -> URL? {
+        for id in ["io.tailscale.ipn.macos", "io.tailscale.ipn.macsys"] {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) { return url }
+        }
+        return nil
     }
 
     /// "Alifs-MacBook-Air.local" (the name Bonjour answers to)

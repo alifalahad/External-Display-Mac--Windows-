@@ -29,8 +29,11 @@
 //   - two monitors on one PC (SCREENS.md S6): its second monitor's connection
 //     gets a screen of its own (key "device#2"), placed beside its first as the
 //     PC's monitors are (arrangeSecondScreen);
-//   - Extend or Mirror (mirrorsMac): each PC an extra screen, or every PC this
-//     Mac's own screen;
+//   - Extend or Mirror (mirrorsMac): each PC an extra screen, or every PC's
+//     screen in one mirror set with this Mac's display, as System Settings
+//     mirrors (MirrorPlan): System Settings still lists the PCs' screens, with
+//     "Optimize for", and the app offers the same choice (mirrorOptimizedFor);
+//     what System Settings changes, the app takes over (followMirroring);
 //   - resolutions: a PC's screen offers several (ScreenPlan.resolutions). One
 //     chosen here or in System Settings → Displays applies at once, and the
 //     captures follow whatever macOS does to the displays (displaysChanged).
@@ -62,10 +65,21 @@ struct ScreenInfo: Equatable, Identifiable {
     var resolutions: [ScreenSize] = []   // the sizes it offers (none: this Mac's own screen)
     var automatic = ScreenSize(width: 0, height: 0)   // its PC's own size
     var chosen: ScreenSize?     // the one the Mac's user chose (nil: automatic)
-    var mirrored = false        // System Settings mirrors it to another display now
+    var mirrored = false        // it mirrors another display now (its size is that one's)
+    var mirror = MirrorRole.none   // in one mirror set with this Mac's display (Mirror)
+    var macResolutions: [ScreenSize] = []   // this Mac's display's, while it leads that set
+    var macSize: ScreenSize?    // this Mac's display's resolution now (while it leads)
     var running: Bool
     var encodedFps: Double
     var mbps: Double
+}
+
+/// A PC's screen in Mirror: who leads the mirror set ("Optimize for")
+enum MirrorRole: Equatable {
+    case none                 // a screen of its own
+    case macLeads             // it shows this Mac's display, at this Mac's resolution
+    case leads                // this Mac's display (and other PCs' screens) show it, at its resolution
+    case follows(String)      // it shows another PC's screen (that one leads; its name)
 }
 
 final class ScreenCaptureEngine: NSObject, ObservableObject {
@@ -118,15 +132,33 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Mirror (true): every PC shows this Mac's own screen. Extend (false): a
-    /// screen of its own, except the PCs set to show this Mac's (Paired PCs).
-    /// Applies at once; the PCs stay connected.
+    /// Mirror (true): every PC's screen mirrors this Mac's display, as System
+    /// Settings mirrors (MirrorPlan). Extend (false): a screen of its own,
+    /// except the PCs set to show this Mac's (a screen's ⋯ menu, Paired PCs).
+    /// Applies at once; the PCs stay connected, their screens stay.
     @Published var mirrorsMac = UserDefaults.standard.bool(forKey: "mirrorsMac") {
         didSet {
             guard mirrorsMac != oldValue else { return }
             UserDefaults.standard.set(mirrorsMac, forKey: "mirrorsMac")
             Log.info(.app, mirrorsMac ? "Mirror: every PC shows this Mac's screen" : "Extend: a screen of its own for each PC")
             sender.setMirrorsMac(mirrorsMac)
+            applyMirroring()
+            publishScreens()
+        }
+    }
+
+    /// "Optimize for" while PCs mirror this Mac, as in System Settings →
+    /// Displays: this Mac (MirrorPlan.mac: they show this Mac's picture, at its
+    /// resolution) or a PC (its screen's key, MirrorPlan.anyPC for any: its
+    /// picture fills its screen, at its resolution; this Mac's shows it with bars)
+    @Published var mirrorOptimizedFor = UserDefaults.standard.string(forKey: "mirrorOptimizedFor") ?? MirrorPlan.mac {
+        didSet {
+            guard mirrorOptimizedFor != oldValue else { return }
+            UserDefaults.standard.set(mirrorOptimizedFor, forKey: "mirrorOptimizedFor")
+            Log.info(.app, "Mirror optimized for " + (mirrorOptimizedFor == MirrorPlan.mac ? "this Mac"
+                     : streams[mirrorOptimizedFor].map { "‘\($0.name)’" } ?? "the PC"))
+            applyMirroring()
+            publishScreens()
         }
     }
 
@@ -177,7 +209,14 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// show this Mac's screen shows (selectedDisplayIndex)
     @Published var availableDisplays: [SCDisplay] = []
     @Published var selectedDisplayIndex: Int = 0 {
-        didSet { applyScreenSettings() }
+        didSet {
+            applyScreenSettings()
+            guard selectedDisplayIndex != oldValue, isCapturing else { return }
+            // Mirror: the display chosen now is the one mirrored; the one before goes back on its own
+            if oldValue < availableDisplays.count { releaseMirroring(of: availableDisplays[oldValue].displayID) }
+            applyMirroring()
+            publishScreens()
+        }
     }
     @Published var errorMessage: String?
 
@@ -278,6 +317,8 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     func setPermissions(_ permissions: DevicePermissions, for deviceId: String) {
         pairingManager.setPermissions(permissions, for: deviceId)
         sender.permissionsChanged(deviceId: deviceId)
+        applyMirroring()   // "Shows this Mac's screen": its screen mirrors this Mac's display
+        publishScreens()
     }
 
     /// A screen's ⋯ menu: its PC shows this Mac's own screen (a mirror), or a
@@ -349,6 +390,19 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     private var restartAttempts: [String: Int] = [:]
     /// S5: screens whose capture stopped while the displays slept: started again when they wake
     private var asleepScreens: Set<String> = []
+    /// Mirror: until then, what macOS mirrors is the app's to set (it just changed it, or made a
+    /// screen, for which macOS applies what it remembers), not a change made in System Settings
+    private var mirrorGraceUntil: CFTimeInterval = 0
+    private static let mirrorGrace: CFTimeInterval = 3
+    /// Taking System Settings' mirroring over: nothing is applied meanwhile
+    private var adoptingMirror = false
+    /// When the app applied its own mirroring again over what macOS did: at most 3 in 10 s,
+    /// then it follows macOS (no screen that flashes on and on)
+    private var mirrorEnforcements: [CFTimeInterval] = []
+    /// This Mac's display's resolution while it mirrors no PC's screen: back to it afterwards
+    private var macOwnSize: (display: CGDirectDisplayID, size: ScreenSize)?
+    /// This Mac's display's resolutions (MacDisplayModes), by display: read again when the displays change
+    private var macResolutionsCache: (display: CGDirectDisplayID, sizes: [ScreenSize])?
 
     // ── The sender's screens (SCREENS.md S2) ────────────────────────────────
 
@@ -403,7 +457,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// being made (the first PC).
     private func controlMoved(to key: String) {
         guard let screen = stream(for: key), screen.isRunning, screen.displayID != 0 else { return }
-        let display = screen.displayID
+        let display = screen.capturedID != 0 ? screen.capturedID : screen.displayID   // Mirror: the one it shows
         ControlHandover.movePointer(toMiddleOf: display)
         DispatchQueue.global(qos: .userInitiated).async {
             if let app = ControlHandover.focusFrontWindow(on: display) {
@@ -434,13 +488,17 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         selectedDisplayIndex < availableDisplays.count ? availableDisplays[selectedDisplayIndex].displayID : CGMainDisplayID()
     }
 
-    /// A PC gets (or gets back) a screen. Main thread.
+    /// A PC gets (or gets back) a screen. Main thread. A PC that shows this
+    /// Mac's screen (Mirror, its own setting) gets a screen of its own too, which
+    /// mirrors this Mac's display (applyMirroring); only this Mac's own screen,
+    /// while PCs watch it (S4), is a capture of this Mac's display itself.
     private func show(_ request: ScreenRequest) {
         guard isCapturing else { return }
         let multi = screenForEachPC
         let key = multi ? request.deviceId : "shared"
+        let macOwn = request.deviceId == WatchPolicy.macScreenKey
         let size: (width: Int, height: Int)
-        if request.showsMacScreen {
+        if macOwn {
             let bounds = CGDisplayBounds(macDisplayID)
             size = (Int(bounds.width), Int(bounds.height))
         } else if !multi, let shared = streams[key], case .own = shared.source {
@@ -462,6 +520,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
                     sender.startStreaming(deviceId: request.deviceId, width: existing.width, height: existing.height,
                                           fps: existing.fps, bitrate: qualityPreset.startBitrateBps)
                 }   // else its start sends it when done
+                applyMirroring()   // one PC at a time: the next PC's own setting
                 publishScreens()
                 return
             }
@@ -481,6 +540,10 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
                                   chosenSize: chosenSizes[key].flatMap { offered.contains($0) ? $0 : nil })
         if let caps = request.caps { stream.apply(caps) }
         stream.onStopped = { [weak self] s, error in self?.captureStopped(s, error: error) }
+        // Mirror: in the mirror set before its capture starts, so that it shows the right picture at
+        // once; macOS applies what it remembers for a screen as it comes, the app's choice wins then
+        stream.beforeCapture = { [weak self] in self?.applyMirroring() }
+        if case .own = source { mirrorGraceUntil = max(mirrorGraceUntil, CACurrentMediaTime() + 4) }
         // S6: a PC's two screens share what it holds down (a drag from one to the
         // other), set before this screen takes input
         if let other = streams[ScreenKey.sibling(of: key)] { stream.injector.held = other.injector.held }
@@ -488,7 +551,8 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         updateLookup()
         let fps = plannedFps(for: stream)
         Log.info(.capture, "A screen for '\(request.name)': \(size.width)×\(size.height)"
-                 + (request.showsMacScreen ? " (this Mac's screen)" : multi ? "" : " (one PC at a time)"))
+                 + (macOwn ? " (this Mac's screen)" : wantsMirror(stream) ? " (it mirrors this Mac)" : "")
+                 + (multi || macOwn ? "" : " (one PC at a time)"))
         stream.start(fps: fps) { [weak self, weak stream] error in
             guard let self, let stream, self.streams[key] === stream else { return }
             if let error {
@@ -514,9 +578,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     }
 
     /// Its own virtual display (identity from its device ID), the shared one,
-    /// or this Mac's own display
+    /// or this Mac's own display (S4: this Mac's screen, watched)
     private func screenSource(for request: ScreenRequest, key: String, size: (width: Int, height: Int)) -> ScreenStream.Source {
-        if request.showsMacScreen { return .mac(macDisplayID) }
+        if request.deviceId == WatchPolicy.macScreenKey { return .mac(macDisplayID) }
         if key == "shared" { return .own(.legacy(width: size.width)) }
         let taken = Set(streams.values.compactMap { s -> UInt32? in
             guard s.key != key, case .own(let identity) = s.source else { return nil }
@@ -572,6 +636,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     private func arrangeSecondScreen(of device: String) {
         guard let first = streams[device], let second = streams[ScreenKey.of(device: device, monitor: 1)],
               first.isRunning, second.isRunning, first.displayID != 0, second.displayID != 0,
+              CGDisplayIsInMirrorSet(first.displayID) == 0, CGDisplayIsInMirrorSet(second.displayID) == 0,   // Mirror: no place of its own
               let caps = second.lastCaps, caps.side != 0 else { return }
         let firstBounds = CGDisplayBounds(first.displayID), secondBounds = CGDisplayBounds(second.displayID)
         var count: UInt32 = 0
@@ -599,7 +664,9 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// screen was kept for it in vain): with a screen for each PC, it goes.
     /// The shared screen stays until sharing stops.
     private func remove(_ deviceId: String) {
-        guard screenForEachPC, let stream = streams.removeValue(forKey: deviceId) else { return }
+        guard screenForEachPC, streams[deviceId] != nil else { return }
+        applyMirroring(leaving: deviceId)   // this Mac's display let go of it first (Optimize for that PC)
+        guard let stream = streams.removeValue(forKey: deviceId) else { return }
         stream.stop()
         updateLookup()
         applyFrameRates()
@@ -753,10 +820,16 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// screen whose display shows something else now is captured again. Main thread.
     private func displaysChanged() {
         guard isCapturing else { return }
-        applyScreenSettings()   // this Mac's own screen may have another size
+        // This Mac's own screen may have another size: only that (how many screens stays as set)
+        let macBounds = CGDisplayBounds(macDisplayID)
+        sender.setMacScreenSize((Int(macBounds.width), Int(macBounds.height)))
+        macResolutionsCache = nil
+        rememberMacSize()
+        followMirroring()       // Mirror: System Settings' choice taken over, or the app's applied again
         for stream in streams.values {
-            // A resolution chosen in System Settings: kept, as if chosen here
-            if case .own = stream.source, stream.isRunning, !stream.isMirrored, CGDisplayIsInMirrorSet(stream.displayID) == 0,
+            // A resolution chosen in System Settings (also for a screen that leads a mirror set): kept,
+            // as if chosen here
+            if case .own = stream.source, stream.isRunning, !stream.isMirrored,
                let now = VirtualDisplayManager.size(of: stream.displayID), now != stream.wantedSize {
                 Log.info(.display, "'\(stream.name)': \(now.text) in System Settings")
                 stream.sizeChosenElsewhere(now)
@@ -764,11 +837,222 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
             }
             guard stream.needsCapturingAgain else { continue }
             Log.info(.capture, "'\(stream.name)': its display changed"
-                     + (stream.isMirrored ? " (System Settings mirrors it)" : "") + ": captured again")
+                     + (stream.isMirrored ? " (it mirrors another display)" : "") + ": captured again")
             stream.encoderTooSlow = false   // step 7: another size, another verdict
             resume(stream)
         }
         publishScreens()
+    }
+
+    // ── Mirror: macOS's own mirroring (MirrorPlan; main thread) ─────────────
+
+    /// This PC's screen mirrors this Mac's display: Mirror, or its own setting
+    /// ("Shows this Mac's screen": a screen's ⋯ menu, Paired PCs)
+    private func wantsMirror(_ stream: ScreenStream) -> Bool {
+        guard case .own = stream.source else { return false }
+        return mirrorsMac || (pairingManager.permissions(for: ScreenKey.device(of: stream.target))?.showsMacScreen ?? false)
+    }
+
+    /// The PCs' screens that macOS lists now, mirroring or not (`leaving`: one about to go)
+    private func listedScreens(leaving: String? = nil) -> [ScreenStream] {
+        streams.values.filter { s in
+            guard s.key != leaving, case .own = s.source else { return false }
+            return s.displayID != 0 && CGDisplayIsOnline(s.displayID) != 0
+        }.sorted { $0.key < $1.key }
+    }
+
+    /// Mirroring as Mirror/Extend, each PC's own setting and "Optimize for"
+    /// say: the PCs' screens in one mirror set with this Mac's display or each
+    /// its own. Saved by macOS as System Settings saves it, so that a screen
+    /// that comes again gets the same. `leaving`: a screen about to go, let go
+    /// of first (this Mac's display may mirror it).
+    private func applyMirroring(leaving: String? = nil) {
+        guard isCapturing, !adoptingMirror else { return }
+        let mac = macDisplayID
+        var mirroring: [MirrorPlan.Screen] = []
+        var extending: [CGDirectDisplayID] = []
+        for s in listedScreens(leaving: leaving) {
+            if wantsMirror(s) { mirroring.append((s.key, s.displayID)) } else { extending.append(s.displayID) }
+        }
+        if let leaving, let s = streams[leaving], s.displayID != 0, CGDisplayIsOnline(s.displayID) != 0 {
+            extending.append(s.displayID)
+        }
+        let changes = MirrorPlan.changes(mac: mac, mirroring: mirroring, extending: extending,
+                                         optimizedFor: mirrorOptimizedFor, now: { CGDisplayMirrorsDisplay($0) })
+        guard !changes.isEmpty else { return }
+        mirrorGraceUntil = CACurrentMediaTime() + Self.mirrorGrace
+        let macLetGo = changes.contains { $0.display == mac && $0.mirrors == kCGNullDirectDisplay }
+        var result = configureMirroring(changes)
+        let missed = changes.filter { CGDisplayMirrorsDisplay($0.display) != $0.mirrors }
+        if result != .success || !missed.isEmpty {
+            // A master that changes, in two steps: off, then on
+            let off = missed.filter { $0.mirrors == kCGNullDirectDisplay }, on = missed.filter { $0.mirrors != kCGNullDirectDisplay }
+            if !off.isEmpty { result = configureMirroring(off) }
+            if !on.isEmpty { result = configureMirroring(on) }
+        }
+        let still = changes.filter { CGDisplayMirrorsDisplay($0.display) != $0.mirrors }
+        Log.info(.display, "Mirroring: " + changes.map(describeMirroring).joined(separator: "; ")
+                 + (still.isEmpty ? "" : " (macOS did not do: " + still.map(describeMirroring).joined(separator: "; ")
+                    + ", error \(result.rawValue))"))
+        if !still.isEmpty {
+            errorMessage = "macOS did not mirror as asked (error \(result.rawValue)): try System Settings → Displays"
+        }
+        mirrorGraceUntil = CACurrentMediaTime() + Self.mirrorGrace
+        if macLetGo { restoreMacSize() }
+    }
+
+    /// One display configuration: these displays mirror those (or none)
+    private func configureMirroring(_ changes: [MirrorPlan.Change]) -> CGError {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return .failure }
+        for change in changes { CGConfigureDisplayMirrorOfDisplay(config, change.display, change.mirrors) }
+        return CGCompleteDisplayConfiguration(config, .permanently)
+    }
+
+    private func displayName(_ id: CGDirectDisplayID) -> String {
+        if id == macDisplayID { return "this Mac's display" }
+        return streams.values.first { $0.displayID == id }.map { "‘\($0.name)’" } ?? "display \(id)"
+    }
+
+    private func describeMirroring(_ change: MirrorPlan.Change) -> String {
+        change.mirrors == kCGNullDirectDisplay ? "\(displayName(change.display)) on its own"
+            : "\(displayName(change.display)) mirrors \(displayName(change.mirrors))"
+    }
+
+    /// Sharing stops (or another display of this Mac is the one mirrored): this
+    /// Mac's display out of the PCs' mirror set, at its own resolution
+    private func releaseMirroring(of display: CGDirectDisplayID? = nil) {
+        let mac = display ?? macDisplayID
+        let ours = Set(listedScreens().map(\.displayID))
+        guard ours.contains(CGDisplayMirrorsDisplay(mac)) else { return }
+        let result = configureMirroring([MirrorPlan.Change(display: mac, mirrors: kCGNullDirectDisplay)])
+        Log.info(.display, "Mirroring: this Mac's display on its own again" + (result == .success ? "" : " (error \(result.rawValue))"))
+        if mac == macDisplayID { restoreMacSize() }
+    }
+
+    /// What macOS mirrors now, against what the app wants. Changed in System
+    /// Settings → Displays: the app takes it over (Mirror or Extend, a PC's own
+    /// setting, "Optimize for"). Right after the app changed it, or made a
+    /// screen (macOS then applies what it remembers for that screen): the
+    /// app's own choice again.
+    private func followMirroring() {
+        let listed = listedScreens()
+        guard !listed.isEmpty, !adoptingMirror else { return }
+        let mac = macDisplayID
+        let seen = MirrorPlan.observe(mac: mac, screens: listed.map { ($0.key, $0.displayID) }, shown: ScreenStream.shown(on:))
+        let wanted = listed.filter(wantsMirror).map { (key: $0.key, display: $0.displayID) }
+        let leader = MirrorPlan.leader(mac: mac, mirroring: wanted, optimizedFor: mirrorOptimizedFor)
+        if seen.mirroring == Set(wanted.map(\.key)) && (wanted.isEmpty || seen.leader == leader) { return }
+        let now = CACurrentMediaTime()
+        if now < mirrorGraceUntil || listed.contains(where: { !$0.isRunning }) {
+            mirrorEnforcements = mirrorEnforcements.filter { now - $0 < 10 } + [now]
+            if mirrorEnforcements.count <= 3 {
+                applyMirroring()
+                return
+            }
+            Log.warning(.display, "macOS keeps changing the mirroring: the app follows it")
+        }
+        adoptMirroring(seen, listed: listed)
+    }
+
+    /// System Settings' mirroring, as the app's settings
+    private func adoptMirroring(_ seen: MirrorPlan.Observed, listed: [ScreenStream]) {
+        let adopted = MirrorPlan.adopted(seen, screens: listed.map(\.key))
+        adoptingMirror = true
+        defer { adoptingMirror = false }
+        // "Optimize for" only where the one saved would give another leader (any PC stays any PC)
+        let mirroring = listed.filter { seen.mirroring.contains($0.key) }.map { (key: $0.key, display: $0.displayID) }
+        if let leader = adopted.optimizedFor,
+           leader != MirrorPlan.leader(mac: macDisplayID, mirroring: mirroring, optimizedFor: mirrorOptimizedFor) {
+            mirrorOptimizedFor = leader
+        }
+        for (key, on) in adopted.perPC {
+            guard let s = streams[key] else { continue }
+            let device = ScreenKey.device(of: s.target)
+            guard var permissions = pairingManager.permissions(for: device), permissions.showsMacScreen != on else { continue }
+            permissions.showsMacScreen = on
+            setPermissions(permissions, for: device)
+        }
+        if mirrorsMac != adopted.mirrorsAll { mirrorsMac = adopted.mirrorsAll }
+        let names = listed.filter { seen.mirroring.contains($0.key) }.map { "‘\($0.name)’" }
+        Log.info(.display, "System Settings → Displays: " + (names.isEmpty ? "no PC's screen mirrors this Mac"
+                 : names.joined(separator: ", ") + " mirror" + (names.count == 1 ? "s" : "") + " this Mac, optimized for "
+                    + (seen.leader == MirrorPlan.mac ? "this Mac" : streams[seen.leader].map { "‘\($0.name)’" } ?? "a PC"))
+                 + ": the app does the same now")
+    }
+
+    /// Each PC's screen's place in this Mac's mirror set
+    private func mirrorRoles() -> [String: MirrorRole] {
+        let mac = macDisplayID
+        let master = ScreenStream.shown(on: mac)
+        var roles: [String: MirrorRole] = [:]
+        for s in streams.values {
+            guard case .own = s.source, s.displayID != 0, s.displayID != mac,
+                  ScreenStream.shown(on: s.displayID) == master else { continue }
+            if master == mac || !streams.values.contains(where: { $0.displayID == master }) {
+                roles[s.key] = .macLeads
+            } else if master == s.displayID {
+                roles[s.key] = .leads
+            } else {
+                roles[s.key] = .follows(streams.values.first { $0.displayID == master }?.name ?? "another screen")
+            }
+        }
+        return roles
+    }
+
+    /// This Mac's display's resolutions (MacDisplayModes), read again after the displays change
+    private func macResolutions() -> [ScreenSize] {
+        let mac = macDisplayID
+        if let cache = macResolutionsCache, cache.display == mac { return cache.sizes }
+        let sizes = MacDisplayModes.resolutions(of: mac)
+        macResolutionsCache = (mac, sizes)
+        return sizes
+    }
+
+    /// The resolution of this Mac's display while it mirrors none of the PCs' screens
+    private func rememberMacSize() {
+        let mac = macDisplayID
+        guard CGDisplayMirrorsDisplay(mac) == kCGNullDirectDisplay, let size = VirtualDisplayManager.size(of: mac) else { return }
+        macOwnSize = (mac, size)
+    }
+
+    /// Back to it after this Mac's display mirrored a PC's screen (macOS may leave it at another)
+    private func restoreMacSize() {
+        let mac = macDisplayID
+        guard let remembered = macOwnSize, remembered.display == mac, CGDisplayMirrorsDisplay(mac) == kCGNullDirectDisplay,
+              let now = VirtualDisplayManager.size(of: mac), now != remembered.size,
+              let mode = MacDisplayModes.mode(remembered.size, of: mac) else { return }
+        let own = remembered.size
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
+        CGConfigureDisplayWithDisplayMode(config, mac, mode, nil)
+        let result = CGCompleteDisplayConfiguration(config, .permanently)
+        Log.info(.display, "This Mac's display back at its own \(own.text) (\(now.text) while it mirrored a PC's screen)"
+                 + (result == .success ? "" : " (error \(result.rawValue))"))
+    }
+
+    /// Mirror optimized for this Mac: this Mac's display's resolution (the
+    /// PCs show it). As System Settings → Displays sets it.
+    func setMacResolution(_ size: ScreenSize) {
+        let mac = macDisplayID
+        guard let mode = MacDisplayModes.mode(size, of: mac) else {
+            Log.warning(.display, "This Mac's display has no \(size.text) mode")
+            return
+        }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
+        CGConfigureDisplayWithDisplayMode(config, mac, mode, nil)
+        let result = CGCompleteDisplayConfiguration(config, .permanently)
+        Log.info(.display, "This Mac's resolution: \(size.text)" + (result == .success ? "" : " (refused: \(result.rawValue))"))
+        publishScreens()   // then displaysChanged captures it at that size
+    }
+
+    /// Tests (the loopback's real mode): who leads this Mac's mirror set ("mac", a screen's key, "" none)
+    /// and the screens in it
+    func mirrorForTests() -> (leader: String, mirroring: [String]) {
+        let roles = mirrorRoles()
+        let leader = roles.first { $0.value == .leads }?.key ?? (roles.isEmpty ? "" : MirrorPlan.mac)
+        return (leader, roles.keys.sorted())
     }
 
     // ── Frame rates: each screen's, and the shared encoder's (S2) ───────────
@@ -890,6 +1174,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         await MainActor.run {
             guard !self.isCapturing else { return }
             self.applyScreenSettings()
+            self.rememberMacSize()
             self.isCapturing = true
             self.errorMessage = nil
             self.sender.startListening()
@@ -907,6 +1192,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     /// Stop sharing: every PC is disconnected and every screen goes
     func stopCapture() {
         guard isCapturing else { return }
+        releaseMirroring()   // this Mac's display its own again, at its own resolution
         isCapturing = false
         sender.shutdown()
         for s in streams.values { s.stop() }
@@ -971,9 +1257,13 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
         let watching = sender.watchers
         let connected = sender.connectedDevices
         let numbers = sender.receiverNumbers()   // S5
+        let roles = mirrorRoles()
+        let macSize = roles.values.contains(.macLeads) ? VirtualDisplayManager.size(of: macDisplayID) : nil
+        let macSizes = macSize == nil ? [] : macResolutions()
         let list = streams.values.map { s -> ScreenInfo in
             let es = s.encoderStats()
-            var showsMac = false
+            let role = roles[s.key] ?? .none
+            var showsMac = role != .none
             if case .mac = s.source { showsMac = true }
             return ScreenInfo(id: s.key, name: s.name, width: s.isRunning ? s.width : s.requestedSize.width,
                               height: s.isRunning ? s.height : s.requestedSize.height, fps: s.fps, showsMac: showsMac,
@@ -986,7 +1276,8 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
                                   && (pairingManager.permissions(for: ScreenKey.device(of: s.target))?.control ?? false),
                               resolutions: s.resolutions,
                               automatic: ScreenSize(width: s.requestedSize.width, height: s.requestedSize.height),
-                              chosen: s.chosenSize, mirrored: s.isMirrored,
+                              chosen: s.chosenSize, mirrored: s.isMirrored, mirror: role,
+                              macResolutions: role == .macLeads ? macSizes : [], macSize: role == .macLeads ? macSize : nil,
                               running: s.isRunning, encodedFps: es.encodedFps, mbps: es.outputBitrateMbps)
         }.sorted { ($0.controls ? 0 : 1, $0.id == WatchPolicy.macScreenKey ? 1 : 0, $0.name)
                  < ($1.controls ? 0 : 1, $1.id == WatchPolicy.macScreenKey ? 1 : 0, $1.name) }
@@ -1026,7 +1317,7 @@ final class ScreenCaptureEngine: NSObject, ObservableObject {
     @discardableResult
     func moveFrontWindow(to screen: ScreenInfo) -> WindowMover.Outcome {
         guard let stream = stream(forKey: screen.id), stream.isRunning, stream.displayID != 0 else { return .noWindow }
-        let outcome = WindowMover.moveFrontWindow(to: stream.displayID)
+        let outcome = WindowMover.moveFrontWindow(to: stream.capturedID != 0 ? stream.capturedID : stream.displayID)
         lastWindowMove = WindowMoveNote(screen: screen.name, outcome: outcome, id: (lastWindowMove?.id ?? 0) + 1)
         return outcome
     }

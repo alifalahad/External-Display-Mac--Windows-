@@ -5,6 +5,9 @@
 // in one line squeezed its texts to a letter per line once): who and what,
 // its resolution (a menu: ScreenPlan.resolutions), who has the mouse and
 // keyboard and the ⋯ menu; then the live numbers — what the encoder sends,
+// Mirrored, its resolution is the one of the screen that leads the mirror
+// set ("Optimize for"): this Mac's display's (the menu sets that), its own,
+// or another PC's (then only shown).
 // its PC's delay, round trip and loss — and who watches.
 // Its own view, so that a test can draw it (HubTests). Names come from the
 // network: shown verbatim.
@@ -19,6 +22,7 @@ struct ScreenRowView: View {
     var showSettings: () -> Void = {}
     var mirror: ((Bool) -> Void)?          // nil: every PC mirrors already (Mirror)
     var setResolution: (ScreenSize?) -> Void = { _ in }
+    var setMacResolution: (ScreenSize) -> Void = { _ in }
     var rename: () -> Void = {}
     var stop: () -> Void = {}
 
@@ -36,13 +40,18 @@ struct ScreenRowView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(1)
-                if screen.resolutions.isEmpty {   // this Mac's own screen: its size is System Settings'
-                    Text(verbatim: "\(screen.width) × \(screen.height)" + (screen.showsMac && !macOwn ? " · mirrors this Mac" : ""))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else {
-                    resolutionMenu
+                switch screen.mirror {
+                case .macLeads where !screen.macResolutions.isEmpty:
+                    macResolutionMenu
+                case .follows(let leader):
+                    sizeText("\(screen.width) × \(screen.height) · as ‘\(leader)’")
+                        .help("Mirrored: it shows ‘\(leader)’'s screen, at that screen's resolution (Optimize for)")
+                default:
+                    if screen.resolutions.isEmpty {   // this Mac's own screen: its size is System Settings'
+                        sizeText("\(screen.width) × \(screen.height)" + (screen.showsMac && !macOwn ? " · mirrors this Mac" : ""))
+                    } else {
+                        resolutionMenu
+                    }
                 }
                 Spacer(minLength: 8)
                 if !macOwn {
@@ -99,6 +108,40 @@ struct ScreenRowView: View {
         return text
     }
 
+    private func sizeText(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+
+    /// Mirror optimized for this Mac: this Mac's display's resolution, as
+    /// System Settings → Displays offers it (the PC shows that picture)
+    private var macResolutionMenu: some View {
+        let now = screen.macSize ?? ScreenSize(width: screen.width, height: screen.height)
+        var sizes = screen.macResolutions
+        if !sizes.contains(now) { sizes.append(now) }
+        let choice = Binding<ScreenSize>(get: { now }, set: { size in
+            DispatchQueue.main.async { setMacResolution(size) }
+        })
+        return Menu {
+            Picker("This Mac's resolution", selection: choice) {
+                ForEach(sizes, id: \.self) { size in
+                    Text(size.text).tag(size)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Text(verbatim: "\(now.text) · this Mac's")
+                .font(.caption)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!screen.running)
+        .help("Mirrored, optimized for this Mac: the PC shows this Mac's screen at this Mac's resolution. "
+              + "Optimize for the PC to give it its own.")
+    }
+
     /// Its resolution, and the others it offers
     private var resolutionMenu: some View {
         let now = ScreenSize(width: screen.width, height: screen.height)
@@ -122,7 +165,8 @@ struct ScreenRowView: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .disabled(!screen.running || screen.mirrored)
-        .help(screen.mirrored ? "System Settings mirrors this screen: its size is the other screen's"
+        .help(screen.mirrored ? "It mirrors another display: its size is that display's"
+              : screen.mirror == .leads ? "Mirrored, optimized for this PC: this Mac's screen shows this resolution too. It changes at once."
               : "Resolution: a larger one gives more room and smaller text. It changes at once.")
     }
 

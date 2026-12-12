@@ -376,27 +376,50 @@ std::string SecondScreenNotice(SecondScreenNoticeKind kind, const std::string& m
     return std::string();
 }
 
+/// 1.1: a Mac on another network, through Tailscale: what to do on this PC
+std::string TailscaleHelp(NetworkFacts::Tailscale tailscale) {
+    switch (tailscale) {
+        case NetworkFacts::Tailscale::NotInstalled:
+            return "The Mac on another network? Install Tailscale (free, tailscale.com/download) on this PC and on "
+                   "the Mac, and sign in to both with the same account: the Mac then shows up here by its name, "
+                   "wherever it is, and its password connects.";
+        case NetworkFacts::Tailscale::SignedOut:
+            return "The Mac on another network? Tailscale is on this PC but signed out: open it and sign in with the "
+                   "same account as on the Mac.";
+        case NetworkFacts::Tailscale::Off:
+            return "The Mac on another network? Tailscale is on this PC but not connected: open it and connect.";
+        case NetworkFacts::Tailscale::On:
+            return "Tailscale is connected, but no Mac there shares its screen: on the Mac, sign in to Tailscale with "
+                   "the same account and click Start in External Display.";
+        case NetworkFacts::Tailscale::Unknown:
+            break;
+    }
+    return {};
+}
+
 std::string SearchHelp(const NetworkFacts& facts, double secondsSearching) {
     const std::string still = "Still nothing after " + Seconds(secondsSearching) + " s. ";
     if (facts.checked && !facts.connected) {
         return still + "This PC is not connected to a network. Connect it to the same Wi-Fi or network as the "
                        "Mac (Settings → Network & Internet).";
     }
+    const std::string elsewhere = TailscaleHelp(facts.tailscale);
+    const std::string more = elsewhere.empty() ? std::string() : "\n\n" + elsewhere;
     if (facts.checked && facts.publicNetwork) {
         const std::string name = facts.networkName.empty() ? std::string("this network") : "‘" + facts.networkName + "’";
         return still + "Windows treats " + name + " as a Public network, which hides other devices. Make it "
                        "Private: Settings → Network & Internet → Wi-Fi (or Ethernet) → " + name +
-                       " → Network profile type: Private. Or press A and type the Mac's address.";
+                       " → Network profile type: Private. Or press A and type the Mac's address." + more;
     }
     if (facts.checked && (facts.firewall == NetworkFacts::Firewall::Blocked ||
                           facts.firewall == NetworkFacts::Firewall::NoRule)) {
         return still + "Windows Firewall does not let this app hear the Mac. Windows Security → Firewall & "
                        "network protection → Allow an app through firewall → ExternalDisplayReceiver: tick "
-                       "Private. Or press A and type the Mac's address.";
+                       "Private. Or press A and type the Mac's address." + more;
     }
     return still + "Check that both are on the same network. Some networks (guest Wi-Fi, many offices) hide "
-                   "devices from each other: press A and type the Mac's address, which the Mac app shows under "
-                   "\"If the PC cannot find this Mac\".";
+                   "devices from each other: press A and type the Mac's address, which the Mac app shows while it "
+                   "waits (\"Not in the PC's list?\")." + more;
 }
 
 std::string LastUsedText(int64_t lastUsedSeconds, int64_t nowSeconds) {

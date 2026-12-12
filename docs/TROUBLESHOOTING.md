@@ -323,16 +323,21 @@ Mac was told (`Telling the Mac: pointer drawn here / in the video`).
 
 ### Quick answers (1.1)
 
-- **The Dock does not come to the PC's screen:** move the pointer to the very bottom of the PC's
-  screen and leave it there for a moment. The Mac moves it a little there by itself (the PC stops
-  reporting moves at its screen's edge); the Mac's log says "rests at the Dock's edge". Displays
-  must have separate Spaces (System Settings → Desktop & Dock), as by default.
+- **Typing in the Mac app's Settings lands in Xcode:** fixed in 1.1.1 (an app run from Xcode had
+  no right to the keyboard). Run it again from Xcode after `git pull`.
+- **The Dock does not come to the PC's screen:** use full screen on the PC (**F11**), move the
+  pointer to the very bottom and leave it there, or push on. The Mac then glides it a little along
+  the edge (the PC stops reporting moves there); its log says "pushes at the edge" and "rests at
+  the Dock's edge". No such line: the PC never reported its pointer at the bottom (in a window, the
+  pointer leaves the picture first). Displays must have separate Spaces (System Settings → Desktop
+  & Dock), as by default; with an app in full screen on the Mac's own screen, macOS may keep the
+  Dock there.
 - **The resolution does not change:** choose it beside the PC's screen in the Mac's window (or in
-  System Settings → Displays for that screen). While System Settings mirrors that screen, its size
-  is the other screen's: the menu is greyed.
-- **Mirroring from System Settings:** works; the PC shows the screen being mirrored, with black
-  bars when the shapes differ. The app's own **Mirror** (top of its window) does the same without
-  System Settings.
+  System Settings → Displays for that screen). Mirrored, the screen that leads sets it (*Optimize
+  for*): the menu sets the PC's, or the Mac's own when optimized for this Mac.
+- **No "Optimize for" in System Settings:** it shows while a PC's screen mirrors the Mac's (Mirror
+  in the app, or "Mirror for Built-in Display" in System Settings), on 1.1.1 or later; 1.1's Mirror
+  made no screen for the PC. The app has the same choice beside Mirror, and each follows the other.
 - **The PC is on another network:** see *From another network* in [INSTALL.md](INSTALL.md).
 - **"That is not this Mac's password":** capital letters count; spaces at either end do not. After
   five wrong ones the Mac takes none for a minute, then 5, 15, 60 minutes; the Mac's window says so.

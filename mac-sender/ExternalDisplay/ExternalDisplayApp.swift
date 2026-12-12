@@ -6,6 +6,10 @@
 // (DEVICES.md D8): a second start shows the first copy's window and ends.
 // SCREENS.md S5: a menu in the menu bar and a Screens menu send the front
 // window to a PC's screen (ScreensMenu). Settings (⌘,): SettingsView.
+// Run from Xcode (or swift run) the app has no bundle, and macOS gives such a
+// program no right to become the active app: the keyboard would stay with Xcode
+// (typing in Settings landed in Package.swift). AppDelegate makes it a regular
+// app, with a Dock icon, at launch.
 // =============================================================================
 
 import SwiftUI
@@ -13,6 +17,7 @@ import SwiftUI
 @main
 struct ExternalDisplayApp: App {
     static let mainWindowId = "main"
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var engine = ScreenCaptureEngine()
 
     init() {
@@ -40,6 +45,25 @@ struct ExternalDisplayApp: App {
 
         Settings {   // ⌘, and the toolbar's gear
             SettingsView(engine: engine)
+        }
+    }
+}
+
+/// Without a bundle (Xcode, swift run) the activation policy is .prohibited: the
+/// windows show but never get the keyboard. The packaged app is already regular.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !NSApp.isActive else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 }

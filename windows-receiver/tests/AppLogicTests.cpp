@@ -728,7 +728,8 @@ static void TestSearchHelp() {
     CHECK(Contains(s.body, "Press A to type the Mac's address") && Contains(s.footer, "A type the Mac's address"));
     in.secondsInPhase = 12;
     s = BuildStatus(in);
-    CHECK(Contains(s.body, "Some networks") && Contains(s.body, "If the PC cannot find this Mac"));
+    CHECK(Contains(s.body, "Some networks") && Contains(s.body, "Not in the PC's list?"));
+    CHECK(!Contains(s.body, "Tailscale"));   // not known yet: nothing said about it
     in.network.checked = true;
     in.network.connected = false;
     CHECK(Contains(BuildStatus(in).body, "not connected to a network"));
@@ -744,6 +745,22 @@ static void TestSearchHelp() {
     CHECK(Contains(BuildStatus(in).body, "Windows Firewall does not let this app"));
     in.network.firewall = NetworkFacts::Firewall::Allowed;
     CHECK(Contains(BuildStatus(in).body, "Some networks"));
+    // 1.1: the Mac on another network, through Tailscale: what to do on this PC
+    in.network.tailscale = NetworkFacts::Tailscale::NotInstalled;
+    s = BuildStatus(in);
+    CHECK(Contains(s.body, "Some networks") && Contains(s.body, "Install Tailscale") && Contains(s.body, "same account")
+          && Contains(s.body, "its password connects"));
+    in.network.tailscale = NetworkFacts::Tailscale::SignedOut;
+    CHECK(Contains(BuildStatus(in).body, "signed out: open it and sign in"));
+    in.network.tailscale = NetworkFacts::Tailscale::Off;
+    CHECK(Contains(BuildStatus(in).body, "not connected: open it and connect"));
+    in.network.tailscale = NetworkFacts::Tailscale::On;
+    CHECK(Contains(BuildStatus(in).body, "no Mac there shares its screen"));
+    in.network.publicNetwork = true;   // with another problem too: both said
+    s = BuildStatus(in);
+    CHECK(Contains(s.body, "Network profile type: Private") && Contains(s.body, "no Mac there shares its screen"));
+    in.network.connected = false;      // no network at all: only that
+    CHECK(!Contains(BuildStatus(in).body, "Tailscale"));
 }
 
 static void TestPairingClosedText() {

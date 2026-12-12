@@ -11,6 +11,10 @@
 // hand on the Mac. (Measured: a wiggle of a point either way shows the Dock
 // over a full-screen app, but does not bring it from another display; a
 // glide along the edge does both.)
+// While it glides, the PC's own moves along that edge (its pushes, at up to
+// 120 a second) only move the glide: warped back to the PC's point each time,
+// the pointer jumped to and fro instead of gliding. A push after a glide
+// starts another one, for a hand that keeps pushing.
 //
 // EdgeHold decides (pure, unit-tested); InputInjector runs it.
 // =============================================================================
@@ -51,6 +55,7 @@ struct EdgeHold {
 
     private(set) var since: Double?            // when it came to the edge; nil: it is not there
     private(set) var point = CGPoint.zero      // on the edge's last row of points
+    private(set) var gliding = false           // from its arrival until the glide is over
     private var step = 0
 
     /// Where `point` is at the Dock's edge of `bounds`: there, on its last
@@ -64,21 +69,36 @@ struct EdgeHold {
         }
     }
 
-    /// The pointer moved, no button held. True: it is at the edge (and wasn't before)
-    mutating func moved(to point: CGPoint, bounds: CGRect, edge: DockEdge, now: Double) -> Bool {
+    /// What a move of the PC's pointer (no button held) is to the hold
+    enum Move: Equatable {
+        case away       // not at the edge: nothing held
+        case arrived    // came to the edge (or pushed on there after a glide): a glide starts
+        case resting    // at the edge while it glides: the glide carries the pointer, not this move
+        case stays      // at the edge, its glide over: an ordinary move
+    }
+
+    /// The pointer moved, no button held; `pushed`: the PC's mouse pushed on
+    /// beyond the edge (its screen stops it there)
+    mutating func moved(to point: CGPoint, bounds: CGRect, edge: DockEdge, now: Double, pushed: Bool = false) -> Move {
         guard let there = Self.onEdge(point, of: bounds, edge: edge) else {
             since = nil
-            return false
+            gliding = false
+            return .away
         }
         self.point = there
-        guard since == nil else { return false }
+        if gliding { return .resting }
+        guard since == nil || pushed else { return .stays }
         since = now
         step = 0
-        return true
+        gliding = true
+        return .arrived
     }
 
     /// A click, a drag, another PC: not held any more
-    mutating func end() { since = nil }
+    mutating func end() {
+        since = nil
+        gliding = false
+    }
 
     enum Tick: Equatable {
         case wait
@@ -88,7 +108,10 @@ struct EdgeHold {
 
     /// Sixty times a second while it is at the edge
     mutating func tick(now: Double, bounds: CGRect, edge: DockEdge) -> Tick {
-        guard let since, now - since < Self.after + Self.lasting else { return .done }
+        guard gliding, let since, now - since < Self.after + Self.lasting else {
+            gliding = false
+            return .done
+        }
         guard now - since >= Self.after else { return .wait }
         // 0, 1, … glide, glide − 1, … 1, 0, 1, …: along the edge and back
         let phase = step % (2 * Self.glide)

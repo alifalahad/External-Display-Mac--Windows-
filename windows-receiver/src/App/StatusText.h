@@ -70,11 +70,14 @@ struct FoundMac {
 /// What this PC can find out about why no Mac answers (DEVICES.md D7)
 struct NetworkFacts {
     enum class Firewall { Unknown, Allowed, Blocked, NoRule };
+    /// Tailscale on this PC (1.1: Macs on other networks; TailnetFinder)
+    enum class Tailscale { Unknown, NotInstalled, Off, SignedOut, On };
     bool checked = false;          // the rest is known
     bool connected = true;         // an IPv4 network is up
     bool publicNetwork = false;    // Windows treats it as Public: devices stay hidden
     std::string networkName;       // of the Public one
     Firewall firewall = Firewall::Unknown;   // this app, inbound, for the current profile
+    Tailscale tailscale = Tailscale::Unknown;
 };
 
 /// One row of F6's list of screens (SCREENS.md S4)

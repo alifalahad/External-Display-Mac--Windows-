@@ -428,6 +428,15 @@ static void TestTailscaleStatus() {
     CHECK(ParseTailscaleStatus(std::string(200, '[')).empty());   // too deep: nothing, no crash
     CHECK(ParseTxt({ "id=000102030405060708090a0b0c0d0e0f", "pw=1" }).password);
     CHECK(!ParseTxt({ "pw=0" }).password && !ParseTxt({ "name=Studio" }).password);
+    // Whether it is connected (1.1: the search screen says what to do)
+    CHECK(ParseTailscaleBackend(R"({"BackendState": "Running", "Peer": {}})") == TailscaleBackend::Running);
+    CHECK(ParseTailscaleBackend(R"({"BackendState": "NeedsLogin"})") == TailscaleBackend::NeedsLogin);
+    CHECK(ParseTailscaleBackend(R"({"BackendState": "NeedsMachineAuth"})") == TailscaleBackend::NeedsLogin);
+    CHECK(ParseTailscaleBackend(R"({"BackendState": "Stopped"})") == TailscaleBackend::Stopped);
+    CHECK(ParseTailscaleBackend(R"({"BackendState": "Starting"})") == TailscaleBackend::Unknown);
+    CHECK(ParseTailscaleBackend(R"({"BackendState": 3})") == TailscaleBackend::Unknown);
+    CHECK(ParseTailscaleBackend("failed to connect to local tailscaled") == TailscaleBackend::Unknown);
+    CHECK(ParseTailscaleBackend(json) == TailscaleBackend::Unknown);   // no state in it
 }
 
 int main() {

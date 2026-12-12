@@ -1661,6 +1661,7 @@ void ReceiverApp::updateStatus(int64_t nowUs) {
         (!network_.checked || nowUs - lastNetworkCheckUs_ >= 15'000'000)) {
         const NetworkFacts before = network_;
         network_ = CheckNetwork();
+        network_.tailscale = finder_ ? finder_->tailscale() : NetworkFacts::Tailscale::Unknown;   // 1.1: another network
         lastNetworkCheckUs_ = nowUs;
         if (!before.checked || before.connected != network_.connected || before.publicNetwork != network_.publicNetwork ||
             before.firewall != network_.firewall) {

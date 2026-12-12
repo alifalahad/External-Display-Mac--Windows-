@@ -1640,6 +1640,12 @@ final class StreamSender: ObservableObject {
     /// PC that says no size gets it; macScreenSize: this Mac's own screen, for
     /// a PC that shows it. Any thread. From more screens to fewer, the PCs that
     /// got theirs last wait again.
+    /// This Mac's own screen has another size (System Settings, Mirror): only
+    /// that; how many screens stays as set. Any thread.
+    func setMacScreenSize(_ size: (width: Int, height: Int)) {
+        networkQueue.async { [weak self] in self?.macScreenSize = size }
+    }
+
     func setScreens(max: Int, fallbackSize: (width: Int, height: Int), macScreenSize: (width: Int, height: Int)) {
         networkQueue.async { [weak self] in
             guard let self else { return }
@@ -1691,24 +1697,14 @@ final class StreamSender: ObservableObject {
     /// This PC shows this Mac's own screen: Mirror, or its own setting (Paired PCs)
     private func showsMac(_ peer: Peer) -> Bool { mirrorsMac || peer.rights.showsMacScreen }
 
-    /// Its own screen or this Mac's (SCREENS.md S2): the engine makes the other
-    private func showOtherScreen(_ peer: Peer) {
-        guard peer.screenAnnounced else { return }   // asked for soon anyway
-        peer.screenAnnounced = false
-        stopVideo(peer)
-        announceScreen(peer)
-    }
-
     /// Mirror: every PC shows this Mac's own screen; off (Extend): a screen of
-    /// its own, unless its setting says this Mac's. The PCs change over at
-    /// once, connected. Any thread.
+    /// its own, unless its setting says this Mac's. Each PC keeps its screen:
+    /// the engine puts it in this Mac's mirror set or takes it out (MirrorPlan),
+    /// and its picture follows. Any thread.
     func setMirrorsMac(_ on: Bool) {
         networkQueue.async { [weak self] in
             guard let self, self.mirrorsMac != on else { return }
-            let shown = self.showing.compactMap { self.peers[$0] }
-            let before = Set(shown.filter { self.showsMac($0) }.map(\.id))
             self.mirrorsMac = on
-            for peer in shown where self.showsMac(peer) != before.contains(peer.id) { self.showOtherScreen(peer) }
             self.tellScreens()   // S4: whose screen others may watch
         }
     }
@@ -2537,16 +2533,13 @@ final class StreamSender: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, let rights = self.pairingManager?.permissions(for: deviceId) else { return }
             for peer in self.peers.values where peer.deviceId == deviceId && peer.authenticated {
-                let before = self.showsMac(peer)
-                peer.rights = rights
-                let screenChanged = self.showsMac(peer) != before
+                peer.rights = rights   // "Shows this Mac's screen": its screen stays, the engine mirrors it
                 if !rights.watchesOthers && peer.watching != nil {   // S4
                     self.endWatching(peer, .refused, why: "not allowed any more on this Mac")
                 }
                 if peer.managesRights && peer.allowed {
                     self.send(peer, .permissions, PermissionsPayload(self.effectiveRights(peer)).serialize())
                 }
-                if screenChanged && self.showing.contains(peer.id) { self.showOtherScreen(peer) }
             }
             // S3: view only now: control goes to the next PC; allowed now and nobody has it: to this one
             let before = self.controlDevice

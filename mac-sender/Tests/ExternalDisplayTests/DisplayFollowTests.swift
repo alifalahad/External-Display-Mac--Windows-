@@ -51,7 +51,7 @@ final class DisplayFollowTests: XCTestCase {
 
     func testAPointerRestingAtTheEdgeGlidesAlongItForAWhile() {
         var hold = EdgeHold()
-        XCTAssertTrue(hold.moved(to: CGPoint(x: -700, y: 963), bounds: screen, edge: .bottom, now: 10))
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -700, y: 963), bounds: screen, edge: .bottom, now: 10), .arrived)
         XCTAssertEqual(hold.tick(now: 10.02, bounds: screen, edge: .bottom), .wait, "one passing by is left alone")
         var points: [CGPoint] = []
         var now = 10.1
@@ -68,18 +68,41 @@ final class DisplayFollowTests: XCTestCase {
         XCTAssertEqual(points.map(\.x).min(), -700 - CGFloat(EdgeHold.glide), "a glide towards the middle, and back")
         XCTAssertEqual(points[1].x - points[0].x, -1)
         XCTAssertEqual(hold.tick(now: now + 5, bounds: screen, edge: .bottom), .done)
-        XCTAssertFalse(hold.moved(to: CGPoint(x: -600, y: 963), bounds: screen, edge: .bottom, now: now + 6),
-                       "along the edge: not again until it has left it")
-        XCTAssertFalse(hold.moved(to: CGPoint(x: -600, y: 500), bounds: screen, edge: .bottom, now: now + 7))
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -600, y: 963), bounds: screen, edge: .bottom, now: now + 6), .stays,
+                       "along the edge: an ordinary move, not another glide until it has left it")
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -600, y: 500), bounds: screen, edge: .bottom, now: now + 7), .away)
         XCTAssertEqual(hold.tick(now: now + 7, bounds: screen, edge: .bottom), .done, "away from the edge: nothing")
-        XCTAssertTrue(hold.moved(to: CGPoint(x: -600, y: 963), bounds: screen, edge: .bottom, now: now + 8), "back: again")
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -600, y: 963), bounds: screen, edge: .bottom, now: now + 8), .arrived,
+                       "back: again")
         hold.end()   // a click
         XCTAssertEqual(hold.tick(now: now + 8.2, bounds: screen, edge: .bottom), .done)
     }
 
+    func testThePCsPushesMoveTheGlideInsteadOfPullingThePointerBack() {
+        var hold = EdgeHold()
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -700, y: 963), bounds: screen, edge: .bottom, now: 0, pushed: true), .arrived)
+        // Pushes at 120 a second while it glides: the glide carries the pointer
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -700, y: 963), bounds: screen, edge: .bottom, now: 0.05, pushed: true), .resting)
+        guard case .push(let first, _, _) = hold.tick(now: 0.1, bounds: screen, edge: .bottom) else { return XCTFail("no glide") }
+        XCTAssertEqual(first.x, -700)
+        // The PC's pointer moved along the edge meanwhile: the glide goes on from there
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -650, y: 962), bounds: screen, edge: .bottom, now: 0.11), .resting)
+        guard case .push(let next, _, _) = hold.tick(now: 0.12, bounds: screen, edge: .bottom) else { return XCTFail("no glide") }
+        XCTAssertEqual(next, CGPoint(x: -651, y: 963), "one point along, from the PC's new place")
+        // The glide is over: a plain move is an ordinary one, a push glides again
+        XCTAssertEqual(hold.tick(now: 3, bounds: screen, edge: .bottom), .done)
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -650, y: 963), bounds: screen, edge: .bottom, now: 3.1), .stays)
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -650, y: 963), bounds: screen, edge: .bottom, now: 3.2, pushed: true), .arrived,
+                       "a hand that keeps pushing gets the Dock again")
+        XCTAssertEqual(hold.tick(now: 3.21, bounds: screen, edge: .bottom), .wait)
+        // A button down: nothing held
+        hold.end()
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -650, y: 963), bounds: screen, edge: .bottom, now: 3.3), .arrived)
+    }
+
     func testAtTheSideTheDockIsPushedSideways() {
         var hold = EdgeHold()
-        XCTAssertTrue(hold.moved(to: CGPoint(x: -1535, y: 400), bounds: screen, edge: .left, now: 0))
+        XCTAssertEqual(hold.moved(to: CGPoint(x: -1535, y: 400), bounds: screen, edge: .left, now: 0), .arrived)
         guard case .push(let p, let dx, let dy) = hold.tick(now: 0.2, bounds: screen, edge: .left) else { return XCTFail("no push") }
         XCTAssertEqual(p.x, -1536, "on the left edge")
         XCTAssertEqual(dx, 0)

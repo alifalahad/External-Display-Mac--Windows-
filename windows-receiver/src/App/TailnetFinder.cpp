@@ -83,7 +83,11 @@ std::wstring TailscaleProgram() {
 
 TailnetFinder::TailnetFinder() {
     const std::wstring program = TailscaleProgram();
-    if (!program.empty()) thread_ = std::thread(&TailnetFinder::run, this, program);
+    if (program.empty()) {
+        state_.store(static_cast<int>(NetworkFacts::Tailscale::NotInstalled));
+        return;
+    }
+    thread_ = std::thread(&TailnetFinder::run, this, program);
 }
 
 TailnetFinder::~TailnetFinder() {
@@ -102,7 +106,13 @@ void TailnetFinder::run(std::wstring program) {
     while (!stop_.load()) {
         std::string json;
         std::vector<FoundMac> macs;
+        NetworkFacts::Tailscale state = NetworkFacts::Tailscale::Off;   // no answer: its service does not run
         if (OutputOf(program, L"status --json", json, stop_)) {
+            switch (ParseTailscaleBackend(json)) {
+                case TailscaleBackend::Running:    state = NetworkFacts::Tailscale::On; break;
+                case TailscaleBackend::NeedsLogin: state = NetworkFacts::Tailscale::SignedOut; break;
+                default:                           state = NetworkFacts::Tailscale::Off; break;
+            }
             for (const TailscaleMac& machine : ParseTailscaleStatus(json)) {
                 if (stop_.load()) return;
                 auto old = oldMacs.find(machine.address);
@@ -126,6 +136,11 @@ void TailnetFinder::run(std::wstring program) {
         if (macs.size() != lastCount) {
             lastCount = macs.size();
             LOG_INFO("Discovery") << "Macs sharing their screen through Tailscale: " << macs.size();
+        }
+        if (static_cast<int>(state) != state_.load()) {
+            LOG_INFO("Discovery") << "Tailscale on this PC: " << (state == NetworkFacts::Tailscale::On ? "connected"
+                : state == NetworkFacts::Tailscale::SignedOut ? "signed out" : "not connected");
+            state_.store(static_cast<int>(state));
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);

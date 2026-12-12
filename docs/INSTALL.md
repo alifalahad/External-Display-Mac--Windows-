@@ -75,8 +75,15 @@ PCs on the Mac's Wi-Fi find it by themselves. For a PC anywhere else (another Wi
 2. Open External Display on both. The PC lists the Mac, marked "another network (Tailscale)":
    choose it and type the password (or pair with a code).
 
-The Mac's Settings say when Tailscale is ready on it. You can also press **A** on the PC and type
-the Mac's Tailscale name, e.g. `alifs-macbook-air`.
+That is all: from then on the PC finds the Mac by its name and connects with its password, from
+any network, as on the same Wi-Fi. Without something on the internet in between, two computers on
+different networks cannot find or reach each other (their routers stop it); Tailscale is that
+something, private and encrypted, and nothing of the picture goes through anyone else's computer
+when the two can reach each other directly.
+
+The Mac's Settings say when Tailscale is ready on it (or open it, when it is installed but not
+connected). When the PC finds no Mac, it says what Tailscale on the PC still needs. You can also
+press **A** on the PC and type the Mac's Tailscale name, e.g. `alifs-macbook-air`.
 
 ## Choosing between Macs
 
@@ -157,6 +164,7 @@ while PCs are connected. Pair each PC once (above); after that they connect by t
   screen* in Paired PCs is the same). With several displays on the Mac, Settings chooses which.
 - **The Dock on a PC's screen:** push the pointer against the bottom of that screen, as on any
   second display; the Dock comes there. Push at the bottom of the Mac's screen to bring it back.
+  On the PC, use full screen (**F11**): in a window, the pointer leaves the picture at its bottom.
 - **May watch other screens** (Paired PCs, per PC, off by default): **F6** on that PC lists the
   Mac's screens — its own, the other PCs', and the Mac's own — and Enter shows the one chosen,
   for a class, a meeting, or helping someone. Its own screen stays on the Mac meanwhile. The PC
@@ -262,9 +270,14 @@ Events**. On the PC: `security.log` next to the .exe.
   picture's quality, the clipboard, and whether the Mac stays awake.
 - **Extend or Mirror** (top of the Mac's window): each PC is one more screen, or every PC shows the
   same as the Mac's screen. It changes at once; the PCs stay connected.
+- **Optimize for** (beside Mirror, and in System Settings → Displays, which follows it): **This
+  Mac** — the PCs show the Mac's picture at the Mac's resolution, with bars when the shapes differ;
+  **a PC** — the picture fills that PC's screen at its resolution, and the Mac's screen shows it
+  with bars.
 - **Resolution:** click the size beside a PC's screen in the Mac's window. *Same as the PC* keeps
   text as large as on the PC; a larger size gives more room. System Settings → Displays lists the
-  same sizes. Windows stay where they are.
+  same sizes. Windows stay where they are. Mirrored, the menu sets the resolution of the screen
+  that leads (*Optimize for*): the PC's, or the Mac's own (*· this Mac's*).
 - **Renaming:** this Mac's name: Settings → Name. A PC's name on the Mac: the ⋯ beside its screen →
   **Rename…** (or PCs → Paired PCs…). The name a PC calls itself: **F7** on that PC.
 - **The Dock** comes to a PC's screen (also over a full-screen app) when you move the pointer to

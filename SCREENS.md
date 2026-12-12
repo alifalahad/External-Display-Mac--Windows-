@@ -271,7 +271,9 @@ myself. From the PCs, send the two `bench-*-summary.txt` files.
   also fixes *Remove* (row 11). The main thread never waits for a display to come or go: macOS
   finishes the change only when every app's main thread is free.
 - **Mirror or extend, per PC.** A PC shows its own screen (extend) or the Mac's built-in screen
-  (mirror).
+  (mirror). Since 1.1.1 a mirroring PC keeps its own screen too, in one mirror set with the Mac's
+  display, as System Settings mirrors (MirrorPlan.swift): System Settings then still lists it,
+  with *Optimize for*, the app offers the same choice, and each follows the other.
 - **Comes and goes.** A PC that disconnects keeps its screen for the grace period of D8. Then
   the app moves that screen's windows to the Mac's built-in screen (Accessibility API) and
   removes the screen. Left to itself, macOS would put them on a Space that is not showing (S1).

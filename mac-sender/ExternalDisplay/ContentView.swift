@@ -226,11 +226,15 @@ struct ContentView: View {
                 .fixedSize()
                 .help("Extend: each PC is one more screen for this Mac. Mirror: every PC shows the same as this Mac's "
                       + "screen. It changes at once, the PCs stay connected.")
-                Text(engine.mirrorsMac ? "PCs show the same as this Mac's screen" : "Each PC is one more screen for this Mac")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .layoutPriority(1)
+                if engine.mirrorsMac || engine.screens.contains(where: { $0.mirror != .none }) {
+                    optimizeForPicker
+                } else {
+                    Text("Each PC is one more screen for this Mac")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                }
                 Spacer(minLength: 12)
                 if !engine.screens.isEmpty { hubSummary }   // S5
             }
@@ -242,6 +246,7 @@ struct ContentView: View {
                                   showSettings: { engine.showDisplaySettings() },
                                   mirror: engine.mirrorsMac ? nil : { engine.setMirror($0, for: screen) },
                                   setResolution: { engine.setResolution($0, for: screen) },
+                                  setMacResolution: { engine.setMacResolution($0) },
                                   rename: {
                                       nameDraft = engine.pairingManager.shownName(for: ScreenKey.device(of: screen.id)) ?? ""
                                       renaming = screen
@@ -275,6 +280,33 @@ struct ContentView: View {
         } message: {
             Text("How this Mac shows it. Empty: the PC's own name.")
         }
+    }
+
+    /// Mirror: whose resolution the mirrored screens use, as System Settings →
+    /// Displays → Optimize for (it shows the same choice, and the app follows it)
+    private var optimizeForPicker: some View {
+        let pcs = engine.screens.filter { $0.mirror != .none }
+        let choice = Binding<String>(get: {
+            if pcs.isEmpty { return engine.mirrorOptimizedFor == MirrorPlan.mac ? MirrorPlan.mac : MirrorPlan.anyPC }
+            return pcs.first { $0.mirror == .leads }?.id ?? MirrorPlan.mac
+        }, set: { value in
+            DispatchQueue.main.async { engine.mirrorOptimizedFor = value }
+        })
+        return Picker("Optimize for", selection: choice) {
+            Text("This Mac").tag(MirrorPlan.mac)
+            if pcs.isEmpty {
+                Text("The PC").tag(MirrorPlan.anyPC)
+            } else {
+                ForEach(pcs) { screen in
+                    Text(verbatim: "‘\(screen.name)’").tag(screen.id)
+                }
+            }
+        }
+        .pickerStyle(.menu)
+        .fixedSize()
+        .help("Whose resolution the mirrored screens use, as Optimize for in System Settings → Displays. This Mac: "
+              + "the PCs show this Mac's picture, with bars when the shapes differ. A PC: its picture fills its screen, "
+              + "and this Mac's screen shows it with bars.")
     }
 
     /// S5: "2 of 4" screens; the encoder's load and staying awake are in its help
@@ -371,6 +403,11 @@ struct ContentView: View {
                     .foregroundStyle(.tertiary)
                     .textSelection(.enabled)
                     .padding(.top, 8)
+                if LocalAddresses.tailnet() == nil {
+                    Text("A PC on another network: Settings → From other networks.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
             } else if engine.isCapturing && engine.previewPaused {
                 message("display", "Showing on your PCs",
                         "Turn on “Preview while streaming” in Settings (⌘,) to see the picture here too.")

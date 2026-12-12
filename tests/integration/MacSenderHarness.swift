@@ -71,6 +71,12 @@
 //   (real mode) systemsize <name>|<w>x<h>        the same in System Settings → Displays
 //   (real mode) systemmirror <name>|on|off       System Settings mirrors its screen to this Mac's
 //   (real mode) mirror on|off                    Extend or Mirror at the top of the Mac's window
+//   (real mode) optimize mac|pc|<name>           Optimize for, beside it (MirrorPlan)
+//   (real mode) macresolution <w>x<h>|own         this Mac's resolution in the screen's menu (own: as
+//                                                at the start, also left so when the harness ends)
+//   and the report adds (real mode) mirror ("PC A<PC A,PC B": the leader of this Mac's mirror set,
+//   "mac" for this Mac, then the screens in it; "" none), macsize (this Mac's display's mode) and
+//   macsizes (the resolutions its screen's menu offers for it)
 //   and the report adds (real mode) dock (the screen showing the Dock: a PC's name, "mac" or "none")
 //   and captured (each screen's display and the one captured: "PC A:5>5")
 //   displaysleep <seconds>        this Mac's displays sleep (pmset displaysleepnow)
@@ -146,6 +152,10 @@ if realCapture {   // the app's settings, in this run's home
     UserDefaults.standard.set(false, forKey: "shareClipboard")   // the Mac's own clipboard stays out of it
 }
 let engine: ScreenCaptureEngine? = realCapture ? ScreenCaptureEngine() : nil
+#if REAL_CAPTURE
+/// This Mac's display's mode at the start (macresolution own; back to it at the end)
+let macStartSize = VirtualDisplayManager.size(of: macDisplay())
+#endif
 let sender = engine?.sender ?? StreamSender()
 #else
 let realCapture = false   // built without the app's engine
@@ -250,9 +260,16 @@ func runCommand(_ line: String) {
             case "askDisplay": p.askBeforeTakingDisplay = on
             case "askControl": p.askBeforeTakingControl = on   // S3
             case "watch": p.watchesOthers = on                   // S4
+            case "macscreen": p.showsMacScreen = on              // "Shows this Mac's screen" (1.1.1: mirrored)
             default: break
             }
         }
+        #if REAL_CAPTURE
+        if let engine {   // as the app does it: also its screen's mirroring
+            engine.setPermissions(p, for: id)
+            return
+        }
+        #endif
         pairing.setPermissions(p, for: id)
         sender.permissionsChanged(deviceId: id)
     case "rename":
@@ -328,6 +345,17 @@ func runCommand(_ line: String) {
         }
     case "mirror":
         engine?.mirrorsMac = (fields.first ?? (parts.count > 1 ? parts[1] : "")) == "on"
+    case "optimize":
+        guard let engine, let what = fields.first ?? (parts.count > 1 ? parts[1] : nil) else { return }
+        engine.mirrorOptimizedFor = what == "mac" ? MirrorPlan.mac : what == "pc" ? MirrorPlan.anyPC
+            : deviceId(named: what) ?? MirrorPlan.anyPC
+    case "macresolution":
+        guard let engine, let what = fields.first ?? (parts.count > 1 ? parts[1] : nil) else { return }
+        let wh = what.split(separator: "x").compactMap { Int($0) }
+        guard let size = what == "own" ? macStartSize : wh.count == 2 ? ScreenSize(width: wh[0], height: wh[1]) : nil else {
+            return print("[Harness]   no such size")
+        }
+        engine.setMacResolution(size)
     #endif
     case "password":
         if parts.count > 1 { password.set(parts[1]) } else { password.remove() }
@@ -355,6 +383,7 @@ func runCommand(_ line: String) {
             + "memoryMB=\(Int(ProcessMetrics().sample().memoryMB))\n"   // S7"
             + "placements=\(placementsText())\ndisplays=\(displaysText())\n"   // S6
             + "dock=\(dockText())\ncaptured=\(capturedText())\npointer=\(pointerText())\n"   // 1.1, real mode
+            + "mirror=\(mirrorText())\nmacsize=\(macSizeText())\nmacsizes=\(macSizesText())\n"   // 1.1, real mode: Optimize for
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
         if let file = environment["EXDP_MAC_REPORT_FILE"] {
             try? report.write(toFile: file, atomically: true, encoding: .utf8)
@@ -958,6 +987,48 @@ func pointerText() -> String {
     #endif
 }
 
+#if REAL_CAPTURE
+/// This Mac's own display: the first online one that is not a PC's screen (in a mirror set the
+/// main display may be a PC's screen)
+func macDisplay() -> CGDirectDisplayID {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+    var count: UInt32 = 0
+    CGGetOnlineDisplayList(32, &ids, &count)
+    let own = ids.prefix(Int(count)).filter { CGDisplayVendorNumber($0) != ScreenPlan.vendor }
+    return own.first { CGDisplayIsBuiltin($0) != 0 } ?? own.first ?? CGMainDisplayID()
+}
+#endif
+
+/// This Mac's mirror set (real mode): "PC A<PC A" optimized for PC A, "mac<PC A,PC B", "" none
+func mirrorText() -> String {
+    #if REAL_CAPTURE
+    guard let engine else { return "" }
+    let set = engine.mirrorForTests()
+    guard !set.leader.isEmpty else { return "" }
+    return (set.leader == MirrorPlan.mac ? "mac" : nameOf(set.leader)) + "<" + set.mirroring.map(nameOf).sorted().joined(separator: ",")
+    #else
+    return ""
+    #endif
+}
+
+/// This Mac's display's resolution now (real mode)
+func macSizeText() -> String {
+    #if REAL_CAPTURE
+    return VirtualDisplayManager.size(of: macDisplay()).map { "\($0.width)x\($0.height)" } ?? ""
+    #else
+    return ""
+    #endif
+}
+
+/// This Mac's display's resolutions, as its screen's menu offers them (real mode)
+func macSizesText() -> String {
+    #if REAL_CAPTURE
+    return MacDisplayModes.resolutions(of: macDisplay()).map { "\($0.width)x\($0.height)" }.joined(separator: ";")
+    #else
+    return ""
+    #endif
+}
+
 /// Each screen's display and the one captured (real mode): "PC A:5>1" while 5 is mirrored to 1
 func capturedText() -> String {
     #if REAL_CAPTURE
@@ -1050,6 +1121,10 @@ DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
           + "receiver RTT \(ns.receiverRttMs.map { String(format: "%.1f", $0) } ?? "-") ms")
     #if REAL_CAPTURE
     if let engine { engine.stopCapture() } else { sender.shutdown() }
+    if let engine, let start = macStartSize, VirtualDisplayManager.size(of: macDisplay()) != start {
+        engine.setMacResolution(start)   // a test that changed it and ended early
+        print("[Harness] this Mac's resolution back at \(start.text)")
+    }
     #else
     sender.shutdown()
     #endif

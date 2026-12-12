@@ -174,7 +174,10 @@ final class InputInjector {
         let delta = Self.moveDeltas(from: lastMousePos, to: point, push: (p.scrollDeltaX, p.scrollDeltaY), step: pushStep)
         pointerLock.lock()
         defer { pointerLock.unlock() }
-        holdAtEdge(point, bounds: bounds)
+        if holdAtEdge(point, bounds: bounds, pushed: delta.sideways != 0) == .resting {
+            lastMousePos = point   // the glide carries the pointer there now (holdTick), from this point
+            return
+        }
         if delta.sideways != 0 {
             pushStep += 1
             point.x = min(max(point.x + delta.sideways, bounds.minX), bounds.maxX - 1)
@@ -199,20 +202,23 @@ final class InputInjector {
     }
 
     /// The pointer of a PC is (or is not) at the Dock's edge of its screen
-    /// now: held there while it rests (pointerLock held)
-    private func holdAtEdge(_ point: CGPoint, bounds: CGRect) {
+    /// now: held there while it rests (pointerLock held). `.resting`: the
+    /// glide carries it, the move itself is not made.
+    private func holdAtEdge(_ point: CGPoint, bounds: CGRect, pushed: Bool) -> EdgeHold.Move {
         guard !leftButtonDown, !rightButtonDown, !middleButtonDown else {
             hold.end()
-            return
+            return .away
         }
         let edge = DockEdge.current
-        guard hold.moved(to: point, bounds: bounds, edge: edge, now: CACurrentMediaTime()) else { return }
+        let move = hold.moved(to: point, bounds: bounds, edge: edge, now: CACurrentMediaTime(), pushed: pushed)
+        guard move == .arrived else { return move }
         holdTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: Self.holdQueue)
         timer.schedule(deadline: .now() + EdgeHold.after, repeating: 1.0 / 60)
         timer.setEventHandler { [weak self] in self?.holdTick(edge) }
         timer.resume()
         holdTimer = timer
+        return move
     }
 
     /// holdQueue: the resting pointer's next little move

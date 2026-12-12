@@ -32,6 +32,8 @@ public:
     /// with all its addresses, those in this PC's networks first (D7). Then
     /// the ones on other networks.
     std::vector<FoundMac> found() const;
+    /// Tailscale on this PC (TailnetFinder): for the search screen's help
+    NetworkFacts::Tailscale tailscale() const { return tailnet_.state(); }
 
 private:
     WSADATA wsa_{};

@@ -182,6 +182,17 @@ bool IsTailnet(const std::string& address) {
 
 } // namespace
 
+TailscaleBackend ParseTailscaleBackend(const std::string& json) {
+    Json status;
+    if (!Reader(json).document(status)) return TailscaleBackend::Unknown;
+    const Json* state = status.get("BackendState");
+    if (!state || state->kind != Json::Kind::String) return TailscaleBackend::Unknown;
+    if (state->text == "Running") return TailscaleBackend::Running;
+    if (state->text == "NeedsLogin" || state->text == "NeedsMachineAuth") return TailscaleBackend::NeedsLogin;
+    if (state->text == "Stopped") return TailscaleBackend::Stopped;
+    return TailscaleBackend::Unknown;
+}
+
 std::vector<TailscaleMac> ParseTailscaleStatus(const std::string& json) {
     std::vector<TailscaleMac> macs;
     Json status;

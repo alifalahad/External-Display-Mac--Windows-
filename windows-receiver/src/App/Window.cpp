@@ -238,10 +238,19 @@ void Window::AddListInput(const ListInput& input) {
     listInput_.push_back(input);
 }
 
+// Windows 11 at times leaves its taskbar over a window that fills the screen (until that window
+// is clicked): the pointer pushed down then rests on the taskbar, and a check for this window
+// under the pointer alone never let a push at the bottom through (1.1: the Mac's log showed none)
+bool Window::CoversPoint(POINT at) const {
+    if (WindowFromPoint(at) == hwnd_) return true;
+    RECT rect;
+    return fullscreen_ && GetForegroundWindow() == hwnd_ && GetWindowRect(hwnd_, &rect) && PtInRect(&rect, at);
+}
+
 void Window::OnRawMouse(int dx, int dy) {
     if (dx == 0 && dy == 0) return;
     POINT at;
-    if (!GetCursorPos(&at) || WindowFromPoint(at) != hwnd_) return;
+    if (!GetCursorPos(&at) || !CoversPoint(at)) return;
     POINT p = at;
     ScreenToClient(hwnd_, &p);
     // Stuck where no monitor goes on beyond the pixel next to it

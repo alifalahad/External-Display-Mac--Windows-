@@ -30,12 +30,16 @@ public:
 
     /// The Macs there that share their screen now (elsewhere = true). Any thread.
     std::vector<FoundMac> found() const;
+    /// Tailscale on this PC: not installed, off, signed out or on (the search
+    /// screen's help for a Mac on another network). Any thread.
+    NetworkFacts::Tailscale state() const { return static_cast<NetworkFacts::Tailscale>(state_.load()); }
 
 private:
     void run(std::wstring program);
 
     std::thread thread_;
     std::atomic<bool> stop_{ false };
+    std::atomic<int> state_{ static_cast<int>(NetworkFacts::Tailscale::Unknown) };
     mutable std::mutex mutex_;
     std::vector<FoundMac> found_;
 };

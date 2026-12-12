@@ -134,6 +134,9 @@ private:
     /// The mouse itself moved (raw input), also when the pointer is stuck at an
     /// edge of the screen: a push there goes to the Mac (the Dock; EdgePush.h)
     void OnRawMouse(int dx, int dy);
+    /// The pointer is over this window, or over what lies on top of it at that
+    /// point while it fills the screen in front (the taskbar, at times)
+    bool CoversPoint(POINT at) const;
 
     HWND hwnd_       = nullptr;
     int  width_      = 0;

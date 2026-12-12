@@ -125,7 +125,7 @@ packaging/mac/make-app.sh --app-only
 :: folder (not windows-receiver) → dist\ExternalDisplayReceiver-<version>-win64.zip
 powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
 :: then, with Inno Setup 6 installed → dist\ExternalDisplay-<version>-Setup.exe
-"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.0 packaging\windows\installer.iss
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.1 packaging\windows\installer.iss
 ```
 
 - **Signing:** the Mac app is signed ad hoc, not notarized, so its first start needs

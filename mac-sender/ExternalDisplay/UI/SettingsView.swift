@@ -50,6 +50,8 @@ struct SettingsView: View {
                 LabeledContent("Another Wi-Fi or the internet") {
                     if let address = LocalAddresses.tailnet() {
                         Text(verbatim: "ready · \(address)").foregroundStyle(.secondary).textSelection(.enabled)
+                    } else if let app = LocalAddresses.tailscaleApp() {
+                        Button("Open Tailscale…") { NSWorkspace.shared.open(app) }
                     } else {
                         Link("Get Tailscale…", destination: URL(string: "https://tailscale.com/download")!)
                     }
@@ -57,11 +59,14 @@ struct SettingsView: View {
             } header: {
                 Text("From other networks")
             } footer: {
-                note(LocalAddresses.tailnet() == nil
-                     ? "PCs on this Wi-Fi find this Mac by themselves. For any other network, install Tailscale (free for "
+                note(LocalAddresses.tailnet() != nil
+                     ? "PCs signed in to the same Tailscale account list this Mac by its name, wherever they are, and "
+                       + "connect with its password."
+                     : LocalAddresses.tailscaleApp() != nil
+                     ? "Tailscale is installed but not connected: open it and sign in, with the same account as on the PC."
+                     : "PCs on this Wi-Fi find this Mac by themselves. For any other network, install Tailscale (free for "
                        + "personal use) on this Mac and on the PC, and sign in to both with the same account: the PC then "
-                       + "lists this Mac wherever it is."
-                     : "PCs signed in to the same Tailscale account list this Mac, wherever they are.")
+                       + "lists this Mac by its name wherever it is, and connects with its password.")
             }
 
             Section {

@@ -83,6 +83,9 @@ final class ScreenStream: NSObject {
     var encoderTooSlow = false
     /// The capture stopped by itself (display gone, system interruption)
     var onStopped: ((ScreenStream, Error) -> Void)?
+    /// Its own display is listed, its capture not started yet (Mirror: the
+    /// engine puts it in the mirror set first). Main thread.
+    var beforeCapture: (() -> Void)?
 
     // ── Pipeline ──
     private var stream: SCStream?
@@ -158,6 +161,7 @@ final class ScreenStream: NSObject {
                 guard let self, !self.stopped else { return }
                 guard listed else { return done("macOS did not list the screen") }
                 self.displayRefreshHz = display.refreshHz
+                self.beforeCapture?()
                 self.startCapture(attempt: 1, done: done)
             }
         case .mac(let id):
@@ -212,7 +216,7 @@ final class ScreenStream: NSObject {
         chosenSize = size == ScreenSize(width: requestedSize.width, height: requestedSize.height) ? nil : size
     }
 
-    /// Mirrored to another display in System Settings (it is not a place of its own then)
+    /// It mirrors another display (Mirror, System Settings): not a place of its own then
     var isMirrored: Bool { displayID != 0 && CGDisplayMirrorsDisplay(displayID) != kCGNullDirectDisplay }
 
     /// The display whose picture a display shows: itself, or the one macOS mirrors it to
