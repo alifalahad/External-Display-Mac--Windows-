@@ -1,6 +1,25 @@
 Use a Windows PC as another screen for your Mac, over Wi-Fi — or up to four PCs at once, each a
 screen of its own.
 
+## New in 1.1.3
+
+- **Crystal-clear text at every resolution.** A PC's screen is drawn as Retina, so its picture has
+  to be made smaller to fit the PC's pixels. macOS's capture did that with a plain filter that
+  left letters bold and uneven, and blotchy at larger sizes. The Mac now does it itself on the
+  GPU, with the Lanczos filter photo editors use to shrink pictures. Every pixel of the Retina
+  picture counts, so thin strokes stay thin and even. Small text against an ideal picture: from
+  27 dB to 55 dB at the PC's own size, and from 27 to 45 dB for 2560 × 1440 on a 1920 × 1080 PC.
+  It costs the Mac 1.4–2.8 ms of GPU time a frame on an M2. When the whole screen changes, a frame
+  reaches the encoder about 3 ms later.
+- **Sharp coloured text on the PC.** Video carries colour at half the resolution of brightness, so
+  thin coloured strokes, such as a code editor's syntax colours or links, came out pale and soft.
+  Wherever text of one colour lies on another, the PC now gives each pixel the colour that matches
+  its own brightness. Coloured text measured 30 dB before and 42 dB now. There is nothing to set;
+  the PC's log says `Colour from brightness: on`.
+- **Releases:** GitHub builds the Mac app with Xcode 27, the Xcode it is made with. GitHub's
+  standard Mac has an older Xcode, which could not build it, so the 1.1.1 and 1.1.2 releases
+  never got their downloads.
+
 ## New in 1.1.2
 
 - **Sharp text.** A PC's screen is drawn as Retina and sent at the PC's own pixels, which it shows

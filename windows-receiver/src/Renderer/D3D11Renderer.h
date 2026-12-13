@@ -224,6 +224,20 @@ private:
     ComPtr<ID3D11SamplerState>       videoSampler_;
     ComPtr<ID3D11PixelShader>        nv12PixelShader_;         // 1:1 (R12)
     ComPtr<ID3D11PixelShader>        nv12ScaledPixelShader_;   // scaled: bicubic brightness (R12)
+    // Colour from brightness (1.1.3, ChromaFromLuma.h): per colour sample, the line from
+    // brightness to colour and how well it fits, made at the colour's resolution before the
+    // picture is drawn; the picture's shaders then use it. Without them: bilinear colour.
+    ComPtr<ID3D11PixelShader>        fitLinesPixelShader_;
+    ComPtr<ID3D11PixelShader>        nv12FromBrightnessPixelShader_;         // 1:1
+    ComPtr<ID3D11PixelShader>        nv12ScaledFromBrightnessPixelShader_;   // scaled
+    ComPtr<ID3D11Texture2D>          fitLineTexture_, fitHowTexture_;
+    ComPtr<ID3D11RenderTargetView>   fitLineRTV_, fitHowRTV_;
+    ComPtr<ID3D11ShaderResourceView> fitLineSRV_, fitHowSRV_;
+    uint32_t fitCellsW_ = 0, fitCellsH_ = 0;
+    bool fromBrightnessLogged_ = false;
+    bool fitTargetsFailed_ = false;   // not tried again every frame: colour stays bilinear
+    bool EnsureFitTextures(uint32_t cellsW, uint32_t cellsH);
+    void FitColourLines();
     bool  videoOneToOne_ = false;
     float videoShownW_ = 0.0f;
     uint32_t nv12Width_  = 0;
@@ -252,7 +266,7 @@ private:
         float crG, cbB;
         float chromaShift[2];             // R12: the colour samples' place, in texture coordinates
         float texSize[2];                 // R12: the brightness texture in texels (bicubic)
-        float pad[2];
+        float chromaCells[2];             // 1.1.3: the picture's colour samples (colour from brightness)
     };
     static_assert(sizeof(VideoConstantsData) == 64, "matches the shaders' cbuffer");
     VideoConstantsData videoConstantsData_{};

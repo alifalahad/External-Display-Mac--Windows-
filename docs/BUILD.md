@@ -123,7 +123,9 @@ deleted on GitHub).
 
 If a job fails, open the run: a failing Mac build shows the command that failed and the
 compiler's errors at the top of the run's page (make-app.sh writes them there; the full log
-opens from the job). The Mac app is built with the newest stable Xcode on GitHub's Mac.
+opens from the job). The Mac app is built on GitHub's Xcode 27 image (`runs-on: xcode-27`)
+with its newest stable Xcode: the Xcode the app is made with. The standard `macos-latest` has an
+older Xcode, which could not build it (1.1.1, 1.1.2).
 
 **Adding the Windows files to a release by hand**, from the Windows PC (in a Developer Command
 Prompt for Visual Studio, in the repository's folder). Once, the GitHub command line:
@@ -133,15 +135,15 @@ browser). Then:
 ```bat
 git pull
 powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
-"%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.2 packaging\windows\installer.iss
+"%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.3 packaging\windows\installer.iss
 :: the release exists (the tag was pushed): add or replace the two files
-gh release upload v1.1.2 dist\ExternalDisplayReceiver-1.1.2-win64.zip dist\ExternalDisplay-1.1.2-Setup.exe --clobber
+gh release upload v1.1.3 dist\ExternalDisplayReceiver-1.1.3-win64.zip dist\ExternalDisplay-1.1.3-Setup.exe --clobber
 :: no release yet: make it, with the notes, from these two files
-gh release create v1.1.2 dist\ExternalDisplayReceiver-1.1.2-win64.zip dist\ExternalDisplay-1.1.2-Setup.exe --title "External Display 1.1.2" --notes-file docs\RELEASE_NOTES.md
+gh release create v1.1.3 dist\ExternalDisplayReceiver-1.1.3-win64.zip dist\ExternalDisplay-1.1.3-Setup.exe --title "External Display 1.1.3" --notes-file docs\RELEASE_NOTES.md
 ```
 
 The Mac's .dmg the same way from the Mac (`packaging/mac/make-app.sh`, then
-`gh release upload v1.1.2 dist/ExternalDisplay-1.1.2.dmg --clobber`; `brew install gh` once).
+`gh release upload v1.1.3 dist/ExternalDisplay-1.1.3.dmg --clobber`; `brew install gh` once).
 Without the command line: the release on GitHub → ✎ (Edit) → drop the files into *Attach
 binaries* → *Update release*.
 
@@ -159,7 +161,7 @@ packaging/mac/make-app.sh --app-only
 :: folder (not windows-receiver) → dist\ExternalDisplayReceiver-<version>-win64.zip
 powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
 :: then, with Inno Setup 6 installed → dist\ExternalDisplay-<version>-Setup.exe
-"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.2 packaging\windows\installer.iss
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.3 packaging\windows\installer.iss
 ```
 
 - **Signing the Mac app, so that updates keep its permissions:** make one certificate, once,

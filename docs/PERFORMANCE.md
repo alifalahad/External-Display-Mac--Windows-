@@ -177,6 +177,73 @@ each.
 - Apple's `PrioritizeEncodingSpeedOverQuality` and `MaxH264SliceBytes` are refused by the
   low-latency encoder (−12900). One reference frame is accepted and a little faster.
 
+### Clarity (1.1.3)
+
+Measured 2026-12-13 on the development MacBook Air (M2, 8 GB, macOS 27.2.1, on mains power) with
+`tools/screens-bench.sh clarity codec` (offline) and `clarity screen` (a temporary Retina display at
+120 Hz, the page drawn live by AppKit, capture at 60 FPS). The PC is 1920×1080. "Small text" is
+the page's 13 pt body text and its 11 pt grey line. PSNR is in dB against the Retina picture made
+small with Lanczos (the best picture at the PC's pixels); higher is closer.
+
+**Why text was still soft.** Since R12 a PC's Retina screen was made as small as the PC's pixels
+by ScreenCaptureKit's own scaling. Enlarged, its letters are bold and uneven, and blotchy at
+2560×1440 on a 1920×1080 PC.
+
+| PC's screen, Retina picture → the PC's pixels | ScreenCaptureKit scales (up to 1.1.2) | FrameScaler, Lanczos-3 (now) |
+|---|---|---|
+| 1536×864 points: 3072×1728 → 1920×1080 (1.6 : 1) | 27.2 dB | 55.1 dB |
+| 2560×1440 points: 5120×2880 → 1920×1080 (2.67 : 1) | 27.2 dB | 45.4 dB |
+
+- Small text, live capture. Over the whole page every way scores about 30 dB: the menu bar's
+  clock differs between captures.
+- Offline, against a plain bilinear scaler (a GPU's sampler without a filter): 33.3 → 55.3 dB at
+  1.6 : 1, 36.0 → 55.1 dB at 2 : 1, 24.9 → 45.3 dB at 2.67 : 1.
+- Through the encoder (40 Mbps), the first frame after the whole page changed keeps 47.7–48.9 dB of
+  brightness.
+- The real app (`f1-follow`) made every step smaller on the GPU: 3072×1728, 3840×2160 and
+  2560×1440 to 1920×1080, and this Mac's 3840×2486 to 1670×1080 for Mirror.
+
+**The cost** (live, 40 changes each):
+
+| | Ready for the encoder: ScreenCaptureKit scales | Captured whole + FrameScaler | The scaling alone |
+|---|---|---|---|
+| 1536×864 | 15.1 / 15.8 ms average (median 13.7 / 15.3), two runs | 18.9 ms (median 18.3) | 1.40 ms, p95 1.88 |
+| 2560×1440 | 16.7 / 15.7 ms (median 15.6 / 15.2) | 19.6 ms (median 20.0) | 2.77 ms, p95 4.59 |
+
+- About 3–4 ms more for a change of the whole screen: the scaling, and ScreenCaptureKit delivering
+  the larger whole picture 0.6–2 ms later. The two runs of the old way differ by up to 1.6 ms.
+- The GPU idles between frames at a low clock, so a frame costs about three times its back-to-back
+  time. Measure paced at the frame rate, not back to back.
+- The GPU's own time a frame at 60 FPS, 1.6 / 2.67 : 1, offline:
+
+  | Version | GPU time a frame |
+  |---|---|
+  | First version | 5.2 / 8.2 ms |
+  | Unrolled, taps fixed when made | 2.8 / 5.9 ms |
+  | Reading four bytes a texel (four brightness pixels, two colour samples), down first | 1.3 / 2.5 ms |
+  | A thread four rows or four columns from one window (now) | 0.9 / 1.6 ms |
+
+  Each frame adds about 0.7 ms more: 0.2 ms getting the commands ready, 0.3 ms for the GPU to
+  start, and 0.2 ms to wake after it.
+- Lanczos-2 is no quicker now (texture reads, not taps, cost the time) and softer (38.8 dB small
+  text). An 8-bit picture between the passes saves 6 % and costs 3 dB.
+- Tried and left:
+  - VideoToolbox's pixel transfer (the hardware scaler): 21–25 dB on small text, 3–6 ms.
+  - Metal Performance Shaders' Lanczos: the same quality, 3.6–6.3 ms.
+
+**Colour from brightness on the PC** (offline, through the encoder, R, G and B):
+
+| | Bilinear colour (up to 1.1.2) | From brightness, 2×2 window | From brightness, 4×4 (now) |
+|---|---|---|---|
+| Coloured text on white, 1536×864 | 30.2 dB | 38.7 dB | 42.4 dB |
+| Dark code (a code editor's theme), 1536×864 | 39.2 dB | 44.4 dB | 46.1 dB |
+| Coloured text, 2560×1440 | 32.3 dB | 39.3 dB | 44.4 dB |
+
+- It costs the Mac and the network nothing.
+- The PC fits the lines in a pass at the colour's resolution: 960×540 for 1080p, 32 texture reads
+  each. The picture's pass reads two texels more a pixel.
+- Not yet timed on a PC's GPU. The compile tests ran under Wine, not on a real PC.
+
 ### The Dock on a PC's screen (1.1.2)
 
 Measured 2026-12-13 on the development MacBook Air (M2, macOS 27.2.1, on battery) with

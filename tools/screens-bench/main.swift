@@ -1152,6 +1152,7 @@ let usage = """
     screens-bench control
     screens-bench peek | windows | sleep
     screens-bench sharpness codec|speed|screen|latency
+    screens-bench clarity codec|screen
     Options: --out=<results file>  --csv=<file> (capture: one row a second)
     """
 
@@ -1199,6 +1200,14 @@ case "sharpness":     // ROADMAP R12: how sharp text reaches a PC
     case "screen": runSharpnessScreen(shots: shots)
     case "latency": runSharpnessLatency()
     default: print("screens-bench sharpness codec|speed|screen|latency [shots=<folder>]"); exit(1)
+    }
+case "clarity":       // 1.1.3: a Retina screen made as small as its PC's pixels, and its colour on the PC
+    let shots = positional.dropFirst(2).first { $0.hasPrefix("shots=") }.map { String($0.dropFirst(6)) }
+        ?? (outPath.map { ($0 as NSString).deletingPathExtension + "-shots" } ?? "clarity-shots")
+    switch positional.count > 1 ? positional[1] : "" {
+    case "codec": runClarityCodec(shots: shots)
+    case "screen": runClarityScreen(shots: shots)
+    default: print("screens-bench clarity codec|screen [shots=<folder>]"); exit(1)
     }
 default:
     print(usage)

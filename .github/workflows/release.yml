@@ -40,12 +40,14 @@ jobs:
   mac:
     name: Mac app (.dmg)
     needs: version
-    runs-on: macos-latest
+    # GitHub's Xcode 27 image: the Xcode the app is made with (27.2 on 2026-12-13). macos-latest
+    # (macOS 26) has Xcode 26 at most, and the app's build failed there (v1.1.1, v1.1.2).
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }   # the build number counts the commits
-      # The app is made with a recent Xcode: the newest stable one on GitHub's Mac (its default can be
-      # a year older). A failing build shows its errors on the run's page (make-app.sh).
+      # The newest stable Xcode on that image (its default can be older). A failing build shows its
+      # errors on the run's page (make-app.sh).
       - name: The newest Xcode
         run: |
           XCODE=$( (ls -d /Applications/Xcode_*.app 2>/dev/null || true) | (grep -iv -e beta -e release_candidate -e _rc || true) | sort -V | tail -1)

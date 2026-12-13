@@ -25,8 +25,10 @@
 // picture of its own (ScreenCaptureKit does not even list it).
 // Sharp text (ROADMAP R12): it is captured at as many pixels as its PC shows
 // of it — its own display drawn as Retina when its PC shows more pixels than
-// it has points, and scaled by ScreenCaptureKit to the PC's pixels — or, light,
-// at one pixel a point (the engine decides: ScreenPlan.streamsSharp).
+// it has points, and made as small as the PC's pixels — or, light, at one pixel
+// a point (the engine decides: ScreenPlan.streamsSharp). Clarity (1.1.3): such a
+// picture is captured whole and made smaller on the GPU (FrameScaler, Lanczos),
+// crisper than ScreenCaptureKit's own scaling, which did it up to 1.1.2.
 // The Dock (1.1.2): macOS brings it to no display that is being captured, so
 // while its PC's pointer glides at the Dock's edge and the Dock is elsewhere,
 // the capture pauses until the Dock is here (DockPause, EdgeHold.swift).
@@ -60,10 +62,13 @@ final class ScreenStream: NSObject {
 
     /// Its display
     private(set) var displayID: CGDirectDisplayID = 0
-    /// The display captured (its own, or the one that is mirrored to), and the capture's size (= the stream's)
+    /// The display captured (its own, or the one that is mirrored to), and the stream's size
     private(set) var capturedID: CGDirectDisplayID = 0
     private(set) var width = 0
     private(set) var height = 0
+    /// The size ScreenCaptureKit captures at: the stream's, or (clarity, 1.1.3) the whole
+    /// Retina picture, which FrameScaler makes as small as the stream
+    private var captureSize = ScreenSize(width: 0, height: 0)
     private(set) var isRunning = false
     /// Being made: its display, then its capture
     private(set) var isStarting = false
@@ -125,6 +130,9 @@ final class ScreenStream: NSObject {
     private let captureQueue: DispatchQueue
 
     // ── Capture queue only ──
+    /// The whole Retina picture made as small as the stream (Lanczos, on the GPU); nil:
+    /// captured at the stream's size
+    private var scaler: FrameScaler?
     private var lastPixelBuffer: CVPixelBuffer?
     private var lastEncodedPTS = CMTime.invalid
     private var encodeFps = 60
@@ -372,14 +380,20 @@ final class ScreenStream: NSObject {
                 let listed = ScreenSize(width: display.width & ~1, height: display.height & ~1)
                 let measured = Self.pointSize(of: id)
                 let points = measured.width > 0 && measured.height > 0 ? measured : listed
-                let size = await MainActor.run {
-                    ScreenPlan.streamSize(points: points, pixels: VirtualDisplayManager.pixelSize(of: id) ?? points,
-                                          pc: self.pcPixels, sharp: self.sharp)
+                let pixels = VirtualDisplayManager.pixelSize(of: id) ?? points
+                let (size, sharp) = await MainActor.run {
+                    (ScreenPlan.streamSize(points: points, pixels: pixels, pc: self.pcPixels, sharp: self.sharp), self.sharp)
                 }
-                let config = Self.streamConfiguration(width: size.width, height: size.height,
+                // Sharp, a picture with more pixels than the stream: captured whole and made smaller
+                // here (FrameScaler: crisper than ScreenCaptureKit's own scaling). Light streams keep
+                // ScreenCaptureKit's: they are light to save time and power (120 FPS, Battery Saver).
+                let scaler = Self.scalesItself && sharp ? FrameScaler(source: pixels, size: size) : nil
+                let capture = scaler?.source ?? size
+                let config = Self.streamConfiguration(width: capture.width, height: capture.height,
                                                       fps: fps, capturePointer: pointer)
                 let stream = SCStream(filter: filter, configuration: config, delegate: self)
                 try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
+                self.handOver(scaler)
                 try await stream.startCapture()
                 await MainActor.run {
                     guard !self.stopped else {   // its PC left while it started
@@ -394,6 +408,7 @@ final class ScreenStream: NSObject {
                     self.capturedID = id
                     self.width = size.width
                     self.height = size.height
+                    self.captureSize = capture
                     self.shownSize = points
                     self.shownPixels = VirtualDisplayManager.pixelSize(of: id) ?? points
                     self.statsTracker.reset()
@@ -409,7 +424,9 @@ final class ScreenStream: NSObject {
                     self.isRunning = true
                     let mode = CGDisplayCopyDisplayMode(id).map { DisplayModeChoice.Facts($0).text } ?? "?"
                     Log.info(.capture, "Screen of '\(self.name)' started: \(size.width)×\(size.height) @ \(fps) FPS "
-                             + (self.sharp ? "sharp" : "light") + " (display \(id)"
+                             + (self.sharp ? "sharp" : "light")
+                             + (scaler.map { ", made smaller from \($0.source.width)×\($0.source.height) on the GPU" } ?? "")
+                             + " (display \(id)"
                              + "\(id == self.displayID ? "" : ", which \(self.displayID) mirrors"), \(mode))")
                     done(nil)
                 }
@@ -418,6 +435,17 @@ final class ScreenStream: NSObject {
             }
         }
     }
+
+    /// The scaler of the capture about to start, to the capture queue before its first
+    /// frame (the queue keeps the order)
+    private func handOver(_ scaler: FrameScaler?) {
+        captureQueue.async { [weak self] in self?.scaler = scaler }
+    }
+
+    /// Clarity (1.1.3): a picture with more pixels than its stream is made smaller by
+    /// FrameScaler. EXDP_SCK_SCALING=1 leaves it to ScreenCaptureKit, as up to 1.1.2
+    /// (`screens-bench clarity` compares the two).
+    static let scalesItself = ProcessInfo.processInfo.environment["EXDP_SCK_SCALING"] != "1"
 
     /// Everything a stream is captured with, in one place
     static func streamConfiguration(width: Int, height: Int, fps: Int, capturePointer: Bool) -> SCStreamConfiguration {
@@ -570,8 +598,9 @@ final class ScreenStream: NSObject {
 
     /// Apply the frame rate and pointer mode without restarting the stream
     private func updateStreamConfiguration(what: String) {
-        guard let stream, width > 0, height > 0 else { return }
-        let config = Self.streamConfiguration(width: width, height: height, fps: fps, capturePointer: !receiverDrawsPointer)
+        guard let stream, captureSize.width > 0, captureSize.height > 0 else { return }
+        let config = Self.streamConfiguration(width: captureSize.width, height: captureSize.height, fps: fps,
+                                              capturePointer: !receiverDrawsPointer)
         stream.updateConfiguration(config) { error in
             if let error { Log.warning(.capture, "Could not change \(what): \(error.localizedDescription)") }
         }
@@ -727,7 +756,8 @@ final class ScreenStream: NSObject {
     /// PC's next frame follows on from its last one)
     private func captureAgainAfterDock(_ generation: Int) {
         guard !stopped, isRunning, stream == nil, generation == captureGeneration, let filter = captureFilter else { return }
-        let config = Self.streamConfiguration(width: width, height: height, fps: fps, capturePointer: !receiverDrawsPointer)
+        let config = Self.streamConfiguration(width: captureSize.width, height: captureSize.height, fps: fps,
+                                              capturePointer: !receiverDrawsPointer)
         let next = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
@@ -782,6 +812,7 @@ final class ScreenStream: NSObject {
         captureQueue.async { [weak self] in
             self?.lastPixelBuffer = nil
             self?.previewSink = nil
+            self?.scaler = nil
         }
         Task { try? await stream?.stopCapture() }
         if removeDisplay, let display = virtualDisplay, display.isActive {
@@ -809,7 +840,13 @@ extension ScreenStream: SCStreamOutput {
               let status = SCFrameStatus(rawValue: statusRawValue) else { return }
 
         // Only complete frames: idle = the screen did not change
-        guard status == .complete, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard status == .complete, var pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        // The whole Retina picture made as small as the stream (a frame from before a change
+        // of size goes on as it is, as before)
+        if let scaler, scaler.takes(pixelBuffer) {
+            guard let scaled = scaler.scale(pixelBuffer) else { return }
+            pixelBuffer = scaled
+        }
 
         // displayTime = when this frame was on screen (mach absolute time)
         let nowUs = HostClock.nowUs()

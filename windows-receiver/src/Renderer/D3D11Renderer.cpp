@@ -606,18 +606,26 @@ void D3D11Renderer::Render(float time, float frameCount, const std::wstring* ove
         ID3D11PixelShader* shader = !oneToOne && nv12ScaledPixelShader_ ? nv12ScaledPixelShader_.Get()
                                                                          : nv12PixelShader_.Get();
 
+        // Colour from brightness (1.1.3): the lines first, at the colour's resolution
+        const bool fromBrightness = EnsureFitTextures(nv12Width_ / 2, nv12Height_ / 2);
+        if (fromBrightness) {
+            FitColourLines();
+            context_->RSSetViewports(1, &viewport);
+            shader = !oneToOne ? nv12ScaledFromBrightnessPixelShader_.Get() : nv12FromBrightnessPixelShader_.Get();
+        }
+
         // Render NV12 video frame via GPU YUV→RGB shader
         context_->VSSetShader(vertexShader_.Get(), nullptr, 0);
         context_->PSSetShader(shader, nullptr, 0);
         context_->PSSetConstantBuffers(1, 1, videoConstants_.GetAddressOf());
-        ID3D11ShaderResourceView* srvs[2] = { frameYSRV_.Get(), frameUVSRV_.Get() };
-        context_->PSSetShaderResources(0, 2, srvs);
+        ID3D11ShaderResourceView* srvs[4] = { frameYSRV_.Get(), frameUVSRV_.Get(), fitLineSRV_.Get(), fitHowSRV_.Get() };
+        context_->PSSetShaderResources(0, fromBrightness ? 4 : 2, srvs);
         context_->PSSetSamplers(0, 1, videoSampler_.GetAddressOf());
         context_->Draw(3, 0);
 
-        // Unbind SRVs
-        ID3D11ShaderResourceView* nullSRVs[2] = { nullptr, nullptr };
-        context_->PSSetShaderResources(0, 2, nullSRVs);
+        // Unbind SRVs (the line targets are drawn into again next frame)
+        ID3D11ShaderResourceView* nullSRVs[4] = { nullptr, nullptr, nullptr, nullptr };
+        context_->PSSetShaderResources(0, fromBrightness ? 4 : 2, nullSRVs);
     } else if (!status) {
         // Render test pattern (full window)
         viewport.Width  = (float)width_;
@@ -1080,6 +1088,78 @@ void D3D11Renderer::CreateNV12Resources() {
     };
     compile(direct, "nv12PS", nv12PixelShader_);
     compile(scaled, "nv12ScaledPS", nv12ScaledPixelShader_);   // without it: the 1:1 one, bilinear
+    // Colour from brightness (1.1.3): all three, or none
+    compile(VideoShaders::FitLines(), "fitLinesPS", fitLinesPixelShader_);
+    compile(VideoShaders::DirectFromBrightness(), "nv12FromBrightnessPS", nv12FromBrightnessPixelShader_);
+    compile(VideoShaders::ScaledFromBrightness(), "nv12ScaledFromBrightnessPS", nv12ScaledFromBrightnessPixelShader_);
+    if (!fitLinesPixelShader_ || !nv12FromBrightnessPixelShader_ || !nv12ScaledFromBrightnessPixelShader_) {
+        fitLinesPixelShader_.Reset();
+        nv12FromBrightnessPixelShader_.Reset();
+        nv12ScaledFromBrightnessPixelShader_.Reset();
+        LOGF_WARN("Renderer", "Colour from brightness is off: its shaders did not compile (colour drawn bilinear)");
+    }
+}
+
+// Colour from brightness (1.1.3): the two small targets, one texel a colour sample of the picture
+bool D3D11Renderer::EnsureFitTextures(uint32_t cellsW, uint32_t cellsH) {
+    if (!fitLinesPixelShader_ || fitTargetsFailed_ || cellsW == 0 || cellsH == 0) return false;
+    if (fitLineSRV_ && fitHowSRV_ && cellsW == fitCellsW_ && cellsH == fitCellsH_) return true;
+    fitLineTexture_.Reset(); fitHowTexture_.Reset();
+    fitLineRTV_.Reset(); fitHowRTV_.Reset();
+    fitLineSRV_.Reset(); fitHowSRV_.Reset();
+    fitCellsW_ = fitCellsH_ = 0;
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = cellsW;
+    desc.Height = cellsH;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;   // Cb: a, b; Cr: a, b
+    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &fitLineTexture_);
+    desc.Format = DXGI_FORMAT_R16G16_FLOAT;         // how well each fits
+    if (SUCCEEDED(hr)) hr = device_->CreateTexture2D(&desc, nullptr, &fitHowTexture_);
+    if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(fitLineTexture_.Get(), nullptr, &fitLineRTV_);
+    if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(fitHowTexture_.Get(), nullptr, &fitHowRTV_);
+    if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(fitLineTexture_.Get(), nullptr, &fitLineSRV_);
+    if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(fitHowTexture_.Get(), nullptr, &fitHowSRV_);
+    if (FAILED(hr)) {
+        CheckDeviceLost(hr, "CreateTexture2D (colour from brightness)");
+        LOGF_WARN("Renderer", "Colour from brightness is off: no %ux%u targets (0x%08lX)", cellsW, cellsH, (unsigned long)hr);
+        fitLineSRV_.Reset(); fitHowSRV_.Reset();
+        fitTargetsFailed_ = true;
+        return false;
+    }
+    fitCellsW_ = cellsW;
+    fitCellsH_ = cellsH;
+    if (!fromBrightnessLogged_) {
+        LOGF_INFO("Renderer", "Colour from brightness: on (lines fitted for %ux%u colour samples a frame)", cellsW, cellsH);
+        fromBrightnessLogged_ = true;
+    }
+    return true;
+}
+
+// Colour from brightness: the lines, one a colour sample, before the picture is drawn
+void D3D11Renderer::FitColourLines() {
+    ID3D11RenderTargetView* targets[2] = { fitLineRTV_.Get(), fitHowRTV_.Get() };
+    context_->OMSetRenderTargets(2, targets, nullptr);
+    D3D11_VIEWPORT cells = {};
+    cells.Width = static_cast<float>(fitCellsW_);
+    cells.Height = static_cast<float>(fitCellsH_);
+    cells.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &cells);
+    context_->VSSetShader(vertexShader_.Get(), nullptr, 0);
+    context_->PSSetShader(fitLinesPixelShader_.Get(), nullptr, 0);
+    context_->PSSetConstantBuffers(1, 1, videoConstants_.GetAddressOf());
+    ID3D11ShaderResourceView* srvs[2] = { frameYSRV_.Get(), frameUVSRV_.Get() };
+    context_->PSSetShaderResources(0, 2, srvs);
+    context_->PSSetSamplers(0, 1, videoSampler_.GetAddressOf());
+    context_->Draw(3, 0);
+    ID3D11ShaderResourceView* noSRVs[2] = { nullptr, nullptr };
+    context_->PSSetShaderResources(0, 2, noSRVs);
+    // Back to the window (the targets are read next)
+    context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
 }
 
 void D3D11Renderer::EnsureNV12Textures(uint32_t width, uint32_t height) {
@@ -1202,13 +1282,17 @@ void D3D11Renderer::SetVideoTexture(uint32_t textureW, uint32_t textureH, uint32
     if (textureW == 0 || textureH == 0) return;
     const float x = static_cast<float>(frameW) / static_cast<float>(textureW);
     const float y = static_cast<float>(frameH) / static_cast<float>(textureH);
+    const float cellsW = static_cast<float>(frameW / 2), cellsH = static_cast<float>(frameH / 2);
     if (textureW == textureW_ && textureH == textureH_ && x == videoConstantsData_.uvScale[0] &&
-        y == videoConstantsData_.uvScale[1]) return;
+        y == videoConstantsData_.uvScale[1] && cellsW == videoConstantsData_.chromaCells[0] &&
+        cellsH == videoConstantsData_.chromaCells[1]) return;
     textureW_ = textureW;
     textureH_ = textureH;
     VideoConstantsData& d = videoConstantsData_;
     d.uvScale[0] = x;
     d.uvScale[1] = y;
+    d.chromaCells[0] = cellsW;   // 1.1.3: colour from brightness
+    d.chromaCells[1] = cellsH;
     d.texSize[0] = static_cast<float>(textureW);
     d.texSize[1] = static_cast<float>(textureH);
     d.chromaShift[0] = chromaShiftPx_[0] / static_cast<float>(textureW);

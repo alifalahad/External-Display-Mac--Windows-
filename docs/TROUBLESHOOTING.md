@@ -287,8 +287,16 @@ with how the picture is drawn ([ROADMAP R12](../ROADMAP.md#r12--retina-hidpi-vir
   - The receiver runs in a window (F11): a window smaller than the screen is scaled. Full screen
     is 1:1.
 - In the Mac's log, each screen says how it is streamed, e.g. `Screen of 'PC A' started:
-  1920×1080 @ 60 FPS sharp (display 5, 1536×864 Retina @ 60 Hz)`. In `receiver.log`: `Picture
-  1920x1080 shown 1:1 at 1920x1080 in a 1920x1080 window`.
+  1920×1080 @ 60 FPS sharp, made smaller from 3072×1728 on the GPU (display 5, 1536×864 Retina
+  @ 120 Hz)`. In `receiver.log`: `Picture 1920x1080 shown 1:1 at 1920x1080 in a 1920x1080 window`.
+- Since 1.1.3 the Mac makes a Retina picture smaller itself (*made smaller from … on the GPU*).
+  Without that phrase, ScreenCaptureKit scales it, as up to 1.1.2: an older app, a Mac without
+  Metal (the log says `ScreenCaptureKit scales Retina screens`), or the app started with
+  `EXDP_SCK_SCALING=1` (to compare the two).
+- Coloured text (a code editor's colours, links): since 1.1.3 `receiver.log` says `Colour from
+  brightness: on (lines fitted for 960x540 colour samples a frame)` once a picture arrives. `Colour
+  from brightness is off: …` means the PC's graphics could not run it, and colour is drawn as up to
+  1.1.2 (paler, softer coloured text); the rest of the picture is the same.
 - A resolution picked in System Settings → Displays stays Retina: the app switches it to the
   Retina version of that size.
 

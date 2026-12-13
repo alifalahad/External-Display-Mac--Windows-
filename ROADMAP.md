@@ -317,7 +317,9 @@ and the PC stretched them by 1.25 with a bilinear filter.
   PC's pixels (2560×1440 drawn at 5120×2880 and scaled to the PC's 1920×1080), which 1.1.1's first
   version still drew at one pixel a point.
 - **It is streamed at the PC's own pixels.** ScreenCaptureKit scales the Retina picture to
-  1920×1080, and the PC shows it 1:1. The F2 overlay says `1:1`.
+  1920×1080, and the PC shows it 1:1. The F2 overlay says `1:1`. Since 1.1.3 the app makes it
+  smaller itself, on the GPU, with Lanczos (FrameScaler): ScreenCaptureKit's scaling left strokes
+  bold and uneven (small text 27 → 55 dB, [PERFORMANCE.md](docs/PERFORMANCE.md#clarity-113)).
 - **Mirror** fits this Mac's display into the PC's pixels from its Retina picture. A 1920×1243
   Mac on a 1920×1080 PC is 1670×1080, shown 1:1 between bars, instead of 1920×1242 shrunk by
   the PC. Optimized for the PC, the PC's screen leads as Retina, so this Mac's display shows a
@@ -369,6 +371,10 @@ and it never breaks a PC that can't decode it.
 *Since R12:* the colour samples are read where they were taken (half a pixel off before), which
 fixed the faint fringe on coloured text. What remains is 4:2:0 itself: one colour sample for
 each 2×2 pixels.
+*Since 1.1.3:* colour from brightness on the PC (`ChromaFromLuma.h`) gives each pixel of text of
+one colour on another its own colour back: coloured text 30 → 42 dB, a code editor's dark theme
+39 → 46 dB, at no cost on the Mac or the network. What is left for 4:4:4 is where several colours
+meet within a few pixels.
 - Found meanwhile: VideoToolbox on macOS offers no 4:4:4 profile. H.264 has Baseline, Main,
   High and Constrained High; HEVC has Main, Main 10, Main 4:2:2 10 and Monochrome.
 - So 4:4:4 means the two-stream trick. HEVC 4:2:2 (twice the colour across) works only where the

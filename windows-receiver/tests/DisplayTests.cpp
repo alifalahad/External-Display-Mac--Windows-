@@ -5,13 +5,15 @@
 // (on Windows) per-monitor DPI awareness and the scaled dialog metrics.
 // Step 4: the stream's colours — SPS parsing (the Mac encoder's real bytes and
 // constructed variants) and the shader's YCbCr→RGB arithmetic.
-// ROADMAP R12: where the colour samples sit, and (on Windows) that both video
+// ROADMAP R12: where the colour samples sit, and (on Windows) that the video
 // shaders compile, as the renderer compiles them.
+// 1.1.3: colour from brightness (ChromaFromLuma.h), the shaders' arithmetic.
 // Portable except the Windows parts: builds with MSVC and with clang/gcc anywhere.
 // =============================================================================
 
 #include "Renderer/RendererTypes.h"
 #include "Renderer/VideoColor.h"
+#include "Renderer/ChromaFromLuma.h"
 #include "Decoder/H264Sps.h"
 
 #ifdef _WIN32
@@ -25,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 static int gChecks = 0, gFailures = 0;
@@ -365,18 +368,87 @@ static void TestDpi() {
 }
 #endif
 
+// 1.1.3: the colour from brightness the shaders do (ChromaFromLuma.h)
+static void TestColourFromBrightness() {
+    std::printf("Colour from brightness (1.1.3): a pixel's colour from its own brightness where colour follows it\n");
+    using namespace ChromaFromLuma;
+    // Text of one colour on a background of another: every sample a mix of the two
+    const float textY = 0.80f, textB = 0.30f, textR = 0.72f;    // a light, warm text
+    const float backY = 0.12f, backB = 0.55f, backR = 0.46f;    // a dark background
+    float y[16], cb[16], cr[16];
+    for (int k = 0; k < 16; ++k) {
+        const float a = (k * 7 % 16) / 15.0f;                   // how much of the text each sample has
+        y[k] = a * textY + (1 - a) * backY;
+        cb[k] = a * textB + (1 - a) * backB;
+        cr[k] = a * textR + (1 - a) * backR;
+    }
+    Fit f = FitLines(y, cb, cr);
+    CHECK(f.howB > 0.999f && f.howR > 0.999f);
+    // A pixel of the text itself, whose bilinear colour was the pale mix: it gets the text's colour
+    float b = 0.5f * (textB + backB), r = 0.5f * (textR + backR);
+    Predict(f, textY, b, r);
+    CHECK(std::fabs(b - textB) < 1e-3f && std::fabs(r - textR) < 1e-3f);
+    // A pixel of the background beside it: the background's
+    b = 0.5f * (textB + backB); r = 0.5f * (textR + backR);
+    Predict(f, backY, b, r);
+    CHECK(std::fabs(b - backB) < 1e-3f && std::fabs(r - backR) < 1e-3f);
+
+    // Brightness the same everywhere: it says nothing, the colour stays as it was
+    for (int k = 0; k < 16; ++k) { y[k] = 0.5f; cb[k] = (k % 3) * 0.2f; cr[k] = 0.5f; }
+    f = FitLines(y, cb, cr);
+    CHECK(f.howB == 0.0f && f.howR == 0.0f);
+    b = 0.33f; r = 0.61f;
+    Predict(f, 0.9f, b, r);
+    CHECK(b == 0.33f && r == 0.61f);
+
+    // Two colours of the same brightness (red and green text of equal luma): no line either
+    for (int k = 0; k < 16; ++k) { y[k] = 0.4f + (k % 2) * 0.004f; cb[k] = 0.4f; cr[k] = k % 2 ? 0.7f : 0.3f; }
+    f = FitLines(y, cb, cr);
+    CHECK(f.howR == 0.0f);
+
+    // Colour that does not follow brightness at all: the bilinear colour stays
+    for (int k = 0; k < 16; ++k) { y[k] = k % 2 ? 0.9f : 0.1f; cb[k] = (k / 2) % 2 ? 0.8f : 0.2f; cr[k] = 0.5f; }
+    f = FitLines(y, cb, cr);
+    CHECK(f.howB < 1e-4f);
+    b = 0.42f; r = 0.5f;
+    Predict(f, 0.9f, b, r);
+    CHECK(std::fabs(b - 0.42f) < 1e-3f);
+
+    // Saturated blue on black, the steepest real line (Cb rises 0.5 over a brightness of 0.0722): kept
+    for (int k = 0; k < 16; ++k) {
+        const float a = (k % 4) / 3.0f;
+        y[k] = a * 0.0722f; cb[k] = 0.5f + a * 0.5f; cr[k] = 0.5f - a * 0.0459f;
+    }
+    f = FitLines(y, cb, cr);
+    CHECK(std::fabs(f.aB - 0.5f / 0.0722f) < 0.05f && f.howB > 0.999f);
+    // Steeper than any real colour (brightness barely moves): limited, never amplifying noise beyond it
+    for (int k = 0; k < 16; ++k) { const float a = (k % 4) / 3.0f; y[k] = 0.5f + a * 0.04f; cb[k] = 0.2f + a * 0.6f; cr[k] = 0.5f; }
+    f = FitLines(y, cb, cr);
+    CHECK(f.aB == kMaxSlope);
+    // And the result is always a colour (0…1)
+    b = 0.9f; r = 0.1f;
+    Predict(f, 1.0f, b, r);
+    CHECK(b >= 0.0f && b <= 1.0f && r >= 0.0f && r <= 1.0f);
+}
+
 #ifdef _WIN32
 static void TestVideoShadersCompile() {
-    std::printf("Video shaders (R12): 1:1 and bicubic compile for every feature level\n");
-    const std::string direct = VideoShaders::Direct(), scaled = VideoShaders::Scaled();
+    std::printf("Video shaders (R12, 1.1.3): 1:1, bicubic, colour from brightness compile for every feature level\n");
+    const std::pair<const char*, std::string> shaders[] = {
+        { "nv12PS", VideoShaders::Direct() },
+        { "nv12ScaledPS", VideoShaders::Scaled() },
+        { "fitLinesPS", VideoShaders::FitLines() },
+        { "nv12FromBrightnessPS", VideoShaders::DirectFromBrightness() },
+        { "nv12ScaledFromBrightnessPS", VideoShaders::ScaledFromBrightness() },
+    };
     for (const char* profile : { "ps_4_0", "ps_4_1", "ps_5_0" }) {
-        for (const std::string* source : { &direct, &scaled }) {
+        for (const auto& [name, source] : shaders) {
             ID3DBlob* code = nullptr;
             ID3DBlob* errors = nullptr;
-            const HRESULT hr = D3DCompile(source->c_str(), source->size(), source == &direct ? "nv12PS" : "nv12ScaledPS",
+            const HRESULT hr = D3DCompile(source.c_str(), source.size(), name,
                                           nullptr, nullptr, "main", profile, 0, 0, &code, &errors);
             if (FAILED(hr)) {
-                std::printf("  %s %s: %s\n", source == &direct ? "1:1" : "scaled", profile,
+                std::printf("  %s %s: %s\n", name, profile,
                             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "(no message)");
             }
             CHECK(SUCCEEDED(hr) && code && code->GetBufferSize() > 0);
@@ -393,6 +465,7 @@ int main() {
     TestSps();
     TestChromaShift();
     TestColourConversion();
+    TestColourFromBrightness();
 #ifdef _WIN32
     TestDpi();
     TestVideoShadersCompile();

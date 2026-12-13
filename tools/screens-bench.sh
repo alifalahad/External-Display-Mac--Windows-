@@ -30,6 +30,10 @@
 #   tools/screens-bench.sh sharpness latency    R12: a change on a PC's screen until its frame is captured
 #                                               (Screen Recording; a temporary display, about a minute)
 #                                               (about 2 minutes; screens come and go, the pointer moves)
+#   tools/screens-bench.sh clarity codec        1.1.3: a Retina screen made as small as the PC's pixels on the
+#                                               GPU (FrameScaler) and its colour on the PC (offline, ~2 min)
+#   tools/screens-bench.sh clarity screen       1.1.3: the same live, against ScreenCaptureKit's own scaling
+#                                               (Screen Recording; a temporary display, about a minute)
 #
 # capture runs as an app of its own, so macOS asks for Screen Recording for
 # "Screens Bench" (System Settings → Privacy & Security → Screen & System Audio
@@ -56,7 +60,7 @@ APP_FILES=(Encoder/VideoEncoder.swift Encoder/EncoderConfig.swift Encoder/FrameR
            Encoder/QualityPreset.swift Performance/HostClock.swift Performance/RollingWindow.swift
            Performance/ProcessMetrics.swift Display/VirtualDisplayManager.swift Display/ScreenPlan.swift
            Display/WindowRescuer.swift Input/ControlHandover.swift Input/InputInjector.swift Input/EdgeHold.swift Input/PointerMonitor.swift
-           Network/Protocol.swift Display/WindowMover.swift App/KeepAwake.swift)
+           Network/Protocol.swift Display/WindowMover.swift App/KeepAwake.swift Capture/FrameScaler.swift)
 
 FORCE=0
 ARGS=()
@@ -158,7 +162,7 @@ case "$MODE" in
         echo
         echo "Results: $OUT"
         ;;
-    sharpness)
+    sharpness|clarity)
         SHOTS="${OUT%.txt}-shots"
         if [ "${ARGS[1]:-}" = screen ] || [ "${ARGS[1]:-}" = latency ]; then
             # As an app: its own Screen Recording permission, not the terminal's
