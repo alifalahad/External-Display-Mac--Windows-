@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "UI/PinPrompt.h"
+#include "App/AppIcon.h"
 #include "App/Dpi.h"
 #include "App/Utf8.h"
 
@@ -109,6 +110,8 @@ void RegisterPromptClass(HINSTANCE hInst) {
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_BTNFACE + 1));
     wc.lpszClassName = kClassName;
+    wc.hIcon         = LoadAppIcon(false);
+    wc.hIconSm       = LoadAppIcon(true);
     RegisterClassExW(&wc);
 }
 

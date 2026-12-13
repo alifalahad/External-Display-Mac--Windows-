@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/images/logo.png" width="128" alt="External Display"></p>
+
 # External Display — use a Windows laptop as a Mac display
 
 A MacBook streams a **virtual second display** to a Windows laptop over Wi-Fi or Ethernet. The

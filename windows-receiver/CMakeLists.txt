@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ExternalDisplayReceiver VERSION 1.1.3 LANGUAGES CXX)
+project(ExternalDisplayReceiver VERSION 1.1.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,6 +72,16 @@ add_executable(${PROJECT_NAME} WIN32
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+
+# The app's icon (res/ExternalDisplay.ico, from packaging/icon/make-icons.sh): in the .exe for
+# Explorer, the Start menu and the taskbar, and loaded by the windows (App/AppIcon.h). The .rc
+# names it by its full path, which every resource compiler finds.
+if(WIN32)
+    enable_language(RC)
+    set(EXDP_ICON_FILE "${CMAKE_CURRENT_SOURCE_DIR}/res/ExternalDisplay.ico")
+    configure_file(res/ExternalDisplay.rc.in "${CMAKE_CURRENT_BINARY_DIR}/ExternalDisplay.rc" @ONLY)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ExternalDisplay.rc")
+endif()
 
 # Direct3D 11, DXGI, shader compiler
 target_link_libraries(${PROJECT_NAME} PRIVATE

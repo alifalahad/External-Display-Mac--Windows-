@@ -1,6 +1,12 @@
 Use a Windows PC as another screen for your Mac, over Wi-Fi — or up to four PCs at once, each a
 screen of its own.
 
+## New in 1.1.4
+
+- **A logo for both apps.** A laptop in front of a larger monitor, with one wallpaper across both
+  screens: the Mac's desktop carried on to the PC's. It is the Mac app's icon in the Dock, Finder
+  and Launchpad, and the Windows app's in the Start menu, the taskbar, its window and its installer.
+
 ## New in 1.1.3
 
 - **Crystal-clear text at every resolution.** A PC's screen is drawn as Retina, so its picture has

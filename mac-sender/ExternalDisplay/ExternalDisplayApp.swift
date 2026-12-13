@@ -57,6 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
+        // Run from Xcode the app has no bundle and no icon: it draws its logo itself (AppIcon.swift;
+        // the .app from make-app.sh carries the same in AppIcon.icns)
+        if Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") == nil, let logo = AppIcon.applicationImage() {
+            NSApp.applicationIconImage = logo
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

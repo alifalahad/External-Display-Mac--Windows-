@@ -135,15 +135,15 @@ browser). Then:
 ```bat
 git pull
 powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
-"%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.3 packaging\windows\installer.iss
+"%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.4 packaging\windows\installer.iss
 :: the release exists (the tag was pushed): add or replace the two files
-gh release upload v1.1.3 dist\ExternalDisplayReceiver-1.1.3-win64.zip dist\ExternalDisplay-1.1.3-Setup.exe --clobber
+gh release upload v1.1.4 dist\ExternalDisplayReceiver-1.1.4-win64.zip dist\ExternalDisplay-1.1.4-Setup.exe --clobber
 :: no release yet: make it, with the notes, from these two files
-gh release create v1.1.3 dist\ExternalDisplayReceiver-1.1.3-win64.zip dist\ExternalDisplay-1.1.3-Setup.exe --title "External Display 1.1.3" --notes-file docs\RELEASE_NOTES.md
+gh release create v1.1.4 dist\ExternalDisplayReceiver-1.1.4-win64.zip dist\ExternalDisplay-1.1.4-Setup.exe --title "External Display 1.1.4" --notes-file docs\RELEASE_NOTES.md
 ```
 
 The Mac's .dmg the same way from the Mac (`packaging/mac/make-app.sh`, then
-`gh release upload v1.1.3 dist/ExternalDisplay-1.1.3.dmg --clobber`; `brew install gh` once).
+`gh release upload v1.1.4 dist/ExternalDisplay-1.1.4.dmg --clobber`; `brew install gh` once).
 Without the command line: the release on GitHub → ✎ (Edit) → drop the files into *Attach
 binaries* → *Update release*.
 
@@ -161,7 +161,7 @@ packaging/mac/make-app.sh --app-only
 :: folder (not windows-receiver) → dist\ExternalDisplayReceiver-<version>-win64.zip
 powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
 :: then, with Inno Setup 6 installed → dist\ExternalDisplay-<version>-Setup.exe
-"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.3 packaging\windows\installer.iss
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.4 packaging\windows\installer.iss
 ```
 
 - **Signing the Mac app, so that updates keep its permissions:** make one certificate, once,
@@ -189,6 +189,15 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\make-zip.ps1
   **Releases** → **Draft a new release** → a tag such as `v0.1.0` → attach the `.dmg` and the
   `.zip` → **Publish release**. Others can only see it if the repository is public, or if they
   are added to it. Otherwise send the two files directly.
+
+### The logo
+
+Both apps' icons come from one drawing, `mac-sender/ExternalDisplay/App/AppIcon.swift`: a laptop in
+front of a larger monitor, one wallpaper across both screens. `packaging/icon/make-icons.sh` renders
+it to `packaging/mac/AppIcon.icns` (the Mac app's, put in the bundle by `make-app.sh`),
+`windows-receiver/res/ExternalDisplay.ico` (16–256 px: in the `.exe`, its windows and the installer)
+and `docs/images/logo.png`. The files are committed; run the script only after changing the drawing.
+Run from Xcode, the Mac app has no bundle icon and shows the same drawing in the Dock itself.
 
 ## Tests
 

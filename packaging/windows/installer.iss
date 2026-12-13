@@ -2,7 +2,7 @@
 ; installer.iss — the Windows app's installer (Inno Setup 6)
 ; =============================================================================
 ; After packaging\windows\make-zip.ps1 (it needs windows-receiver\build-release):
-;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.3 packaging\windows\installer.iss
+;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=1.1.4 packaging\windows\installer.iss
 ; → dist\ExternalDisplay-<version>-Setup.exe: for this Windows user, without
 ; an administrator (under %LOCALAPPDATA%\Programs: the app keeps its settings and
 ; pairings next to itself, and a newer version installed over it keeps them),
@@ -26,6 +26,8 @@ PrivilegesRequired=lowest
 OutputDir=..\..\dist
 OutputBaseFilename=ExternalDisplay-{#AppVersion}-Setup
 UninstallDisplayIcon={app}\ExternalDisplayReceiver.exe
+; The Setup's own icon: the app's (packaging/icon/make-icons.sh)
+SetupIconFile=..\..\windows-receiver\res\ExternalDisplay.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

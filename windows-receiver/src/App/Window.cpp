@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "App/Window.h"
+#include "App/AppIcon.h"
 #include "App/Dpi.h"
 #include "App/Log.h"
 #include "Input/EdgePush.h"
@@ -64,6 +65,8 @@ void Window::RegisterWindowClass() {
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = className_;
+    wc.hIcon         = LoadAppIcon(false);   // the taskbar, Alt+Tab
+    wc.hIconSm       = LoadAppIcon(true);    // the title bar
 
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         throw std::runtime_error("Failed to register window class");

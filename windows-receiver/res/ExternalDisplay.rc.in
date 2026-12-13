@@ -1,0 +1,9 @@
+// =============================================================================
+// ExternalDisplay.rc — the app's resources (CMake fills in the icon's path)
+// =============================================================================
+// Resource 1 is the app's icon: Explorer, the Start menu and the taskbar show
+// the first icon of an .exe, and the window loads it by number (AppIcon.h).
+// ExternalDisplay.ico comes from packaging/icon/make-icons.sh.
+// =============================================================================
+
+1 ICON "@EXDP_ICON_FILE@"
