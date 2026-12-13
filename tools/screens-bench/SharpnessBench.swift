@@ -1007,7 +1007,7 @@ func runSharpnessLatency() {
     report.line("40 changes each, at random moments. 'shown' = until macOS composited it (displayTime).")
     let serial = ScreenPlan.serial(deviceId: "sharpness-latency")
 
-    // 0. The largest Retina screens macOS switches to (VirtualDisplayManager.retinaLimit)
+    // 0. The largest Retina screens macOS switches to (ScreenPlan.retinaLimit)
     report.line("")
     report.line("0. Large Retina screens (the app's way, VirtualDisplayManager):")
     let large = [ScreenSize(width: 1706, height: 960), ScreenSize(width: 2048, height: 1152), ScreenSize(width: 2560, height: 1440)]
@@ -1109,6 +1109,72 @@ func runSharpnessLatency() {
     }
     pc.destroyDisplay()
     _ = waitFor(3) { !activeDisplays().contains(id) }
+    pump(0.5)
+
+    // 1.1.2: every resolution Retina — the largest the app asks for, 2560×1440 (5120×2880 pixels),
+    // captured at a 1920×1080 PC's pixels, against the same screen at 1×
+    report.line("")
+    report.line("2. A PC's screen of 2560×1440 points on a 1920×1080 PC (120 Hz):")
+    let wide = ScreenSize(width: 2560, height: 1440)
+    let wideScreen = VirtualDisplayManager()
+    var wideReady: Bool?
+    guard wideScreen.createDisplay(width: wide.width, height: wide.height, refreshHz: 120,
+                            identity: VirtualDisplayManager.Identity(name: "Sharpness Latency 2", product: 0xEDCD, serial: serial &+ 2),
+                            sizes: [wide], retina: true, retinaSizes: [wide]) else { report.line("  NOT MADE"); exit(1) }
+    wideScreen.whenActive { wideReady = $0 }
+    _ = waitFor(6) { wideReady != nil }
+    let wideID = wideScreen.virtualDisplayID
+    pump(1.0)
+    for (label, retina) in [("Retina (5120×2880), captured at 1920×1080", true), ("1× (2560×1440), captured at 1920×1080  ", false)] {
+        _ = wideScreen.setSize(wide, retina: retina)
+        pump(0.8)
+        guard let s = screen(for: wideID) else { continue }
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: s.frame.size), styleMask: [.borderless],
+                              backing: .buffered, defer: false, screen: s)
+        window.isReleasedWhenClosed = false
+        let view = NSView(frame: NSRect(origin: .zero, size: s.frame.size))
+        view.wantsLayer = true
+        view.layer?.backgroundColor = CGColor(gray: 0.1, alpha: 1)
+        window.contentView = view
+        window.setFrame(s.frame, display: true)
+        window.orderFrontRegardless()
+        pump(0.8)
+        var content: SCShareableContent?
+        var listed = false
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, _ in DispatchQueue.main.async { content = c; listed = true } }
+        _ = waitFor(4) { listed }
+        guard let scDisplay = content?.displays.first(where: { $0.displayID == wideID }) else { continue }
+        let watcher = ChangeWatcher()
+        let stream = SCStream(filter: SCContentFilter(display: scDisplay, excludingWindows: []),
+                              configuration: streamConfiguration(width: 1920, height: 1080, fps: 60), delegate: nil)
+        try? stream.addStreamOutput(watcher, type: .screen, sampleHandlerQueue: DispatchQueue(label: "bench.latency2", qos: .userInteractive))
+        var started = false
+        stream.startCapture { _ in DispatchQueue.main.async { started = true } }
+        _ = waitFor(4) { started }
+        pump(0.5)
+        var bright = false
+        for _ in 0..<40 {
+            pump(Double.random(in: 0.06...0.16))
+            bright.toggle()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            view.layer?.backgroundColor = CGColor(gray: bright ? 0.9 : 0.1, alpha: 1)
+            CATransaction.commit()
+            CATransaction.flush()
+            watcher.expect(bright: bright, changedAt: HostClock.nowUs())
+            _ = waitFor(0.5) { !watcher.isWaiting }
+        }
+        var stopped = false
+        stream.stopCapture { _ in DispatchQueue.main.async { stopped = true } }
+        _ = waitFor(3) { stopped }
+        window.orderOut(nil)
+        let frames = watcher.results.map(\.frameUs)
+        report.line("  \(label): \(frames.count) changes seen; here after \(f(average(frames), 1)) ms average, "
+                    + "median \(f(percentile(frames, 0.5), 1)), p95 \(f(percentile(frames, 0.95), 1))")
+        pump(0.3)
+    }
+    wideScreen.destroyDisplay()
+    _ = waitFor(3) { !activeDisplays().contains(wideID) }
     pump(0.5)
     for line in BenchLog.take() { report.line("  " + line) }
     report.line("DONE")

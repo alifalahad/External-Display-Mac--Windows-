@@ -130,6 +130,13 @@ public:
     // changed: its refresh rate may be different
     bool TakeScreenChange()      { bool c = screenChange_; screenChange_ = false; return c; }
 
+    // ── The Mac's Dock (1.1.2) ─────────────────────────────────────────────────
+    // Every frame: the pointer over Windows' taskbar where that lies on this
+    // full-screen window (Windows 11 at times leaves it there) gets its moves,
+    // not this window, so they are passed on from here. On the screen's last
+    // row the Mac's pointer is then at the bottom edge too, and the Dock comes.
+    void FollowPointerUnderTaskbar();
+
 private:
     void RegisterWindowClass();
     void CreateFullscreenWindow(const wchar_t* title, const RECT& monitor);
@@ -144,6 +151,7 @@ private:
     /// The pointer is over this window, or over what lies on top of it at that
     /// point while it fills the screen in front (the taskbar, at times)
     bool CoversPoint(POINT at) const;
+    bool underTaskbar_ = false;   // FollowPointerUnderTaskbar: the pointer is over it now
 
     HWND hwnd_       = nullptr;
     int  width_      = 0;

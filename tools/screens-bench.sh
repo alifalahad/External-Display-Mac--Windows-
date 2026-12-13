@@ -18,6 +18,10 @@
 #   tools/screens-bench.sh dock                 does the Dock come to a PC's screen (the pointer moves)
 #   tools/screens-bench.sh fullscreen           the Dock over a full-screen app, resolutions, mirroring
 #   tools/screens-bench.sh dockhold             which motion at a PC's screen's bottom brings the Dock (~30 s)
+#   tools/screens-bench.sh dockfull             the Dock while this Mac shows a full-screen app, a shaken
+#                                               pointer's size (~1 min; a full-screen window for a moment)
+#   tools/screens-bench.sh dockpause            the capture of a PC's screen paused for the Dock (~30 s)
+#   tools/screens-bench.sh dockhid              the Dock brought by moves posted as a mouse's (~30 s)
 #   tools/screens-bench.sh sharpness codec      R12: how sharp text reaches a PC, through the encoder
 #                                               (offline: nothing on screen, no permission; ~3 minutes)
 #   tools/screens-bench.sh sharpness speed      R12: the encoder's time at the PC's pixels (offline)
@@ -134,7 +138,7 @@ case "$MODE" in
         echo "Pictures: $SHOTS"
         grep -q '^DONE' "$OUT"
         ;;
-    control|windows|dock|dockhold)
+    control|windows|dock|dockhold|dockfull|dockpause|dockhid)
         echo "Starting Screens Bench as an app (results: $OUT); do not use the Mac for about 15 s…"
         open -W -n "$APP" --args "$MODE" --out="$OUT"
         cat "$OUT"

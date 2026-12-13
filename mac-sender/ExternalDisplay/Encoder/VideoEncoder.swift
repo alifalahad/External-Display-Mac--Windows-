@@ -45,6 +45,9 @@ final class VideoEncoder {
     private let controlLock = NSLock()
     private var forceNextKeyframe = false
     private var sessionNeedsReset = false
+    /// stop() was called: a frame still on its way (the capture runs on another
+    /// queue) is dropped, and no session is made again for an encoder that goes
+    private var stopped = false
     // Set from any thread, applied on the encoding thread before the next frame:
     // VTSessionSetProperty can wait for an encode in progress, and the bitrate
     // changes up to 10 times a second from the network queue (step 6)
@@ -249,6 +252,10 @@ final class VideoEncoder {
     func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, duration: CMTime,
                 captureUs: UInt64, captureIsReal: Bool) {
         controlLock.lock()
+        if stopped {
+            controlLock.unlock()
+            return
+        }
         let needsReset = sessionNeedsReset
         sessionNeedsReset = false
         var forceKeyframe = forceNextKeyframe
@@ -318,12 +325,12 @@ final class VideoEncoder {
     /// Phase 15: the hardware encoder session can be invalidated (sleep/wake,
     /// GPU reset, media server restart). Rebuild it on the next frame.
     private func handleEncodeFailure(_ status: OSStatus) {
+        controlLock.lock()
+        let gone = stopped
+        if status == kVTInvalidSessionErr && !gone { sessionNeedsReset = true }
+        controlLock.unlock()
+        guard !gone else { return }   // stopped meanwhile: its session went on purpose
         Log.every(1, key: "encode-error", .error, .encoder, "Encode error: \(status)")
-        if status == kVTInvalidSessionErr {
-            controlLock.lock()
-            sessionNeedsReset = true
-            controlLock.unlock()
-        }
     }
 
     /// Tear down and recreate the compression session (capture queue only)
@@ -435,11 +442,16 @@ final class VideoEncoder {
 
     /// Stop the encoder and release the session
     func stop() {
+        controlLock.lock()
+        let already = stopped
+        stopped = true
+        controlLock.unlock()
         if let session = session {
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(session)
             self.session = nil
         }
+        guard !already else { return }   // deinit after stop(): said once
         Log.info(.encoder, "Stopped. Encoded \(encodedFrameCount) frames, "
             + "\(encodedByteCount / 1024) KB total")
     }

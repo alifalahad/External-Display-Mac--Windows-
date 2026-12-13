@@ -1776,6 +1776,7 @@ void ReceiverApp::reportScreenSize() {
 }
 
 void ReceiverApp::updatePointer() {
+    window_.FollowPointerUnderTaskbar();   // the Mac's Dock: the pointer under a taskbar left over the picture
     // F4: compare the pointer drawn here with the pointer in the video
     if (window_.TakePointerToggle()) {
         localPointerWanted_ = !localPointerWanted_;

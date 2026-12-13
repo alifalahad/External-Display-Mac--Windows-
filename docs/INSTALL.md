@@ -145,7 +145,7 @@ while PCs are connected. Pair each PC once (above); after that they connect by t
 - Every PC that connects gets a screen of its own, up to four, each the size of that PC's screen
   (its logical size: a laptop at 150 % gets a screen of two thirds its pixels, with text as large
   as on its own desktop). Arrange them in System Settings → Displays: each one keeps its place.
-  The Mac draws such a screen as Retina and sends the PC's own pixels, so text is sharp (1.1.1;
+  The Mac draws such a screen as Retina and sends the PC's own pixels, so text is sharp (1.1.2;
   **F2** on the PC says `1:1`).
 - All screens are the same Mac, with one pointer and one keyboard. One PC uses the Mac's mouse
   and keyboard, at first the one that connected first. The others watch their own screens and
@@ -169,8 +169,10 @@ while PCs are connected. Pair each PC once (above); after that they connect by t
   Mac's screen on it** (and **Show a screen of its own instead** to go back; *Shows this Mac's
   screen* in Paired PCs is the same). With several displays on the Mac, Settings chooses which.
 - **The Dock on a PC's screen:** push the pointer against the bottom of that screen, as on any
-  second display; the Dock comes there. Push at the bottom of the Mac's screen to bring it back.
-  On the PC, use full screen (**F11**): in a window, the pointer leaves the picture at its bottom.
+  second display; the Dock comes there (the PC's picture pauses for that moment). Push at the
+  bottom of the Mac's screen to bring it back. On the PC, use full screen (**F11**): in a window,
+  the pointer leaves the picture at its bottom. While an app is full screen on the Mac's own
+  screen, macOS keeps the Dock there.
 - **May watch other screens** (Paired PCs, per PC, off by default): **F6** on that PC lists the
   Mac's screens — its own, the other PCs', and the Mac's own — and Enter shows the one chosen,
   for a class, a meeting, or helping someone. Its own screen stays on the Mac meanwhile. The PC
@@ -287,7 +289,7 @@ Events**. On the PC: `security.log` next to the .exe.
 - **Renaming:** this Mac's name: Settings → Name. A PC's name on the Mac: the ⋯ beside its screen →
   **Rename…** (or PCs → Paired PCs…). The name a PC calls itself: **F7** on that PC.
 - **The Dock** comes to a PC's screen (also over a full-screen app) when you move the pointer to
-  its bottom and leave it there a moment, as on the Mac.
+  its bottom and leave it there a moment, as on the Mac. The picture pauses for that moment.
 - If a Mac no longer accepts this PC, the PC asks "Pair again?": **Enter** for yes, **F6** to
   choose another Mac. It never forgets a Mac by itself.
 - **Quality** (the Mac's Settings) chooses Battery Saver, Balanced or High. High streams 120 frames a

@@ -3647,7 +3647,7 @@ int RunFollow(const std::string& host, uint16_t port, const std::string& codeFil
         fw = static_cast<uint32_t>(std::lround(w * k)) & ~1u;
         fh = static_cast<uint32_t>(std::lround(h * k)) & ~1u;
     };
-    follows("resolution PC A|1920x1080", 1920, 1080, "1920×1080 @", "1920 × 1080 chosen in the Mac's window");
+    follows("resolution PC A|1920x1080", 1920, 1080, "1920×1080 Retina", "1920 × 1080 chosen in the Mac's window (Retina, 2 : 1)");
     expect(captured() == first, "the same display: its windows stay");
     follows("systemsize PC A|1280x720", 1920, 1080, "1280×720 Retina", "1280 × 720 chosen in System Settings (made Retina)");
     follows("resolution PC A|same", 1920, 1080, "1536×864 Retina", "the PC's own size again");
@@ -3700,7 +3700,7 @@ int RunFollow(const std::string& host, uint16_t port, const std::string& codeFil
                 report["macsize"].c_str());
     expect(report["mirror"] == "PC A<PC A", "optimized for PC A: its screen leads the mirror set");
     expect(captured().find(own + ">" + own) != std::string::npos, "its own display captured");
-    follows("resolution PC A|1920x1080", 1920, 1080, "1920×1080 @", "mirrored, optimized for PC A: 1920 × 1080 chosen");
+    follows("resolution PC A|1920x1080", 1920, 1080, "1920×1080 Retina", "mirrored, optimized for PC A: 1920 × 1080 chosen");
     follows("resolution PC A|same", 1920, 1080, "1536×864 Retina", "and its own size again");
     // Optimized for this Mac again: this Mac's picture, at this Mac's own resolution
     follows("optimize mac", fitW, fitH, nullptr, "optimized for this Mac: this Mac's screen at its resolution", 1);
@@ -3730,6 +3730,7 @@ int RunFollow(const std::string& host, uint16_t port, const std::string& codeFil
     // The Dock: the pointer to the bottom of A's screen, then nothing more from the PC
     Step("the Dock");
     const std::string before = mac.report({ &a })["dock"];
+    const int64_t dockFromUs = PipelineClock::NowUs();
     for (int i = 0; i <= 12; i++) {
         exdp::InputEventPayload move{};
         move.eventType = static_cast<uint8_t>(exdp::InputEventType::MouseMove);
@@ -3746,12 +3747,26 @@ int RunFollow(const std::string& host, uint16_t port, const std::string& codeFil
         return dock == "PC A";
     });
     std::printf("[Client] the pointer and the Dock's windows: %s\n", where.c_str());
-    // Only noted: in this setup (a helper's borderless window covering every PC's screen, the
-    // engine capturing it) the Dock stayed on this Mac's screen in every run, with the pointer at
-    // the bottom of A's screen, while the same InputInjector code brings it in
-    // `tools/screens-bench.sh dockhold` (every try) and over full-screen apps (`fullscreen`)
-    std::printf("[Client] the Dock: on %s before, on %s after the pointer rested at the bottom%s\n", before.c_str(),
-                dock.c_str(), came ? "" : " (noted, not counted: see tools/screens-bench.sh dockhold)");
+    // Up to 1.1.1 the Dock stayed on this Mac's screen in every run: macOS brings it to no screen
+    // that is being captured (`tools/screens-bench.sh dockfull`). 1.1.2 pauses A's capture while
+    // it comes (DockPause). While an app is full screen on this Mac's screen nothing brings it
+    // (`dockfull`, `dockhid`): then only noted.
+    const std::string space = mac.report({ &a })["macspace"];
+    std::printf("[Client] the Dock: on %s before, on %s after the pointer rested at the bottom (this Mac's screen: %s)\n",
+                before.c_str(), dock.c_str(), space.c_str());
+    if (space == "desktop") {
+        expect(came, "the Dock comes to A's screen when its pointer rests at the bottom (its capture paused meanwhile)");
+    } else if (!came) {
+        std::printf("[Client] noted, not counted: an app is full screen on this Mac's screen, macOS keeps the Dock there\n");
+    }
+    // Its picture goes on after the pause (screen-content keeps scrolling A's screen), and stood still only a moment
+    const int64_t afterDockUs = PipelineClock::NowUs();
+    const bool goesOn = WaitFor({ &a }, 3000, [&] { return a.framesBetween(afterDockUs, PipelineClock::NowUs()) >= 20; });
+    const int64_t stillUs = a.longestGapUs(dockFromUs, PipelineClock::NowUs());
+    std::printf("[Client] the picture after the Dock: %s; it stood still at most %.0f ms meanwhile\n",
+                goesOn ? "goes on" : "STOPPED", Ms(stillUs));
+    expect(goesOn, "PC A's picture goes on after the Dock's pause");
+    if (came) expect(stillUs < 1'000'000, "PC A's picture stood still less than a second for the Dock");
     exdp::InputEventPayload middle{};
     middle.eventType = static_cast<uint8_t>(exdp::InputEventType::MouseMove);
     middle.x = middle.y = 0.5f;

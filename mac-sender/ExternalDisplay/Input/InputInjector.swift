@@ -8,7 +8,8 @@
 // We map these to the Mac display pixel coordinates.
 //
 // The Dock: a pointer that rests at the Dock's edge of a PC's screen glides a
-// little along it (EdgeHold.swift), which brings the Dock as a hand's push does.
+// little along it (EdgeHold.swift), which brings the Dock as a hand's push does
+// (its screen's capture pauses meanwhile: onDockGlide, DockPause).
 //
 // Key mapping: Windows VK codes → macOS kVK keycodes.
 // Ctrl→Cmd remapping for natural Mac feel (Ctrl+C → Cmd+C).
@@ -65,6 +66,12 @@ final class InputInjector {
     /// PC's own mouse moves back to the PC
     var echo: PointerEcho?
 
+    /// The pointer rested at the Dock's edge (true: it glides onto it once
+    /// openDockGate() is called, its screen's capture stopped) or its glide is
+    /// over (false). Called on the injector's queues: hand it on, do not wait.
+    /// nil: it glides at once.
+    var onDockGlide: ((Bool) -> Void)?
+
     /// Track button state for drag detection
     private var leftButtonDown: Bool {
         get { held.left }
@@ -95,6 +102,8 @@ final class InputInjector {
     private let pointerLock = NSLock()
     private var hold = EdgeHold()
     private var holdTimer: DispatchSourceTimer?
+    private var glideTold = false   // onDockGlide(true) was called for this glide
+    private var dockGateOpen = true  // its screen is ready for the pointer at the edge
     private static let holdQueue = DispatchQueue(label: "com.externaldisplay.edge", qos: .userInteractive)
 
     // ── Event Source ────────────────────────────────────────────────────────
@@ -174,9 +183,16 @@ final class InputInjector {
         let delta = Self.moveDeltas(from: lastMousePos, to: point, push: (p.scrollDeltaX, p.scrollDeltaY), step: pushStep)
         pointerLock.lock()
         defer { pointerLock.unlock() }
-        if holdAtEdge(point, bounds: bounds, pushed: delta.sideways != 0) == .resting {
+        switch holdAtEdge(point, bounds: bounds, pushed: delta.sideways != 0) {
+        case .resting:
             lastMousePos = point   // the glide carries the pointer there now (holdTick), from this point
             return
+        case .arrived:
+            // It waits just inside the edge: macOS decides about the Dock as the pointer reaches the
+            // edge, and its screen's capture must stop first (EdgeHold, DockPause)
+            point = EdgeHold.offEdge(point, of: bounds, edge: DockEdge.current)
+        case .away, .stays:
+            break
         }
         if delta.sideways != 0 {
             pushStep += 1
@@ -213,6 +229,10 @@ final class InputInjector {
         let move = hold.moved(to: point, bounds: bounds, edge: edge, now: CACurrentMediaTime(), pushed: pushed)
         guard move == .arrived else { return move }
         holdTimer?.cancel()
+        if glideTold {   // a push after a glide: the last one is over
+            glideTold = false
+            onDockGlide?(false)
+        }
         let timer = DispatchSource.makeTimerSource(queue: Self.holdQueue)
         timer.schedule(deadline: .now() + EdgeHold.after, repeating: 1.0 / 60)
         timer.setEventHandler { [weak self] in self?.holdTick(edge) }
@@ -225,12 +245,21 @@ final class InputInjector {
     private func holdTick(_ edge: DockEdge) {
         pointerLock.lock()
         defer { pointerLock.unlock() }
-        switch hold.tick(now: CACurrentMediaTime(), bounds: displayBounds, edge: edge) {
+        switch hold.tick(now: CACurrentMediaTime(), bounds: displayBounds, edge: edge, ready: dockGateOpen) {
         case .wait:
             break
+        case .ready:
+            guard let onDockGlide else { break }   // nobody to wait for
+            dockGateOpen = false
+            glideTold = true
+            onDockGlide(true)
         case .done:
             holdTimer?.cancel()
             holdTimer = nil
+            if glideTold {
+                glideTold = false
+                onDockGlide?(false)
+            }
         case .push(let point, let dx, let dy):
             Log.every(30, key: "edge-hold", .info, .input, "The PC's pointer rests at the Dock's edge (\(edge.rawValue)) "
                       + "of its screen: the Dock comes")
@@ -243,6 +272,14 @@ final class InputInjector {
             event.setIntegerValueField(.mouseEventDeltaY, value: dy)
             event.post(tap: .cghidEventTap)
         }
+    }
+
+    /// Its screen is ready for the pointer at the Dock's edge (its capture
+    /// stopped, or no need): the glide goes onto the edge. Any thread.
+    func openDockGate() {
+        pointerLock.lock()
+        dockGateOpen = true
+        pointerLock.unlock()
     }
 
     private func handleMouseDown(_ p: InputEventPayload) {

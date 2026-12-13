@@ -40,10 +40,18 @@ jobs:
   mac:
     name: Mac app (.dmg)
     needs: version
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }   # the build number counts the commits
+      # The app is made with a recent Xcode: the newest stable one on GitHub's Mac (its default can be
+      # a year older). A failing build shows its errors on the run's page (make-app.sh).
+      - name: The newest Xcode
+        run: |
+          XCODE=$( (ls -d /Applications/Xcode_*.app 2>/dev/null || true) | (grep -iv -e beta -e release_candidate -e _rc || true) | sort -V | tail -1)
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE"; fi
+          xcodebuild -version
+          echo "::notice::Built with $(xcodebuild -version | tr '\n' ' ')"
       # macOS remembers Accessibility and Screen Recording by the app's signature: signed with one
       # certificate (made once: packaging/mac/make-signing-certificate.sh), an update keeps both
       - name: The signing certificate (secret MAC_SIGNING_P12; without it, ad hoc)

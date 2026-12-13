@@ -24,10 +24,11 @@
 //
 // Sharp text (ROADMAP R12): up to 1.1.1 a screen streamed at one pixel a
 // point, its PC's logical size: a 1920×1080 PC at 125 % got 1536×864 pixels
-// and stretched them, which blurs text. Now macOS draws such a screen as
+// and stretched them, which blurs text. Now macOS draws a PC's screen as
 // Retina (twice the pixels, as its own scaled resolutions on a Mac's built-in
-// display: `retina`), the capture scales that to the PC's 1920×1080, and the
-// PC shows it 1:1 (`streamSize`). The encoder then has the PC's pixels to do
+// display: `retina`) at every resolution it offers — the PC's own, its pixels
+// one to one, more space than that —, the capture scales that to the PC's
+// pixels, and the PC shows it 1:1 (`streamSize`). The encoder then has the PC's pixels to do
 // (on an M2 ~8 ms a frame at 1920×1080 instead of ~5 at 1536×864, about 4 ms
 // for each million pixels), so a sharp stream has at most `sharpMaxPixels`
 // (never fewer than light), and a screen streams sharp only where that costs
@@ -242,13 +243,21 @@ enum ScreenPlan {
     /// some 20 ms: it gets 1920×1200 worth, stretched the rest by the PC)
     static let sharpMaxPixels = 1920 * 1200
 
+    /// The largest Retina picture asked for: macOS switched to Retina screens
+    /// of 1706×960, 2048×1152 and 2560×1440 points (up to 5120×2880 pixels)
+    /// and refused a Retina 3840×2160 (`screens-bench.sh sharpness`)
+    static let retinaLimit = ScreenSize(width: 5120, height: 2880)
+
     /// Whether a screen of `size` points is drawn as Retina for a PC whose
-    /// screen has `pc` pixels: when its sharp stream has more pixels than it
-    /// has points (a Windows desktop at 125 %, 150 %…). No size from the PC: no.
+    /// screen has `pc` pixels: at every size whose Retina picture macOS takes
+    /// (`retinaLimit`), whatever the PC's scale. Text is then drawn at twice
+    /// the pixels and scaled to the PC's, as on a Mac's built-in display: at
+    /// the PC's own size, with its pixels one to one (2 : 1), and with more
+    /// space than its pixels. No size from the PC (an older receiver, which
+    /// gets the points): no.
     static func retina(size: ScreenSize, pc: ScreenSize?) -> Bool {
         guard let pc, pc.width > 0, pc.height > 0, size.width > 0, size.height > 0 else { return false }
-        let sharp = streamSize(points: size, pixels: ScreenSize(width: size.width * 2, height: size.height * 2), pc: pc, sharp: true)
-        return sharp.width > size.width || sharp.height > size.height
+        return size.width * 2 <= retinaLimit.width && size.height * 2 <= retinaLimit.height
     }
 
     /// The size a display is captured and streamed at: `points` its size,

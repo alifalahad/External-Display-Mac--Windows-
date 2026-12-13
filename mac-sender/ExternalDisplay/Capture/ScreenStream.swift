@@ -27,6 +27,9 @@
 // of it — its own display drawn as Retina when its PC shows more pixels than
 // it has points, and scaled by ScreenCaptureKit to the PC's pixels — or, light,
 // at one pixel a point (the engine decides: ScreenPlan.streamsSharp).
+// The Dock (1.1.2): macOS brings it to no display that is being captured, so
+// while its PC's pointer glides at the Dock's edge and the Dock is elsewhere,
+// the capture pauses until the Dock is here (DockPause, EdgeHold.swift).
 // Main thread, except where marked.
 // =============================================================================
 
@@ -98,7 +101,15 @@ final class ScreenStream: NSObject {
     var beforeCapture: (() -> Void)?
 
     // ── Pipeline ──
+    /// nil while it is not captured: before it starts, and while paused for the Dock
     private var stream: SCStream?
+    /// What the running capture shows (the Dock's pause captures it again with it)
+    private var captureFilter: SCContentFilter?
+    /// One more for every capture started from scratch (and stop): a pause for the
+    /// Dock ends only the capture it paused
+    private var captureGeneration = 0
+    private var dockPause = DockPause()
+    private var dockPausedAt = 0.0
     private var encoder: VideoEncoder?
     private(set) var governor: BitrateGovernor
     /// S4: the owner's bitrate and the watchers': what the encoder gets
@@ -144,6 +155,10 @@ final class ScreenStream: NSObject {
         rates.onTooSlow = { [weak self] viewer in
             guard let self else { return }
             self.sender.watcherTooSlow(deviceId: viewer, screen: self.target)
+        }
+        // 1.1.2: the Dock comes to a screen only while it is not captured
+        injector.onDockGlide = { [weak self] gliding in
+            DispatchQueue.main.async { self?.dockGlide(gliding) }
         }
     }
 
@@ -191,6 +206,8 @@ final class ScreenStream: NSObject {
         guard !stopped, displayID != 0 else { return whenDone("the screen is gone") }
         let old = stream
         stream = nil
+        captureGeneration += 1
+        dockPause.end()
         isRunning = false
         isStarting = true
         pointerMonitor?.stop()
@@ -370,6 +387,9 @@ final class ScreenStream: NSObject {
                         return
                     }
                     self.stream = stream
+                    self.captureFilter = filter
+                    self.captureGeneration += 1
+                    self.dockPause.end()
                     if self.capturedID != id { self.displayRefreshHz = VirtualDisplayManager.refreshRate(of: id) }
                     self.capturedID = id
                     self.width = size.width
@@ -636,6 +656,113 @@ final class ScreenStream: NSObject {
         captureQueue.async { [weak self] in self?.previewSink = sink }
     }
 
+    // ── The Dock (1.1.2) ────────────────────────────────────────────────────
+
+    /// Its PC's pointer rested at the Dock's edge (true: it waits just inside
+    /// it until openDockGate) or its glide is over (InputInjector)
+    private func dockGlide(_ gliding: Bool) {
+        if !gliding {
+            if dockPause.glideEnded() { captureAgainAfterDock(captureGeneration) }
+            return
+        }
+        // Its own place only: a mirrored display shows another one's picture
+        guard isRunning, !stopped, let running = stream, capturedID == displayID else { return injector.openDockGate() }
+        let dockOn = DockPlace.display()
+        let fullScreen = dockOn.map { $0 != displayID && DockPlace.showsFullScreen($0) } ?? false
+        if fullScreen {
+            Log.every(60, key: "dock-full-screen", .info, .capture, "An app is full screen on the display the Dock is on: "
+                      + "macOS keeps the Dock there (it comes to a PC's screen once that display shows a desktop)")
+        }
+        guard dockPause.glideStarted(on: displayID, dockOn: dockOn, spansDisplays: DockPlace.spansDisplays,
+                                     heldByFullScreen: fullScreen, now: CACurrentMediaTime()) else {
+            return injector.openDockGate()
+        }
+        stream = nil
+        dockPausedAt = CACurrentMediaTime()
+        let generation = captureGeneration
+        let injector = self.injector
+        Task { [weak self] in
+            try? await running.stopCapture()
+            injector.openDockGate()   // stopped: the pointer goes onto the edge now
+            guard let self else { return }
+            await MainActor.run {
+                guard generation == self.captureGeneration else { return }
+                self.dockPause.pointerOnEdge(now: CACurrentMediaTime())
+            }
+        }
+        Log.every(30, key: "dock-pause-\(key)", .info, .capture, "Screen of '\(name)': its capture pauses while the "
+                  + "pointer reaches the Dock's edge (macOS brings the Dock to no screen that is being captured)")
+        waitForDock(generation)
+    }
+
+    /// Paused: captures again a moment after the pointer reached the edge, or
+    /// once the Dock is here; then watches whether it came
+    private func waitForDock(_ generation: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            guard let self, generation == self.captureGeneration, self.dockPause.since != nil else { return }
+            guard self.dockPause.tick(on: self.displayID, dockOn: DockPlace.display(), now: CACurrentMediaTime()) else {
+                return self.waitForDock(generation)
+            }
+            self.captureAgainAfterDock(generation)
+            self.watchDock(generation)
+        }
+    }
+
+    private func watchDock(_ generation: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, generation == self.captureGeneration else { return }
+            switch self.dockPause.watch(on: self.displayID, dockOn: DockPlace.display(), now: CACurrentMediaTime()) {
+            case .waiting:
+                self.watchDock(generation)
+            case .failed:
+                Log.info(.capture, "Screen of '\(self.name)': the Dock did not come; the picture does not pause for it "
+                         + "for a minute")
+            case .came, .idle:
+                break
+            }
+        }
+    }
+
+    /// The same capture again after the pause (its filter, size, encoder: the
+    /// PC's next frame follows on from its last one)
+    private func captureAgainAfterDock(_ generation: Int) {
+        guard !stopped, isRunning, stream == nil, generation == captureGeneration, let filter = captureFilter else { return }
+        let config = Self.streamConfiguration(width: width, height: height, fps: fps, capturePointer: !receiverDrawsPointer)
+        let next = SCStream(filter: filter, configuration: config, delegate: self)
+        do {
+            try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        } catch {
+            return captureFailedAfterDock(error, generation)
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await next.startCapture()
+                await MainActor.run {
+                    guard !self.stopped, self.isRunning, self.stream == nil, generation == self.captureGeneration else {
+                        Task { try? await next.stopCapture() }
+                        return
+                    }
+                    self.stream = next
+                    let still = Int((CACurrentMediaTime() - self.dockPausedAt) * 1000)
+                    Log.every(30, key: "dock-resume-\(self.key)", .info, .capture, "Screen of '\(self.name)': captured "
+                              + "again after the Dock's pause (\(still) ms without new frames)")
+                }
+            } catch {
+                await MainActor.run { self.captureFailedAfterDock(error, generation) }
+            }
+        }
+    }
+
+    /// As when a capture stops by itself: the engine starts it again
+    private func captureFailedAfterDock(_ error: Error, _ generation: Int) {
+        guard !stopped, isRunning, stream == nil, generation == captureGeneration else { return }
+        Log.warning(.capture, "Screen of '\(name)': its capture did not start again after the Dock "
+                    + "(\(error.localizedDescription))")
+        isRunning = false
+        onStopped?(self, error)
+    }
+
     // ── Stop ────────────────────────────────────────────────────────────────
 
     /// Stops capturing and encoding. removeDisplay: its own display goes too,
@@ -646,6 +773,8 @@ final class ScreenStream: NSObject {
         isStarting = false
         let stream = self.stream
         self.stream = nil
+        captureGeneration += 1
+        dockPause.end()
         pointerMonitor?.stop()
         pointerMonitor = nil
         encoder?.stop()

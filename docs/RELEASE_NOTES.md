@@ -1,7 +1,7 @@
 Use a Windows PC as another screen for your Mac, over Wi-Fi — or up to four PCs at once, each a
 screen of its own.
 
-## New in 1.1.1
+## New in 1.1.2
 
 - **Sharp text.** A PC's screen is drawn as Retina and sent at the PC's own pixels, which it shows
   1:1, the way macOS's scaled resolutions look on a Mac's own screen. Before, a PC at 125 % got
@@ -13,6 +13,33 @@ screen of its own.
   Settings → Picture → **Sharp text** turns it off. On the PC, **F2** says `1:1` when it is on.
 - **Quicker on Balanced.** A PC's screen refreshes at 120 Hz on the Mac also for Balanced's 60 FPS,
   as on High: a change reaches the stream 8–10 ms sooner. Battery Saver stays at 60 Hz.
+- **Sharp at every resolution.** Every size in a PC's Resolution menu is drawn as Retina and sent
+  at the PC's own pixels: the PC's own size, its pixels one to one, and more space than its pixels
+  (2560 × 1440 on a 1920 × 1080 PC), not only the first.
+- **The pointer as large as on the Mac.** The PC draws the Mac's pointer at the size macOS draws it:
+  Accessibility's pointer size (System Settings → Accessibility → Display → Pointer). A pointer
+  shaken to find it grows on the PC as it does on the Mac, whether the Mac's trackpad or the PC's
+  mouse shakes it (macOS itself grows it only for its own trackpad or mouse). Before, the PC always
+  drew it at the standard size. The Mac's "Shake mouse pointer to locate" switch applies to both.
+- **The Dock comes to a PC's screen.** macOS brings the Dock to no screen that is being captured,
+  and a PC's screen is captured all the time its PC shows it, so the Dock never came. macOS decides
+  as the pointer reaches the bottom edge. So now, when the PC's pointer rests at the bottom and the
+  Dock is on another screen, that screen's capture stops for a moment just before the pointer
+  touches the edge, and runs again a quarter of a second later. The Dock slides in about half a
+  second later, and the PC sees it come. The PC's picture stands still for about a third of a
+  second (measured: 332–361 ms); its pointer keeps moving. The PC's full-screen window also stays
+  above Windows' taskbar while it is in front, and a pointer over a taskbar left over the picture
+  still reaches the Mac. While an app is full screen on the Mac's own screen, macOS keeps the
+  Dock there whatever the pointer does (as measured, even with moves posted like a real mouse's).
+  The app then leaves the picture alone and says so in its log. Both apps' logs say what happens
+  at that edge.
+- **Smoother switches.** A new resolution, Mirror or Extend no longer makes a stray encoder session
+  for the picture that goes.
+- **Releases:** GitHub builds the Mac app with its newest Xcode, and a failing build shows its
+  errors on the run's page.
+
+## New in 1.1.1
+
 - **Mirror as macOS mirrors.** In Mirror, each PC keeps a screen of its own, mirrored with the
   Mac's, so System Settings → Displays lists it again with *Optimize for*, and the app offers the
   same choice beside Extend and Mirror. **This Mac:** the PCs show the Mac's picture. **A PC:** its

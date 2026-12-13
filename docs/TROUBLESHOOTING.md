@@ -277,11 +277,11 @@ parity without any freeze (step 5). Freezes mean several packets of one frame we
 - If `paced` is missing from the overlay's `Mac` line, the Mac app is older than step 5.
 
 **Text on the PC looks soft or a little blurred.** Press **F2** on the PC. The first line ends
-with how the picture is drawn ([ROADMAP R12](../ROADMAP.md#r12--retina-hidpi-virtual-display--done-111)):
+with how the picture is drawn ([ROADMAP R12](../ROADMAP.md#r12--retina-hidpi-virtual-display--done-112)):
 - `1:1`: the Mac sends this screen's own pixels, as sharp as it gets. If text still looks soft,
   see the next entry (a busy Wi-Fi lowers the bitrate).
 - `scaled x1.25` (or another factor): the picture is stretched to fit. The reasons:
-  - The Mac app is older than 1.1.1, or *Sharp text* is off in its Settings → Picture.
+  - The Mac app is older than 1.1.2, or *Sharp text* is off in its Settings → Picture.
   - The Mac's Settings say "Sharp text waits": Battery Saver, 120 FPS (the encoder needs its
     time, so it streams one pixel a point), or several screens that share the encoder.
   - The receiver runs in a window (F11): a window smaller than the screen is scaled. Full screen
@@ -349,11 +349,22 @@ Mac was told (`Telling the Mac: pointer drawn here / in the video`).
   no right to the keyboard). Run it again from Xcode after `git pull`.
 - **The Dock does not come to the PC's screen:** use full screen on the PC (**F11**), move the
   pointer to the very bottom and leave it there, or push on. The Mac then glides it a little along
-  the edge (the PC stops reporting moves there); its log says "pushes at the edge" and "rests at
-  the Dock's edge". No such line: the PC never reported its pointer at the bottom (in a window, the
-  pointer leaves the picture first). Displays must have separate Spaces (System Settings → Desktop
-  & Dock), as by default; with an app in full screen on the Mac's own screen, macOS may keep the
-  Dock there.
+  the edge (the PC stops reporting moves there) and pauses that screen's picture for about a third
+  of a second, since macOS brings the Dock to no screen that is being captured (before 1.1.2 it
+  therefore never came while the PC showed the screen). What the logs say:
+  - PC (`receiver.log`): "Pushing at the bottom of the screen: passed on to the Mac (its Dock)",
+    and "The taskbar lies over the picture…" when Windows' taskbar covers it. No such line: the
+    pointer never reached the bottom of the picture (in a window it leaves the picture first).
+  - Mac: "its capture pauses while the pointer reaches the Dock's edge", "rests at the Dock's
+    edge", then "captured again after the Dock's pause (… ms without new frames)".
+  - Mac: "An app is full screen on the display the Dock is on": macOS keeps the Dock there,
+    whatever the pointer does. Leave full screen there, or switch that screen to a desktop
+    (Control-← / →, or a swipe), then rest the pointer at the PC's screen's bottom again.
+  - Mac: "the Dock did not come; the picture does not pause for it for a minute": something else
+    kept it. Push at the bottom of the Mac's own screen once, then try again after that minute.
+  Displays must have separate Spaces (System Settings → Desktop & Dock), as by default. With
+  "Automatically hide and show the Dock" on, the Mac cannot tell which screen has the Dock, so the
+  picture does not pause and the Dock does not move to a PC's screen (not measured further).
 - **The resolution does not change:** choose it beside the PC's screen in the Mac's window (or in
   System Settings → Displays for that screen). Mirrored, the screen that leads sets it (*Optimize
   for*): the menu sets the PC's, or the Mac's own when optimized for this Mac.

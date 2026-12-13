@@ -20,13 +20,33 @@ final class SharpTextTests: XCTestCase {
         XCTAssertTrue(ScreenPlan.retina(size: ScreenSize(width: 1440, height: 900), pc: ScreenSize(width: 2880, height: 1800)))
     }
 
-    func testAScreenWithAsManyPointsAsThePCsPixelsStaysOneToOne() {
-        XCTAssertFalse(ScreenPlan.retina(size: pc1080, pc: pc1080))                              // 100 %
-        XCTAssertFalse(ScreenPlan.retina(size: ScreenSize(width: 2560, height: 1440), pc: pc1080))   // more space than pixels
-        XCTAssertFalse(ScreenPlan.retina(size: ScreenSize(width: 1536, height: 864), pc: nil))      // an older receiver
+    func testEveryResolutionIsRetinaWithinWhatMacOSTakes() {
+        // The PC's pixels one to one, and more space than its pixels: Retina too (text drawn at twice the
+        // pixels, scaled to the PC's) — the Resolution menu's every size, not only the PC's own
+        XCTAssertTrue(ScreenPlan.retina(size: pc1080, pc: pc1080))
+        XCTAssertTrue(ScreenPlan.retina(size: ScreenSize(width: 2560, height: 1440), pc: pc1080))
+        XCTAssertTrue(ScreenPlan.retina(size: ScreenSize(width: 1600, height: 900), pc: pc1080))
+        XCTAssertTrue(ScreenPlan.retina(size: ScreenSize(width: 1366, height: 768), pc: ScreenSize(width: 1366, height: 768)))
+        // Beyond what macOS switches to (a Retina 3840×2160 it refused): one pixel a point
+        XCTAssertFalse(ScreenPlan.retina(size: ScreenSize(width: 3840, height: 2160), pc: ScreenSize(width: 3840, height: 2160)))
+        XCTAssertFalse(ScreenPlan.retina(size: ScreenSize(width: 2560, height: 1600), pc: ScreenSize(width: 2560, height: 1600)))
+        // An older receiver says no size: it gets the points, as before
+        XCTAssertFalse(ScreenPlan.retina(size: ScreenSize(width: 1536, height: 864), pc: nil))
         XCTAssertFalse(ScreenPlan.retina(size: ScreenSize(width: 1536, height: 864), pc: ScreenSize(width: 0, height: 0)))
-        // 1366×768 at 100 %: its own size, even numbers (1366 is even): 1:1
-        XCTAssertFalse(ScreenPlan.retina(size: ScreenSize(width: 1366, height: 768), pc: ScreenSize(width: 1366, height: 768)))
+    }
+
+    func testEveryResolutionStreamsThePCsPixels() {
+        // 1920×1080 chosen on a 1920×1080 PC: Retina (3840×2160) scaled 2 : 1 to its pixels
+        XCTAssertEqual(ScreenPlan.streamSize(points: pc1080, pixels: ScreenSize(width: 3840, height: 2160), pc: pc1080, sharp: true),
+                       pc1080)
+        // 2560×1440: Retina (5120×2880) scaled to the PC's pixels, instead of a 1× picture shrunk
+        XCTAssertEqual(ScreenPlan.streamSize(points: ScreenSize(width: 2560, height: 1440), pixels: ScreenSize(width: 5120, height: 2880),
+                                             pc: pc1080, sharp: true), pc1080)
+        // 1280×720 and 1600×900: Retina, scaled up to nothing (2560×1440 and 3200×1800 pixels) — the PC's pixels
+        XCTAssertEqual(ScreenPlan.streamSize(points: ScreenSize(width: 1280, height: 720), pixels: ScreenSize(width: 2560, height: 1440),
+                                             pc: pc1080, sharp: true), pc1080)
+        XCTAssertEqual(ScreenPlan.streamSize(points: ScreenSize(width: 1600, height: 900), pixels: ScreenSize(width: 3200, height: 1800),
+                                             pc: pc1080, sharp: true), pc1080)
     }
 
     // ── The size it streams at ──────────────────────────────────────────────
@@ -64,12 +84,12 @@ final class SharpTextTests: XCTestCase {
         XCTAssertEqual(ScreenPlan.streamSize(points: at150, pixels: ScreenSize(width: 3412, height: 1920), pc: pc1440, sharp: true),
                        ScreenSize(width: 2022, height: 1138))
         XCTAssertTrue(ScreenPlan.retina(size: at150, pc: pc1440))
-        // 3840×2160 at 150 % (2560×1440 points): light has more pixels already — stays light, no Retina
+        // 3840×2160 at 150 % (2560×1440 points): light has more pixels already — the stream stays at its
+        // points (drawn as Retina, scaled 2 : 1)
         let at150on4K = ScreenSize(width: 2560, height: 1440)
         let pc4K = ScreenSize(width: 3840, height: 2160)
         XCTAssertEqual(ScreenPlan.streamSize(points: at150on4K, pixels: ScreenSize(width: 5120, height: 2880), pc: pc4K, sharp: true),
                        at150on4K)
-        XCTAssertFalse(ScreenPlan.retina(size: at150on4K, pc: pc4K))
         // 2880×1800 at 200 % (1440×900): 1920×1200 instead of 2880×1800
         XCTAssertEqual(ScreenPlan.streamSize(points: ScreenSize(width: 1440, height: 900), pixels: ScreenSize(width: 2880, height: 1800),
                                              pc: ScreenSize(width: 2880, height: 1800), sharp: true),
@@ -101,11 +121,12 @@ final class SharpTextTests: XCTestCase {
                                              pc: nil, sharp: false), ScreenSize(width: 1920, height: 1080))   // even numbers
     }
 
-    func testPlannedPixelsAreRetinaOnlyWhenSharpAndUseful() {
+    func testPlannedPixelsAreRetinaWhenSharp() {
         let points = ScreenSize(width: 1536, height: 864)
         XCTAssertEqual(ScreenPlan.plannedPixels(points: points, pc: pc1080, sharp: true), ScreenSize(width: 3072, height: 1728))
         XCTAssertEqual(ScreenPlan.plannedPixels(points: points, pc: pc1080, sharp: false), points)
-        XCTAssertEqual(ScreenPlan.plannedPixels(points: pc1080, pc: pc1080, sharp: true), pc1080)
+        XCTAssertEqual(ScreenPlan.plannedPixels(points: pc1080, pc: pc1080, sharp: true), ScreenSize(width: 3840, height: 2160))
+        XCTAssertEqual(ScreenPlan.plannedPixels(points: points, pc: nil, sharp: true), points)
     }
 
     // ── Sharp only where it costs no frames ─────────────────────────────────
@@ -173,10 +194,10 @@ final class SharpTextTests: XCTestCase {
     func testMaxPixelsMakeRoomForTheRetinaSizesWithinTheLimit() {
         let offered = [ScreenSize(width: 1280, height: 720), ScreenSize(width: 1536, height: 864), ScreenSize(width: 1600, height: 900),
                        ScreenSize(width: 1920, height: 1080), ScreenSize(width: 2560, height: 1440)]
-        // Retina for the sizes a 1920×1080 PC shows larger than their points
+        // Every size Retina (all within the limit): room for 2560×1440 at twice the pixels
         let retina = offered.filter { ScreenPlan.retina(size: $0, pc: pc1080) }
-        XCTAssertEqual(retina, [ScreenSize(width: 1280, height: 720), ScreenSize(width: 1536, height: 864), ScreenSize(width: 1600, height: 900)])
-        XCTAssertEqual(VirtualDisplayManager.maxPixels(offered: offered, retina: retina), ScreenSize(width: 3200, height: 1800))
+        XCTAssertEqual(retina, offered)
+        XCTAssertEqual(VirtualDisplayManager.maxPixels(offered: offered, retina: retina), ScreenSize(width: 5120, height: 2880))
         // Without Retina sizes: the largest offered, as before
         XCTAssertEqual(VirtualDisplayManager.maxPixels(offered: offered, retina: []), ScreenSize(width: 2560, height: 1440))
         // A Retina size beyond the limit is left out (it stays 1×)

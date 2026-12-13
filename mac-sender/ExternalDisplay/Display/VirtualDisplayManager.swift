@@ -193,18 +193,14 @@ final class VirtualDisplayManager: ObservableObject {
     }
 
     /// The descriptor's largest picture: the largest size offered, and twice
-    /// each Retina size (R12), within what macOS switches to (a Retina
-    /// 3840×2160 it refuses: then that size stays 1×)
+    /// each Retina size (R12), within what macOS switches to
+    /// (ScreenPlan.retinaLimit: a Retina 3840×2160 it refuses, that size stays 1×)
     static func maxPixels(offered: [ScreenSize], retina: [ScreenSize]) -> ScreenSize {
         let doubled = retina.map { ScreenSize(width: $0.width * 2, height: $0.height * 2) }
-            .filter { $0.width <= retinaLimit.width && $0.height <= retinaLimit.height }
+            .filter { $0.width <= ScreenPlan.retinaLimit.width && $0.height <= ScreenPlan.retinaLimit.height }
         let all = offered + doubled
         return ScreenSize(width: all.map(\.width).max() ?? 1920, height: all.map(\.height).max() ?? 1080)
     }
-
-    /// The largest Retina picture asked for (macOS switched to a Retina
-    /// 1920×1080, 3840×2160 pixels, and refused a Retina 3840×2160)
-    static let retinaLimit = ScreenSize(width: 5120, height: 2880)
 
     /// Main thread. `done(true)` once macOS lists the display (and its refresh
     /// rate is the one asked for), `done(false)` after `timeout` seconds or if

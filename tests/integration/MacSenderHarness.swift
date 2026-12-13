@@ -78,6 +78,7 @@
 //   "mac" for this Mac, then the screens in it; "" none), macsize (this Mac's display's mode) and
 //   macsizes (the resolutions its screen's menu offers for it)
 //   and the report adds (real mode) dock (the screen showing the Dock: a PC's name, "mac" or "none")
+//   and macspace (1.1.2: "desktop", or "full screen" while an app is full screen on this Mac's screen)
 //   and captured (each screen's display and the one captured: "PC A:5>5")
 //   displaysleep <seconds>        this Mac's displays sleep (pmset displaysleepnow)
 //                                 and wake after that long, as a key press would
@@ -383,6 +384,7 @@ func runCommand(_ line: String) {
             + "memoryMB=\(Int(ProcessMetrics().sample().memoryMB))\n"   // S7"
             + "placements=\(placementsText())\ndisplays=\(displaysText())\n"   // S6
             + "dock=\(dockText())\ncaptured=\(capturedText())\npointer=\(pointerText())\n"   // 1.1, real mode
+            + "macspace=\(macSpaceText())\n"   // 1.1.2, real mode: this Mac's screen shows a desktop or a full-screen app
             + "mirror=\(mirrorText())\nmacsize=\(macSizeText())\nmacsizes=\(macSizesText())\n"   // 1.1, real mode: Optimize for
             + "modes=\(screenModesText())\n"   // R12, real mode: each PC's screen, Retina or not
             + "logBytes=\(logBytes())\nsecurity=\(securityLines())\n"   // D9
@@ -980,6 +982,16 @@ func dockText() -> String {
         return id == CGMainDisplayID() ? "mac" : "display \(id)"
     }
     return "none"
+    #else
+    return ""
+    #endif
+}
+
+/// What this Mac's main display shows now (real mode): "desktop", or "full screen"
+/// when an app is full screen there (macOS then keeps the Dock on it)
+func macSpaceText() -> String {
+    #if REAL_CAPTURE
+    return DockPlace.showsFullScreen(CGMainDisplayID()) ? "full screen" : "desktop"
     #else
     return ""
     #endif

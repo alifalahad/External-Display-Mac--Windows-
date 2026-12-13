@@ -107,6 +107,30 @@ final class EncoderTests: XCTestCase {
         XCTAssertEqual(keyframes, [0, 100], "the first frame and the requested one only")
     }
 
+    // 1.1.2: a frame that reaches an encoder after stop() (the capture runs on its own queue while a
+    // new size or display is captured) is dropped: no error, and no new session for an encoder that goes
+    func testAStoppedEncoderMakesNoNewSession() throws {
+        var config = EncoderConfig()
+        config.width = 320
+        config.height = 180
+        let encoder = try VideoEncoder(config: config)
+        var outputs = 0
+        encoder.onEncodedFrame = { _, _, _ in outputs += 1 }
+        XCTAssertTrue(encoder.currentStats().isEncoding)
+        encoder.stop()
+        var pb: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as CFDictionary, &pb)
+        for i in 0..<3 {
+            encoder.encode(pixelBuffer: try XCTUnwrap(pb), presentationTime: CMTime(value: Int64(i), timescale: 60),
+                           duration: CMTime(value: 1, timescale: 60), captureUs: HostClock.nowUs(), captureIsReal: true)
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+        XCTAssertFalse(encoder.currentStats().isEncoding, "no session made again")
+        XCTAssertEqual(outputs, 0)
+        encoder.stop()   // twice: harmless
+    }
+
     // docs/SMOOTHNESS.md, step 4: capture in the encoder's format, full-range BT.709
     func testCaptureSettings() {
         let config = ScreenCaptureEngine.streamConfiguration(width: 1920, height: 1080, fps: 60, capturePointer: false)

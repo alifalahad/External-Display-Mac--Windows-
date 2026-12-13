@@ -9,6 +9,14 @@
 //                    polled 120 times per second
 // Moves that InputInjector made for the PC's own mouse are not echoed back:
 // the receiver already shows those under Windows' own pointer.
+// The pointer's size: Accessibility's pointer size (PointerScale) and, while
+// it is shaken, the growth macOS gives it to be found (ShakeGrowth:
+// WindowServer does not say so, so it is seen here). It goes into
+// CURSOR_SHAPE's scale, so every receiver draws the pointer as large as the
+// Mac does (before, always at the standard size). macOS grows it only for the
+// Mac's own mouse or trackpad (measured: `screens-bench.sh dockfull`, the
+// app's moves for a PC's mouse never do); the PC's pointer grows for either,
+// as a Mac's user expects of a shaken pointer.
 // =============================================================================
 
 import AppKit
@@ -86,16 +94,119 @@ struct PointerTracker {
     }
 }
 
+/// The size macOS draws the pointer at now (1 = standard): Accessibility →
+/// Display → Pointer size, times the growth of a shaken pointer ("Shake mouse
+/// pointer to locate"). WindowServer's cursor scale (CGSGetCursorScale, the
+/// private call Accessibility tools use, looked up at run time); 1 when it is
+/// not there.
+enum PointerScale {
+    private typealias Connection = @convention(c) () -> Int32
+    private typealias GetScale = @convention(c) (Int32, UnsafeMutablePointer<Float>) -> Int32
+    private static let calls: (connection: Connection, get: GetScale)? = {
+        guard let cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
+              let connection = dlsym(cg, "CGSMainConnectionID"), let get = dlsym(cg, "CGSGetCursorScale") else { return nil }
+        return (unsafeBitCast(connection, to: Connection.self), unsafeBitCast(get, to: GetScale.self))
+    }()
+
+    /// Now, within 0.5…8
+    static var current: CGFloat {
+        guard let calls else { return 1 }
+        var scale: Float = 1
+        guard calls.get(calls.connection(), &scale) == 0, scale.isFinite, scale > 0 else { return 1 }
+        return CGFloat(min(max(scale, 0.5), 8))
+    }
+
+    /// In steps of a tenth: a pointer that grows and shrinks goes out a few
+    /// times, not with every frame of its animation
+    static func step(_ scale: CGFloat) -> CGFloat { (scale * 10).rounded() / 10 }
+}
+
+/// macOS's "Shake mouse pointer to locate", for the PC's picture of the
+/// pointer. WindowServer grows a pointer that a hand shakes on the Mac's own
+/// mouse or trackpad, but its cursor scale does not show it, and a pointer the
+/// PC's mouse moves (injected) never grows (both measured: `screens-bench
+/// dockfull`). So the pointer's moves are watched here, the Mac's own and the
+/// PC's: swung to and fro fast, the pointer grows quickly to `largest` times
+/// its size, and shrinks back a moment after the shaking stops. Off when
+/// macOS's setting is off (CGDisableCursorLocationMagnification). Pure; tested.
+struct ShakeGrowth {
+    static let reversals = 3                // changes of direction within `window` that are shaking
+    static let window = 0.8                 // seconds
+    static let minSwing: CGFloat = 50       // points between two changes of direction
+    static let minSpeed: CGFloat = 1000     // points a second over such a swing
+    static let largest: CGFloat = 4
+    static let growPerSecond: CGFloat = 15
+    static let shrinkPerSecond: CGFloat = 6
+
+    private(set) var factor: CGFloat = 1
+    private var lastX: CGFloat?
+    private var lastTime = 0.0
+    private var direction = 0
+    private var swingStart: (x: CGFloat, time: Double)?
+    private var turns: [Double] = []
+    private var lastUpdate: Double?
+
+    /// The pointer at `x` now (global points; nil: it did not move); the
+    /// factor to draw it larger by
+    mutating func update(x: CGFloat?, now: Double, enabled: Bool = true) -> CGFloat {
+        if let x {
+            if let lastX, abs(x - lastX) >= 0.5 {
+                let heading = x > lastX ? 1 : -1
+                if direction == 0 {
+                    direction = heading
+                    swingStart = (lastX, lastTime)
+                } else if heading != direction {
+                    // It turned at lastX: a fast, long enough swing since the last turn counts
+                    if let start = swingStart {
+                        let swing = abs(lastX - start.x), took = max(lastTime - start.time, 0.001)
+                        if swing >= Self.minSwing && swing / CGFloat(took) >= Self.minSpeed { turns.append(lastTime) }
+                    }
+                    swingStart = (lastX, lastTime)
+                    direction = heading
+                }
+            }
+            lastX = x
+            lastTime = now
+        }
+        turns.removeAll { now - $0 > Self.window }
+        let shaking = enabled && turns.count >= Self.reversals
+        let dt = CGFloat(min(max(now - (lastUpdate ?? now), 0), 0.1))
+        lastUpdate = now
+        let target: CGFloat = shaking ? Self.largest : 1
+        factor = factor < target ? min(target, factor + Self.growPerSecond * dt) : max(target, factor - Self.shrinkPerSecond * dt)
+        return factor
+    }
+
+    /// macOS's own switch (Accessibility → Display → Pointer: "Shake mouse pointer to locate")
+    static var macOSGrowsShakenPointer: Bool {
+        settingLock.lock()
+        defer { settingLock.unlock() }
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - settingReadAt > 5 {
+            let off = CFPreferencesCopyValue("CGDisableCursorLocationMagnification" as CFString, kCFPreferencesAnyApplication,
+                                             kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Bool ?? false
+            setting = !off
+            settingReadAt = now
+        }
+        return setting
+    }
+    private static var setting = true
+    private static var settingReadAt = -Double.infinity
+    private static let settingLock = NSLock()
+}
+
 /// NSCursor → CURSOR_SHAPE bitmap
 enum PointerImage {
-    /// streamPixelsPerPoint: stream width / display width in points
-    static func render(_ cursor: NSCursor, streamPixelsPerPoint: CGFloat) -> CursorShapePayload? {
+    /// streamPixelsPerPoint: stream width / display width in points;
+    /// pointerScale: the size macOS draws it at (PointerScale), in its scale
+    static func render(_ cursor: NSCursor, streamPixelsPerPoint: CGFloat, pointerScale: CGFloat = 1) -> CursorShapePayload? {
         let size = cursor.image.size
-        guard size.width >= 1, size.height >= 1, streamPixelsPerPoint > 0 else { return nil }
+        guard size.width >= 1, size.height >= 1, streamPixelsPerPoint > 0, pointerScale > 0 else { return nil }
 
-        // 2 pixels per point (the Retina image); less for very large pointers
+        // 2 pixels per point (the Retina image), more for a larger pointer (up to
+        // 4: a shaken one is upscaled the rest); less for very large pointers
         let maxSide = CGFloat(CursorShapePayload.maxSide)
-        let bitmapScale = min(2, maxSide / max(size.width, size.height))
+        let bitmapScale = min(2 * min(max(pointerScale, 1), 2), maxSide / max(size.width, size.height))
         let w = max(1, min(CursorShapePayload.maxSide, Int((size.width * bitmapScale).rounded(.up))))
         let h = max(1, min(CursorShapePayload.maxSide, Int((size.height * bitmapScale).rounded(.up))))
 
@@ -126,7 +237,7 @@ enum PointerImage {
         shape.height = UInt16(h)
         shape.hotspotX = UInt16(min(max(Int((hot.x * bitmapScale).rounded()), 0), w - 1))
         shape.hotspotY = UInt16(min(max(Int((hot.y * bitmapScale).rounded()), 0), h - 1))
-        shape.scale = Float(streamPixelsPerPoint / bitmapScale)
+        shape.scale = Float(streamPixelsPerPoint * pointerScale / bitmapScale)
         shape.pixels = pixels
         shape.id = shape.computeId()
         return shape
@@ -150,6 +261,10 @@ final class PointerMonitor {
     private var tracker = PointerTracker()
     private var lastShapeCheck: CFTimeInterval = 0
     private var shapeCheckPending = false
+    /// The pointer's size in the last shape checked (PointerScale, in steps)
+    private var sentScale: CGFloat = 1
+    /// A shaken pointer's growth (ShakeGrowth)
+    private var shake = ShakeGrowth()
 
     // Main thread
     private var lastShapeId: UInt64?
@@ -167,6 +282,8 @@ final class PointerMonitor {
             guard let self else { return }
             self.tracker.reset()
             self.lastShapeCheck = 0
+            self.sentScale = 1
+            self.shake = ShakeGrowth()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now(), repeating: .microseconds(8333), leeway: .milliseconds(1))
             timer.setEventHandler { [weak self] in self?.poll() }
@@ -187,31 +304,41 @@ final class PointerMonitor {
 
     private func poll() {
         guard let location = CGEvent(source: nil)?.location else { return }
+        let injected = echo.recent
         if let position = tracker.update(location: location, bounds: CGDisplayBounds(displayID),
-                                         injected: echo.recent) {
+                                         injected: injected) {
             onPosition?(position)
         }
+        // Shaken by the Mac's mouse or trackpad, or by the PC's (macOS grows it only for its own: the PC's
+        // pointer grows for both)
+        let growth = shake.update(x: tracker.moved ? location.x : nil, now: CACurrentMediaTime(),
+                                  enabled: ShakeGrowth.macOSGrowsShakenPointer)
 
-        // The image changes over text, links, edges: check often while it moves
+        // The image changes over text, links, edges: check often while it moves,
+        // and while its size changes (a shaken pointer grows, then shrinks back
+        // after the hand stopped)
         let now = CACurrentMediaTime()
-        guard !shapeCheckPending, now - lastShapeCheck >= (tracker.moved ? 1.0 / 30 : 0.25) else { return }
+        let scale = PointerScale.step(PointerScale.current * growth)
+        let resizing = scale != sentScale
+        guard !shapeCheckPending, now - lastShapeCheck >= (tracker.moved || resizing ? 1.0 / 30 : 0.25) else { return }
         lastShapeCheck = now
         shapeCheckPending = true
+        sentScale = scale
         DispatchQueue.main.async { [weak self] in
-            self?.checkShape()
+            self?.checkShape(scale: scale)
             self?.queue.async { self?.shapeCheckPending = false }
         }
     }
 
-    /// Main thread: AppKit
-    private func checkShape() {
+    /// Main thread: AppKit. scale: the pointer's size now (PointerScale)
+    private func checkShape(scale: CGFloat) {
         guard let onShape else { return }   // stopped
         // The only public API for the system-wide pointer image (Chrome Remote
         // Desktop uses it too); Apple marks it "to be deprecated"
         let cursor = NSCursor.currentSystem ?? NSCursor.arrow
         let pointsWide = CGDisplayBounds(displayID).width
         let pixelsPerPoint = pointsWide > 0 && streamWidth > 0 ? CGFloat(streamWidth) / pointsWide : 1
-        guard let shape = PointerImage.render(cursor, streamPixelsPerPoint: pixelsPerPoint),
+        guard let shape = PointerImage.render(cursor, streamPixelsPerPoint: pixelsPerPoint, pointerScale: scale),
               shape.id != lastShapeId else { return }
         lastShapeId = shape.id
         onShape(shape)

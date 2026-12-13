@@ -202,7 +202,8 @@ void Window::ToggleFullscreen() {
         GetMonitorInfoW(hMonitor, &mi);
 
         SetWindowLongPtrW(hwnd_, GWL_STYLE, WS_POPUP | WS_VISIBLE);
-        SetWindowPos(hwnd_, HWND_TOP,
+        // In front: above the taskbar (WM_ACTIVATE)
+        SetWindowPos(hwnd_, GetForegroundWindow() == hwnd_ ? HWND_TOPMOST : HWND_TOP,
             mi.rcMonitor.left,
             mi.rcMonitor.top,
             mi.rcMonitor.right  - mi.rcMonitor.left,
@@ -238,6 +239,38 @@ void Window::AddListInput(const ListInput& input) {
     listInput_.push_back(input);
 }
 
+// Windows' taskbar (or a part of it)
+static bool IsTaskbar(HWND window) {
+    const HWND root = window ? GetAncestor(window, GA_ROOT) : nullptr;
+    wchar_t name[64] = {};
+    if (!root || !GetClassNameW(root, name, 64)) return false;
+    return wcscmp(name, L"Shell_TrayWnd") == 0 || wcscmp(name, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+void Window::FollowPointerUnderTaskbar() {
+    if (!fullscreen_ || !inputCapture_ || !inputCapture_->isEnabled()) {
+        underTaskbar_ = false;
+        return;
+    }
+    POINT at;
+    RECT rect;
+    if (!GetCursorPos(&at) || !GetWindowRect(hwnd_, &rect) || !PtInRect(&rect, at) || !IsTaskbar(WindowFromPoint(at))) {
+        underTaskbar_ = false;
+        return;
+    }
+    POINT p = at;
+    ScreenToClient(hwnd_, &p);
+    if (underTaskbar_ && p.x == mouseX_ && p.y == mouseY_) return;
+    if (!underTaskbar_) {
+        LOG_EVERY_MS(10000, LogLevel::Info, "Input")
+            << "The taskbar lies over the picture: the pointer under it goes on to the Mac (its Dock comes at the bottom)";
+    }
+    underTaskbar_ = true;
+    mouseX_ = p.x;
+    mouseY_ = p.y;
+    inputCapture_->onMouseMove(p.x, p.y, width_, height_);
+}
+
 // Windows 11 at times leaves its taskbar over a window that fills the screen (until that window
 // is clicked): the pointer pushed down then rests on the taskbar, and a check for this window
 // under the pointer alone never let a push at the bottom through (1.1: the Mac's log showed none)
@@ -259,7 +292,12 @@ void Window::OnRawMouse(int dx, int dy) {
     };
     const EdgePush push = FindEdgePush(p.x, p.y, width_, height_, dx, dy, stuck(-1, 0), stuck(1, 0), stuck(0, -1),
                                        stuck(0, 1));
-    if (push.any()) inputCapture_->onMousePush(push.x, push.y, p.x, p.y, width_, height_);
+    if (push.any()) {
+        if (push.y > 0) {
+            LOG_EVERY_MS(10000, LogLevel::Info, "Input") << "Pushing at the bottom of the screen: passed on to the Mac (its Dock)";
+        }
+        inputCapture_->onMousePush(push.x, push.y, p.x, p.y, width_, height_);
+    }
 }
 
 HCURSOR Window::CurrentClientCursor() const {
@@ -490,6 +528,18 @@ LRESULT CALLBACK Window::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         break;
+
+    // ── Full screen and in front: above Windows' taskbar ─────────────────────
+    // Windows 11 at times leaves its taskbar over a window that fills the
+    // screen, and the pointer then never reaches the picture's last rows (the
+    // Mac's Dock comes at the bottom edge). Behind other windows again as soon
+    // as another one is in front (Alt+Tab, the Start menu).
+    case WM_ACTIVATE:
+        if (self && self->fullscreen_) {
+            SetWindowPos(hwnd, LOWORD(wp) != WA_INACTIVE ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        break;   // DefWindowProc too: it sets the keyboard focus
 
     // ── The mouse itself, at the screen's edges (the Mac's Dock) ─────────────
     case WM_INPUT:

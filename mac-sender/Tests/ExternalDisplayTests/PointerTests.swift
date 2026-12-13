@@ -90,6 +90,68 @@ final class PointerTests: XCTestCase {
         XCTAssertNotEqual(arrow1.id, bigger.id, "a new size on screen is a new shape")
     }
 
+    func testThePointerIsAsLargeAsTheMacDrawsIt() throws {
+        // Accessibility's pointer size (1.3 on the development Mac) and a shaken pointer: the receiver
+        // draws it that much larger (its width × scale, in stream pixels), from a sharper bitmap
+        let size = NSCursor.arrow.image.size
+        let standard = try XCTUnwrap(PointerImage.render(.arrow, streamPixelsPerPoint: 1.25))
+        let larger = try XCTUnwrap(PointerImage.render(.arrow, streamPixelsPerPoint: 1.25, pointerScale: 1.3))
+        let shaken = try XCTUnwrap(PointerImage.render(.arrow, streamPixelsPerPoint: 1.25, pointerScale: 4))
+        func drawn(_ s: CursorShapePayload) -> Double { Double(s.width) * Double(s.scale) }
+        XCTAssertEqual(drawn(standard), Double(size.width) * 1.25, accuracy: 1.5)
+        XCTAssertEqual(drawn(larger), Double(size.width) * 1.25 * 1.3, accuracy: 1.5)
+        XCTAssertEqual(drawn(shaken), Double(size.width) * 1.25 * 4, accuracy: 3)
+        XCTAssertGreaterThan(larger.width, standard.width, "drawn with more pixels")
+        XCTAssertEqual(Int(shaken.width), Int((size.width * 4).rounded(.up)), "at most 4 pixels a point: the rest upscaled")
+        XCTAssertNotEqual(standard.id, larger.id, "another size is another shape: sent again")
+        // The steps it goes out in
+        XCTAssertEqual(PointerScale.step(1.2979122), 1.3)
+        XCTAssertEqual(PointerScale.step(0.96), 1.0)
+        XCTAssertEqual(PointerScale.step(3.44), 3.4)
+        // Read from WindowServer: a sane size on any Mac
+        XCTAssertTrue((0.5...8).contains(PointerScale.current))
+    }
+
+    // macOS grows a pointer that a hand shakes; WindowServer does not say so: seen from the Mac's own moves
+    private func drive(_ growth: inout ShakeGrowth, seconds: Double, from start: Double = 0,
+                       x: (Double) -> CGFloat?) -> (most: CGFloat, last: CGFloat) {
+        var most: CGFloat = 1, last: CGFloat = 1
+        var t = start
+        while t < start + seconds {
+            last = growth.update(x: x(t), now: t)
+            most = max(most, last)
+            t += 1.0 / 120
+        }
+        return (most, last)
+    }
+
+    func testAShakenPointerGrowsAndShrinksBack() {
+        var growth = ShakeGrowth()
+        // To and fro four times a second, ±300 points: grows to its largest within the second
+        let shaken = drive(&growth, seconds: 1.0) { 800 + 300 * CGFloat(sin(2 * Double.pi * 4 * $0)) }
+        XCTAssertEqual(shaken.last, ShakeGrowth.largest)
+        // The hand stops (no more moves of its own): back to its size within a second
+        let after = drive(&growth, seconds: 1.0, from: 1.0) { _ in nil }
+        XCTAssertEqual(after.last, 1)
+    }
+
+    func testOrdinaryMovesDoNotGrowIt() {
+        var steady = ShakeGrowth()   // across the screen and back once, fast
+        XCTAssertEqual(drive(&steady, seconds: 1.0) { 2000 * CGFloat($0 < 0.5 ? $0 : 1 - $0) }.most, 1)
+        var slow = ShakeGrowth()     // to and fro once a second (reading along a line)
+        XCTAssertEqual(drive(&slow, seconds: 2.0) { 500 + 100 * CGFloat(sin(2 * Double.pi * $0)) }.most, 1)
+        var jiggle = ShakeGrowth()   // small and fast: a trembling hand, not a shake
+        XCTAssertEqual(drive(&jiggle, seconds: 1.0) { 500 + 10 * CGFloat(sin(2 * Double.pi * 8 * $0)) }.most, 1)
+        var off = ShakeGrowth()      // macOS's own setting off
+        var t = 0.0
+        var most: CGFloat = 1
+        while t < 1 {
+            most = max(most, off.update(x: 800 + 300 * CGFloat(sin(2 * Double.pi * 4 * t)), now: t, enabled: false))
+            t += 1.0 / 120
+        }
+        XCTAssertEqual(most, 1)
+    }
+
     func testLargePointersAreCapped() throws {
         let image = NSImage(size: NSSize(width: 400, height: 300))
         image.lockFocus()

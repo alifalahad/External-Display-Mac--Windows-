@@ -58,7 +58,7 @@ the .exe), the Mac's `sender.log` (menu 🔍 → Show Log), and what you saw.
 | R10 | Windows: tray icon, settings window, start with Windows | no command-line options needed | M | — |
 | R11 | Control Center button *(optional)* | one click in Control Center | L | macOS 26 or newer |
 | **D — Sharper picture** | | | | |
-| R12 | Retina (HiDPI) virtual display — **done (1.1.1)** | text as sharp as on the Mac's own screen | M | — |
+| R12 | Retina (HiDPI) virtual display — **done (1.1.2)** | text as sharp as on the Mac's own screen | M | — |
 | R13 | HEVC (H.265) option | about the same picture with less data: steadier on weak Wi-Fi | M | the PC's HEVC support (often built in) |
 | R14 | Sharper coloured text (4:4:4) — research first *(optional)* | 4:2:0 video blurs the edges of coloured text | L | — |
 | **E — More features** | | | | |
@@ -290,7 +290,7 @@ an unsigned or ad-hoc-signed app.
 
 ## D — Sharper picture
 
-### R12 — Retina (HiDPI) virtual display — done (1.1.1)
+### R12 — Retina (HiDPI) virtual display — done (1.1.2)
 
 **Prompt:** `Start R12`
 
@@ -310,9 +310,12 @@ The latency and bitrate cost are measured.
 **Done (2026-12-12).** Why text had got softer: since [SCREENS.md](SCREENS.md) S2 a PC's screen
 had one pixel a point, at the PC's logical size. A 1920×1080 PC at 125 % got 1536×864 pixels,
 and the PC stretched them by 1.25 with a bilinear filter.
-- **The PC's screen is drawn as Retina** whenever the PC shows more pixels than it has points
-  (any Windows scale above 100 %). 1536×864 points are drawn with 3072×1728 pixels, as macOS's
-  own scaled resolutions are on a Mac's built-in display.
+- **The PC's screen is drawn as Retina** at every resolution it offers, up to 2560×1440 points
+  (5120×2880 pixels; macOS refused a Retina 3840×2160). 1536×864 points are drawn with 3072×1728
+  pixels, as macOS's own scaled resolutions are on a Mac's built-in display. Since 1.1.2 also the
+  PC's pixels one to one (1920×1080 drawn at 3840×2160, scaled 2 : 1) and more space than the
+  PC's pixels (2560×1440 drawn at 5120×2880 and scaled to the PC's 1920×1080), which 1.1.1's first
+  version still drew at one pixel a point.
 - **It is streamed at the PC's own pixels.** ScreenCaptureKit scales the Retina picture to
   1920×1080, and the PC shows it 1:1. The F2 overlay says `1:1`.
 - **Mirror** fits this Mac's display into the PC's pixels from its Retina picture. A 1920×1243

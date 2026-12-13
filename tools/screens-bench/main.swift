@@ -1184,6 +1184,12 @@ case "fullscreen":    // the Dock in full screen, resolutions, mirroring
     runFullScreen()
 case "dockhold":      // which motion at the bottom brings the Dock to a PC's screen
     runDockHold()
+case "dockfull":      // 1.1.2: the Dock while this Mac shows a full-screen app; a shaken pointer's size
+    runDockFull()
+case "dockpause":     // 1.1.2: the capture of a PC's screen paused so the Dock can come
+    runDockPause()
+case "dockhid":       // 1.1.2: the Dock brought by moves posted as a mouse's (IOHIDPostEvent)
+    runDockHID()
 case "sharpness":     // ROADMAP R12: how sharp text reaches a PC
     let shots = positional.dropFirst(2).first { $0.hasPrefix("shots=") }.map { String($0.dropFirst(6)) }
         ?? (outPath.map { ($0 as NSString).deletingPathExtension + "-shots" } ?? "sharpness-shots")

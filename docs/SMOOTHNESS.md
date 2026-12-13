@@ -264,7 +264,7 @@ frame and the ones after it.
   keyframe re-encodes. Lowering it (the earlier plan) could only cause stalls.
 - Later, for quality rather than speed: capture runs at the display's size in points, so on a
   Retina-style virtual display text is captured at 1×. Capturing at pixel size would be sharper
-  and cost more bitrate. *Done in [ROADMAP R12](../ROADMAP.md#r12--retina-hidpi-virtual-display--done-111):
+  and cost more bitrate. *Done in [ROADMAP R12](../ROADMAP.md#r12--retina-hidpi-virtual-display--done-112):
   a PC's screen is drawn as Retina and captured at the PC's own pixels, where that costs no
   frames.*
 

@@ -169,8 +169,51 @@ each.
 - macOS switched to Retina screens of 1706×960, 2048×1152 and 2560×1440 points (3412×1920 up to
   5120×2880 pixels) and refused a Retina 3840×2160, so the app asks for Retina pixels up to
   5120×2880.
+- Since 1.1.2 every resolution in a PC's menu is Retina, not only the first. The largest case
+  (2026-12-13, same Mac, 120 Hz, 40 changes each): a 2560×1440 screen for a 1920×1080 PC,
+  captured at 1920×1080, takes 16.5 ms average, median 17.2, p95 23.0 as Retina (5120×2880
+  pixels) and 14.9 / 12.4 / 22.2 ms at 1×. That is about 1.6 ms more on average, within one
+  refresh. The encoder's time does not change: it always gets the PC's pixels.
 - Apple's `PrioritizeEncodingSpeedOverQuality` and `MaxH264SliceBytes` are refused by the
   low-latency encoder (−12900). One reference frame is accepted and a little faster.
+
+### The Dock on a PC's screen (1.1.2)
+
+Measured 2026-12-13 on the development MacBook Air (M2, macOS 27.2.1, on battery) with
+`tools/screens-bench.sh dockfull`, `dockpause` and `dockhid`, and in the app's own engine with
+`EXDP_REAL_CAPTURE=1 EXDP_MODES=f1-follow tests/integration/run-loopback.sh`. A temporary PC's
+screen of 1536×864 points, the Dock at the bottom.
+
+**Why it never came.** The glide at the bottom edge (EdgeHold) brought the Dock to a PC's screen
+with this Mac's desktop showing, with windows over the PC's screen, and after Mirror and Extend.
+It did not bring it while that screen was being captured, whichever way: as the app captures it,
+with the pointer in the picture, or with the Dock's own windows left out. A PC's screen is
+captured all the time its PC shows it.
+
+**When macOS decides** (`dockpause`, this Mac's screen on a desktop; the time is from the pointer
+reaching the bottom):
+
+| The capture of the PC's screen | The Dock | Picture still |
+|---|---|---|
+| none | came after 457 ms | — |
+| running all along (the app up to 1.1.1) | did not come | — |
+| stopped before the pointer reached the edge, started after the glide | came after 455 ms | 2.4 s |
+| stopped 0.3 s after the pointer reached the edge | did not come | — |
+| stopped before, started again as soon as the Dock came | came after 453 ms | 738 ms |
+| stopped for 0.3 s only, around the pointer's arrival | came after 447 ms | 360 ms |
+| running, moves posted like a mouse's (IOHIDPostEvent) | did not come | — |
+
+- macOS decides as the pointer reaches the edge. The capture only has to be stopped then; running
+  again 0.1 s later, the Dock still came, at the usual time.
+- So the app (DockPause) keeps the pointer two points inside the edge until the capture has
+  stopped, then glides it onto the edge, and captures again 0.25 s later. In the app's engine
+  (f1-follow): the capture stopped in 13 ms, ran again after 332 ms, and the PC's picture stood
+  still at most 361 ms. The Dock came, and the frames went on. Starting a capture again takes
+  40–60 ms to its first frame.
+- With an app full screen on this Mac's own screen, nothing brought the Dock to the PC's
+  screen. That includes the glide, seven other motions and moves posted like a mouse's
+  (IOHIDPostEvent, `dockhid`), captured or not, and after a click on the PC's screen. The app
+  then does not pause the picture.
 
 ### Several screens at once (SCREENS.md S1)
 

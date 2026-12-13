@@ -22,6 +22,11 @@
 # notarization would remove that step (docs/SMOOTHNESS.md, N5).
 # =============================================================================
 set -euo pipefail
+# On GitHub's Mac (the release workflow) a failure shows on the run's page: the command, then the
+# compiler's errors (the full log is only for the repository's admins)
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    trap 'echo "::error title=make-app.sh::line $LINENO failed: $BASH_COMMAND"' ERR
+fi
 APP_ONLY=0
 [ "${1:-}" = "--app-only" ] && APP_ONLY=1
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -36,7 +41,14 @@ echo "Building External Display $VERSION ($BUILD_NUMBER) for Apple Silicon and I
 (cd "$ROOT/mac-sender" && xcodebuild -scheme ExternalDisplay -configuration Release \
     -destination 'generic/platform=macOS' -derivedDataPath "$WORK/dd" \
     ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO build) > "$WORK/build.log" 2>&1 || {
-    grep -E "error:" "$WORK/build.log" | head -20
+    trap - ERR
+    grep -E "error:" "$WORK/build.log" | head -20 || true
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        { grep -E "error:" "$WORK/build.log" || true; } | sort -u | head -20 | while IFS= read -r line; do
+            echo "::error title=Mac build::${line//\%/%25}"
+        done
+        tail -40 "$WORK/build.log"
+    fi
     echo "Build failed — full log: $WORK/build.log"
     exit 1
 }
@@ -99,6 +111,14 @@ fi
 cp "$ROOT/docs/INSTALL.md" "$STAGE/Read me first.txt"
 ln -s /Applications "$STAGE/Applications"
 mkdir -p "$ROOT/dist"
-hdiutil create -volname "External Display $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" > /dev/null
+# GitHub's Macs at times answer "Resource busy": a few tries
+for attempt in 1 2 3 4 5; do
+    if hdiutil create -volname "External Display $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" > "$WORK/hdiutil.log" 2>&1; then
+        break
+    fi
+    echo "hdiutil failed (try $attempt): $(tail -1 "$WORK/hdiutil.log")"
+    [ "$attempt" -lt 5 ] || { cat "$WORK/hdiutil.log"; exit 1; }
+    sleep 5
+done
 rm -rf "$WORK"
 echo "Done: $DMG ($(du -h "$DMG" | cut -f1), for $ARCHS)"
